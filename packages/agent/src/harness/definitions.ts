@@ -34,19 +34,34 @@ export function assertAgentDefinition(value: unknown): asserts value is AgentDef
   normalizeDefinitionResources(value, "definition");
 }
 
-/** Normalize one inline Agent Definition without requiring a registry source. */
-export function normalizeInlineAgentDefinition(value: unknown): AgentDefinition {
-  if (!isRecord(value)) throw new TypeError("config.definition.inline is invalid");
-  const name = value.name === undefined ? "inline" : requiredString(value.name, "definition.inline.name");
+/** Normalize the inline-only fields of one Agent configuration. */
+export function normalizeInlineAgentFields(value: unknown): Readonly<{
+  name: string;
+  description: string;
+  prompt: string;
+  tools?: readonly string[];
+  skills?: readonly string[];
+  bundledSkills?: readonly Skill[];
+  phases?: PhaseRegistrySelection;
+}> {
+  if (!isRecord(value)) throw new TypeError("config must be an object");
+  const name = value.name === undefined ? "inline" : requiredString(value.name, "config.name");
   const description = value.description === undefined
     ? name
-    : requiredString(value.description, "definition.inline.description");
-  const prompt = requiredString(value.prompt, "definition.inline.prompt");
+    : requiredString(value.description, "config.description");
+  const prompt = requiredString(value.prompt, "config.prompt");
+  const tools = optionalResourceSelectionList(value.tools, "config.tools", "Tool");
+  const skills = optionalResourceSelectionList(value.skills, "config.skills", "Skill");
+  const bundledSkills = optionalBundledSkills(value.bundledSkills, "config.bundledSkills");
+  const phases = optionalPhaseRegistrySelection(value.phases, "config.phases");
   return {
     name,
     description,
     prompt,
-    ...normalizeDefinitionResources(value, "definition.inline"),
+    ...(tools === undefined ? {} : { tools }),
+    ...(skills === undefined ? {} : { skills }),
+    ...(bundledSkills === undefined ? {} : { bundledSkills }),
+    ...(phases === undefined ? {} : { phases }),
   };
 }
 

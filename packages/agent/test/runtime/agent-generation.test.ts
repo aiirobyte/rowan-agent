@@ -51,7 +51,7 @@ test("AgentConfiguration.generation flows into LlmRequest with UserInput overrid
   const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await runtime.createAgent({
-      definition: { inline: { prompt: "Generation request test." } },
+      prompt: "Generation request test.",
       model,
       generation,
       stream,
@@ -127,7 +127,7 @@ test("AgentConfiguration.generation flows into LlmRequest with UserInput overrid
 
 test("generation validates providerOptions, scalar fields, and identity limits", () => {
   const minimal: AgentConfiguration = {
-    definition: { inline: { prompt: "Validate me." } },
+    prompt: "Validate me.",
     model,
   };
   expect(() => assertAgentConfiguration(minimal)).not.toThrow();
@@ -171,7 +171,7 @@ test("InMemoryConfigProvider freezes generation and resolveConfigurationSnapshot
   const agentId = "generation-freeze-agent" as AgentId;
   const signal = new AbortController().signal;
   const config: AgentConfiguration = {
-    definition: { inline: { prompt: "Freeze generation." } },
+    prompt: "Freeze generation.",
     model,
     generation: {
       temperature: 0.4,
@@ -193,7 +193,7 @@ test("InMemoryConfigProvider freezes generation and resolveConfigurationSnapshot
   expect(Object.isFrozen(resolution.config.generation?.providerOptions?.nested)).toBe(true);
 
   const snapshot = resolveConfigurationSnapshot(new ResourceRegistry(), {
-    definition: { inline: { prompt: "Snapshot generation." } },
+    prompt: "Snapshot generation.",
     model,
     generation: { temperature: 0.25, maxTokens: 77, providerOptions: { mode: "test" } },
   });

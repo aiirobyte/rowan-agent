@@ -11,6 +11,7 @@ import {
   SqliteStore,
   brandConfigToken,
   resolveConfigurationSnapshot,
+  validateAgentConfiguration,
   type AgentConfiguration,
   type ConfigProvider,
 } from "../../src/runtime/index";
@@ -35,7 +36,7 @@ async function expectMinimalInlineRuntime(store: InMemoryStore | SqliteStore): P
   const requests: LlmRequest[] = [];
   const stream = capturingStream(requests);
   const config = (): AgentConfiguration => ({
-    definition: { inline: { prompt: "Inline runtime prompt." } },
+    prompt: "Inline runtime prompt.",
     model,
     stream,
   });
@@ -81,7 +82,7 @@ test("minimal inline configuration runs with SqliteStore and deterministic auto 
 test("resolveConfigurationSnapshot normalizes inline definitions and partial resource views", () => {
   const registry = new ResourceRegistry();
   const minimal = resolveConfigurationSnapshot(registry, {
-    definition: { inline: { prompt: "Resolve inline." } },
+    prompt: "Resolve inline.",
     model,
   });
   expect(minimal.definition).toMatchObject({
@@ -94,32 +95,26 @@ test("resolveConfigurationSnapshot normalizes inline definitions and partial res
   expect(minimal.identity).toMatch(/^auto:[0-9a-f]{32}$/);
 
   const changed = resolveConfigurationSnapshot(registry, {
-    definition: { inline: { prompt: "Resolve inline." } },
+    prompt: "Resolve inline.",
     model,
     stream: async function* () {},
   });
   expect(changed.identity).toBe(minimal.identity);
 
   const different = resolveConfigurationSnapshot(registry, {
-    definition: { inline: { prompt: "Different prompt." } },
+    prompt: "Different prompt.",
     model,
   });
   expect(different.identity).not.toBe(minimal.identity);
 
   const explicit = resolveConfigurationSnapshot(registry, {
     identity: "explicit-inline-v1",
-    definition: {
-      inline: {
-        name: "custom",
-        prompt: "Custom inline.",
-        tools: ["project-tools"],
-        skills: ["project-skills"],
-        phases: { entryPhaseId: null, phaseIds: [] },
-        contexts: ["project-context"],
-        model: { provider: "inline", id: "model" },
-        metadata: { source: "inline" },
-      },
-    },
+    name: "custom",
+    prompt: "Custom inline.",
+    tools: ["project-tools"],
+    skills: ["project-skills"],
+    phases: { entryPhaseId: null, phaseIds: [] },
+    contexts: [{ name: "project-context", value: { id: "project-context" } }],
     resourceView: { tools: ["project-tools"] },
     model,
   });
@@ -128,7 +123,6 @@ test("resolveConfigurationSnapshot normalizes inline definitions and partial res
     name: "custom",
     description: "custom",
     prompt: "Custom inline.",
-    metadata: { source: "inline" },
   });
   expect(explicit.resourceView).toEqual({
     agents: [],
@@ -138,31 +132,35 @@ test("resolveConfigurationSnapshot normalizes inline definitions and partial res
   });
 
   expect(() => resolveConfigurationSnapshot(registry, {
-    definition: { inline: { prompt: "   " } },
+    prompt: "   ",
     model,
   })).toThrow(/prompt/);
   expect(() => resolveConfigurationSnapshot(registry, {
-    definition: { inline: { prompt: "Invalid tools", tools: "not-an-array" as never } },
+    prompt: "Invalid tools",
+    tools: "not-an-array" as never,
     model,
   })).toThrow(/tools/);
   expect(() => resolveConfigurationSnapshot(registry, {
-    definition: { inline: { prompt: "Invalid metadata", metadata: { bad: undefined } as never } },
+    prompt: "Invalid phases",
+    phases: { entryPhaseId: 4, phaseIds: [] } as never,
     model,
-  })).toThrow(/metadata/);
+  })).toThrow(/phase/);
 });
 
 test("auto identity treats omitted and default inline definition fields identically", () => {
   const registry = new ResourceRegistry();
   const bare = resolveConfigurationSnapshot(registry, {
-    definition: { inline: { prompt: "P" } },
+    prompt: "P",
     model,
   });
   const explicit = resolveConfigurationSnapshot(registry, {
-    definition: { inline: { name: "inline", description: "inline", prompt: "P" } },
+    name: "inline",
+    description: "inline",
+    prompt: "P",
     model,
   });
   const explicitView = resolveConfigurationSnapshot(registry, {
-    definition: { inline: { prompt: "P" } },
+    prompt: "P",
     resourceView: { agents: [], tools: [], skills: [], phases: [] },
     model,
   });
@@ -171,18 +169,63 @@ test("auto identity treats omitted and default inline definition fields identica
   expect(explicitView.identity).toBe(bare.identity);
 });
 
+test("registered definition strings normalize like name objects", async () => {
+  const registry = new ResourceRegistry();
+  await registry.load({
+    kind: "agent",
+    sourceId: "definitions",
+    values: [{ name: "x", description: "X", prompt: "X prompt." }],
+  });
+  const stringDefinition = resolveConfigurationSnapshot(registry, {
+    definition: "x",
+    resourceView: { agents: ["definitions"] },
+    model,
+  });
+  const namedDefinition = resolveConfigurationSnapshot(registry, {
+    definition: { name: "x" },
+    resourceView: { agents: ["definitions"] },
+    model,
+  });
+  expect(stringDefinition.identity).toBe(namedDefinition.identity);
+  expect(stringDefinition.definition).toEqual(namedDefinition.definition);
+});
+
+test("validateAgentConfiguration rejects mixed definition and inline fields", () => {
+  expect(() => validateAgentConfiguration({
+    definition: "x",
+    prompt: "Mixed configuration.",
+    model,
+  } as never)).toThrow(/inline-only fields/);
+});
+
+test("validateAgentConfiguration validates model references and configurations", () => {
+  for (const invalidModel of [null, 42]) {
+    expect(() => validateAgentConfiguration({
+      prompt: "Invalid model.",
+      model: invalidModel,
+    } as never)).toThrow(/config\.model/);
+  }
+
+  expect(validateAgentConfiguration({
+    prompt: "String model reference.",
+    model: "test/string-model",
+  } as never)).toMatchObject({
+    model: { provider: "test", id: "string-model" },
+  });
+  expect(validateAgentConfiguration({
+    prompt: "Model reference metadata.",
+    model: { provider: "test", id: "context-model", contextWindow: 20_000 },
+  } as never)).toMatchObject({
+    model: { provider: "test", id: "context-model", contextWindow: 20_000 },
+  });
+});
+
 test("definition model stays preferred metadata while config.model is host-selected unless a Layer overrides it", async () => {
   const registry = new ResourceRegistry();
   const preferred = { provider: "test", id: "preferred" } as const;
   const layerModel = { provider: "test", id: "layer-override" } as const;
-  const inline = resolveConfigurationSnapshot(registry, {
-    definition: { inline: { prompt: "Inline model.", model: preferred } },
-    model,
-  });
-  expect(inline.definition.model).toEqual(preferred);
-  expect(inline.model).toEqual(model);
-
-  await registry.loadAgents({
+  await registry.load({
+    kind: "agent",
     sourceId: "definitions",
     values: [{ name: "preferred", description: "Preferred.", prompt: "Preferred.", model: preferred }],
   });
@@ -207,7 +250,7 @@ test("InMemoryConfigProvider.delete removes only the deleted Agent's entries and
   const signal = new AbortController().signal;
   const config = (identity: string): AgentConfiguration => ({
     identity,
-    definition: { inline: { prompt: identity } },
+    prompt: identity,
     model,
   });
   const agentA = "delete-agent-a" as AgentId;
@@ -263,7 +306,7 @@ test("AgentRuntime.deleteAgent invokes ConfigProvider.delete and frees old token
   });
   try {
     const agentId = await runtime.createAgent({
-      definition: { inline: { prompt: "Deletable inline agent." } },
+      prompt: "Deletable inline agent.",
       model,
     }, { idempotencyKey: "delete-runtime-agent" });
     const token = tokens.get(agentId)?.[0];
@@ -311,7 +354,7 @@ test("AgentRuntime.deleteAgent tolerates void and failing ConfigProvider.delete 
     });
     try {
       const agentId = await runtime.createAgent({
-        definition: { inline: { prompt: `Delete hook ${mode}.` } },
+        prompt: `Delete hook ${mode}.`,
         model,
       }, { idempotencyKey: `delete-hook-${mode}` });
       await expect(runtime.deleteAgent({

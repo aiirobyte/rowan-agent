@@ -68,10 +68,21 @@ export type LoadResult = Readonly<{
   skipped: readonly ResourceDiagnostic[];
 }>;
 
-export type LoadInput<T> = Readonly<{
+type ResourceSourceInput<T> = Readonly<{
   sourceId: ResourceSourceId;
   directory?: string;
   values?: readonly T[];
+}>;
+
+export type ResourceLoadInput =
+  | (Readonly<{ kind: "agent" }> & ResourceSourceInput<AgentDefinition>)
+  | (Readonly<{ kind: "skill" }> & ResourceSourceInput<Skill>)
+  | (Readonly<{ kind: "phase" }> & ResourceSourceInput<Phase>)
+  | Readonly<{ kind: "tool"; sourceId: ResourceSourceId; values: readonly Tool[]; directory?: never }>;
+
+export type ResourceUnloadInput = Readonly<{
+  kind: ResourceKind;
+  sourceId: ResourceSourceId;
 }>;
 
 export type ResolvedResourceView = Readonly<{
@@ -127,36 +138,22 @@ export class ResourceRegistry {
   private readonly implicitSources = new Map<ResourceKind, ResourceSourceId[]>();
   private revisionSequence = 0;
 
-  async loadAgents(input: LoadInput<AgentDefinition>): Promise<LoadResult> {
+  async load(input: ResourceLoadInput): Promise<LoadResult> {
     assertSourceId(input.sourceId);
-    const collected = await this.collect("agent", input);
-    return this.commit("agent", input.sourceId, collected.values, collected.skipped);
+    if (input.kind === "tool") {
+      if (input.directory !== undefined) {
+        throw new ResourceRegistryError("resource_directory_not_supported", "Tool sources accept inline values only.");
+      }
+      return this.commit("tool", input.sourceId, input.values, []);
+    }
+    const collected = await this.collect(
+      input.kind,
+      input as ResourceSourceInput<RegistryValue>,
+    );
+    return this.commit(input.kind, input.sourceId, collected.values, collected.skipped);
   }
 
-  async loadSkills(input: LoadInput<Skill>): Promise<LoadResult> {
-    assertSourceId(input.sourceId);
-    const collected = await this.collect("skill", input);
-    return this.commit("skill", input.sourceId, collected.values, collected.skipped);
-  }
-
-  async loadPhases(input: LoadInput<Phase>): Promise<LoadResult> {
-    assertSourceId(input.sourceId);
-    const collected = await this.collect("phase", input);
-    return this.commit("phase", input.sourceId, collected.values, collected.skipped);
-  }
-
-  async loadTools(input: Readonly<{
-    sourceId: ResourceSourceId;
-    values: readonly Tool[];
-  }>): Promise<LoadResult> {
-    assertSourceId(input.sourceId);
-    return this.commit("tool", input.sourceId, input.values, []);
-  }
-
-  async unload(input: Readonly<{
-    kind: ResourceKind;
-    sourceId: ResourceSourceId;
-  }>): Promise<LoadResult> {
+  async unload(input: ResourceUnloadInput): Promise<LoadResult> {
     assertSourceId(input.sourceId);
     if (this.hasImplicit(input.kind, input.sourceId)) {
       throw new ResourceRegistryError(
@@ -241,7 +238,7 @@ export class ResourceRegistry {
 
   private async collect<T extends RegistryValue>(
     kind: ResourceKind,
-    input: LoadInput<T>,
+    input: ResourceSourceInput<T>,
   ): Promise<{ values: readonly T[]; skipped: readonly ResourceDiagnostic[] }> {
     const hasDirectory = input.directory !== undefined;
     const hasValues = input.values !== undefined;

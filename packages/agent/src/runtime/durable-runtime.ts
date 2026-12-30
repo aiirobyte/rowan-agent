@@ -1,13 +1,11 @@
 import type { ScopeRef } from "@rowan-agent/models";
 import type { AgentId, ConfigToken, ContextConfiguration, JsonObject, JsonValue, Message, MessageId, RunId, UserContent } from "../runtime-events";
 import { createId, deferred, type Deferred } from "../utils";
-import type { AgentDefinition } from "../harness/definitions";
-import { COMPACT_PHASE_ID, DEFAULT_PHASE_ID } from "../harness/phases/core-phases";
+import { COMPACT_PHASE_ID } from "../harness/phases/core-phases";
 import { preparePhasePayload } from "../harness/phases/input";
-import type { Phase } from "../harness/phases/types";
 import { RunInteractionCancelledError, type RunInteractionRequest } from "../harness/phases/interactions";
-import type { Skill } from "../protocol/agent";
 import { InMemoryExtensionHost } from "../extensions/host";
+import type { ExtensionAgentsRuntimeDelegate } from "../extensions/api";
 import type { ExtensionHost } from "../extensions/types";
 import { ConfigCommandService } from "./config-commands";
 import type {
@@ -25,8 +23,6 @@ import type {
   EventCursor,
   ExecutionToken,
   HistorySeed,
-  InvocationCatalogEntry,
-  InvocationSource,
   MessageRevisionResult,
   OwnedStore,
   Page,
@@ -38,13 +34,11 @@ import type {
   RunSnapshot,
   RunState,
   RunSummary,
-  Tool as DurableTool,
   UserInput,
 } from "./contracts";
 import { assertMetadata, assertStartOptions } from "./contracts";
 import { InMemoryConfigProvider } from "./config-provider";
 import {
-  isConfigurationSnapshot,
   resolveConfigurationSnapshot,
   type AgentConfiguration,
   type ConfigurationSnapshot,
@@ -57,7 +51,7 @@ import { assembleRegisteredExtensions } from "./extensions";
 import { RuntimeBootstrapRegistry, RuntimeExtensionLifetime } from "./extension-lifetime";
 import { LiveInteractions } from "./live-interactions";
 import { pageAgents, pageRuns } from "./read-models";
-import type { LoadInput, LoadResult, ResourceKind } from "./resource-registry";
+import type { LoadResult, ResourceLoadInput, ResourceUnloadInput } from "./resource-registry";
 import {
   abortError,
   controlRunPhase,
@@ -97,6 +91,19 @@ type ConsumerSubscription = {
   caughtUp: Deferred;
   done: Deferred;
 };
+
+type DurableRunDelegate = Readonly<{
+  snapshot(runId: RunId): Promise<RunSnapshot>;
+  observe(runId: RunId, options?: { after?: EventCursor; signal?: AbortSignal }): AsyncIterable<RunEvent>;
+  wait(runId: RunId, options?: { signal?: AbortSignal }): Promise<RunBoundary>;
+  respondInteraction(runId: RunId, input: {
+    interactionId: string;
+    input?: JsonValue;
+    cancel?: boolean;
+    metadata?: JsonObject;
+  }): Promise<void>;
+  cancel(runId: RunId, reason?: string): Promise<RunBoundary>;
+}>;
 
 export class AgentRuntime implements AgentRuntimeContract {
   private readonly concurrency: number;
@@ -181,7 +188,7 @@ export class AgentRuntime implements AgentRuntimeContract {
       ...(this.retryDelayMs === undefined ? {} : { retryDelayMs: this.retryDelayMs }),
       isClosed: () => this.closed,
       requireAgent: (agentId) => this.requireAgent(agentId),
-      resolveConfig: (config) => this.resolveConfig(config),
+      resolveConfig: (config) => this.resolveConfiguration(config),
       configurationAssemblyFor: (agent, token, scope) => this.configurationAssemblyFor(agent, token, scope),
       archiveDirFor: (agentId) => this.archiveDirFor(agentId),
       cancelLiveInteractions: (runId, reason) => this.cancelLiveInteractions(runId, reason),
@@ -206,7 +213,16 @@ export class AgentRuntime implements AgentRuntimeContract {
     const extensions = new RuntimeExtensionLifetime({ host });
     const runtime = new AgentRuntime({ ...options, configs, concurrency, host }, owned, new RuntimeBootstrapRegistry(extensions));
     try {
-      runtime.resources.extensionRunner.setRuntime(runtime);
+      const extensionAgentsRuntimeDelegate: ExtensionAgentsRuntimeDelegate = {
+        listAgents: (input) => runtime.listAgents(input),
+        history: (agentId) => runtime.history(agentId),
+        contextStatus: (agentId, contextOptions) => runtime.contextStatus(agentId, contextOptions),
+        listRuns: (input) => runtime.listRuns(input),
+        snapshot: (runId) => runtime.snapshot(runId),
+        runPhase: (agentId, phaseOptions) => runtime.runPhase(agentId, phaseOptions),
+        consume: (input) => runtime.consume(input),
+      };
+      runtime.resources.extensionRunner.setRuntime(extensionAgentsRuntimeDelegate);
       await runtime.resources.ensureCoreResources();
       await options.bootstrap?.(runtime.resources);
       runtime.startHeartbeat();
@@ -241,40 +257,17 @@ export class AgentRuntime implements AgentRuntimeContract {
     this.resources.extensionRunner.dropRunState(runId);
   }
 
-  async loadAgents(input: LoadInput<AgentDefinition>): Promise<LoadResult> {
+  async load(input: ResourceLoadInput): Promise<LoadResult> {
     this.assertOpen();
-    return this.resources.loadAgents(input);
+    return this.resources.load(input);
   }
 
-  async loadSkills(input: LoadInput<Skill>): Promise<LoadResult> {
+  async unload(input: ResourceUnloadInput): Promise<LoadResult> {
     this.assertOpen();
-    return this.resources.loadSkills(input);
-  }
-
-  async loadPhases(input: LoadInput<Phase>): Promise<LoadResult> {
-    this.assertOpen();
-    if ("values" in input && input.values) {
-      for (const phase of input.values) {
-        await this.resources.extensionRunner.activatePhase(phase, undefined, input.sourceId);
-      }
-    }
-    return this.resources.loadPhases(input);
-  }
-
-  async loadTools(input: Readonly<{ sourceId: string; values: readonly DurableTool[] }>): Promise<LoadResult> {
-    this.assertOpen();
-    return this.resources.loadTools(input);
-  }
-
-  async unload(input: Readonly<{ kind: ResourceKind; sourceId: string }>): Promise<LoadResult> {
-    this.assertOpen();
-    if (input.kind === "phase") {
-      await this.resources.extensionRunner.deactivatePhasesForSource(input.sourceId);
-    }
     return this.resources.unload(input);
   }
 
-  async createAgent(config: AgentConfiguration, options: { idempotencyKey?: string; metadata?: JsonObject; historySeed?: HistorySeed } = {}): Promise<AgentId> {
+  async createAgent(config: AgentConfiguration | ConfigurationSnapshot, options: { idempotencyKey?: string; metadata?: JsonObject; historySeed?: HistorySeed } = {}): Promise<AgentId> {
     this.assertOpen();
     return this.commands.createAgent({
       config,
@@ -284,7 +277,7 @@ export class AgentRuntime implements AgentRuntimeContract {
     });
   }
 
-  async updateAgentConfig(agentId: AgentId, config: AgentConfiguration, options: { idempotencyKey: string }): Promise<void> {
+  async updateAgentConfig(agentId: AgentId, config: AgentConfiguration | ConfigurationSnapshot, options: { idempotencyKey: string }): Promise<void> {
     this.assertOpen();
     await this.commands.updateAgentConfig({ agentId, config, idempotencyKey: options.idempotencyKey });
   }
@@ -326,7 +319,7 @@ export class AgentRuntime implements AgentRuntimeContract {
     return this.owned.compact(input);
   }
 
-  async contextStatus(agentId: AgentId, options: { contextWindow?: number } = {}): Promise<ContextStatus> {
+  private async contextStatus(agentId: AgentId, options: { contextWindow?: number } = {}): Promise<ContextStatus> {
     this.assertOpen();
     const agent = await this.requireAgent(agentId);
     const contextWindow = options.contextWindow ?? await this.resolveContextWindow(agent);
@@ -358,7 +351,7 @@ export class AgentRuntime implements AgentRuntimeContract {
     const existing = active.find((run) => controlRunPhase(run) === options.phase);
     // Reuse preserves the original Run's metadata; a later request does not
     // rewrite the identity or host correlation data of the active Control Run.
-    if (existing) return new DurableRun(this, existing.id);
+    if (existing) return this.createRunHandle(existing.id);
     // A suspended input-required Run does not occupy the execution slot. A
     // held input-required Run still does, because its execution is alive.
     const blocking = active.find((run) => !isControlRun(run)
@@ -382,7 +375,7 @@ export class AgentRuntime implements AgentRuntimeContract {
       idempotencyKey: options.idempotencyKey ?? createId(`phase-${options.phase}`),
     });
     void this.pump();
-    return new DurableRun(this, run.id);
+    return this.createRunHandle(run.id);
   }
 
   async compactContext(agentId: AgentId, options: { input?: UserInput; instructions?: string; idempotencyKey?: string } = {}): Promise<AgentRun> {
@@ -434,7 +427,7 @@ export class AgentRuntime implements AgentRuntimeContract {
           reason: resolution.kind === "deferred" ? "Configuration is deferred." : resolution.reason,
         });
       }
-      const config = this.resolveConfig(resolution.config);
+      const config = this.resolveConfiguration(resolution.config);
       latestSnapshot = config;
       const assembly = assembleRegisteredExtensions(config, this.resources.extensionRunner, {
         toolArchiveDir: this.archiveDirFor(agentId),
@@ -459,7 +452,7 @@ export class AgentRuntime implements AgentRuntimeContract {
         if (latestSnapshot === undefined) {
           try {
             const resolution = await this.commands.resolve({ agent, token: agent.currentConfigToken });
-            if (resolution.kind === "available") latestSnapshot = this.resolveConfig(resolution.config);
+            if (resolution.kind === "available") latestSnapshot = this.resolveConfiguration(resolution.config);
           } catch {
             latestSnapshot = undefined;
           }
@@ -499,11 +492,22 @@ export class AgentRuntime implements AgentRuntimeContract {
     this.executions.get(run.id)?.onRevision(run.revision);
     this.liveInteractions.resolveReplied(run);
     void this.pump();
-    return new DurableRun(this, run.id);
+    return this.createRunHandle(run.id);
   }
 
   run(runId: RunId): AgentRun {
-    return new DurableRun(this, runId);
+    return this.createRunHandle(runId);
+  }
+
+  private createRunHandle(runId: RunId): AgentRun {
+    const delegate: DurableRunDelegate = {
+      snapshot: (id) => this.snapshot(id),
+      observe: (id, options) => this.observe(id, options),
+      wait: (id, options) => this.wait(id, options),
+      respondInteraction: (id, input) => this.respondInteraction(id, input),
+      cancel: (id, reason) => this.cancel(id, reason),
+    };
+    return new DurableRun(delegate, runId);
   }
 
   async listAgents(input: { after?: import("../runtime-events").AgentListCursor; limit?: number } = {}): Promise<Page<AgentSummary, import("../runtime-events").AgentListCursor>> {
@@ -514,55 +518,6 @@ export class AgentRuntime implements AgentRuntimeContract {
   async listRuns(input: { agentId?: AgentId; states?: readonly RunState[]; after?: import("../runtime-events").RunListCursor; limit?: number } = {}): Promise<Page<RunSummary, import("../runtime-events").RunListCursor>> {
     this.assertOpen();
     return pageRuns(await this.owned.listRuns(input), { ...input, storeIncarnation: this.storeIncarnation });
-  }
-
-  async listInvocations(agentId: AgentId, options: { source: InvocationSource }): Promise<readonly InvocationCatalogEntry[]> {
-    this.assertOpen();
-    if (!options || !["auto", "implicit", "external"].includes(options.source)) {
-      throw new TypeError("options.source must be auto, implicit, or external");
-    }
-    const agent = await this.requireAgent(agentId);
-    if (!agent.currentConfigToken) throw new RuntimeError("agent_not_found", { agentId });
-    const resolution = await this.commands.resolve({ agent, token: agent.currentConfigToken });
-    if (resolution.kind !== "available") {
-      throw new RuntimeError("configuration_unavailable", {
-        agentId,
-        retryable: resolution.kind === "deferred",
-        reason: resolution.kind === "deferred" ? "Configuration is deferred." : resolution.reason,
-      });
-    }
-    const config = this.resolveConfig(resolution.config);
-    const assembly = assembleRegisteredExtensions(config, this.resources.extensionRunner, {
-      toolArchiveDir: this.archiveDirFor(agentId),
-    });
-    const phases = [...(assembly.context.phases?.phases.values() ?? [])]
-      .filter((phase) => options.source === "external"
-        || (options.source === "auto" ? !phase.disableAutoInvocation : !phase.disableImplicitInvocation))
-      .filter((phase) => options.source !== "implicit" || phase.name !== DEFAULT_PHASE_ID);
-    const skills = assembly.context.skills.filter((skill) => options.source === "external"
-      || (options.source === "auto"
-        ? !(skill.disableAutoInvocation ?? skill.disableModelInvocation)
-        : !skill.disableImplicitInvocation));
-    return [
-      ...phases.map((phase) => ({
-        kind: "phase" as const,
-        name: phase.name,
-        description: phase.description,
-        ...(phase.input === undefined ? {} : { input: phase.input }),
-        ...(phase.core ? { core: true } : {}),
-        disableAutoInvocation: phase.disableAutoInvocation ?? false,
-        disableImplicitInvocation: phase.disableImplicitInvocation ?? false,
-        filePath: phase.filePath,
-      })),
-      ...skills.map((skill) => ({
-        kind: "skill" as const,
-        name: skill.name,
-        description: skill.description,
-        disableAutoInvocation: skill.disableAutoInvocation ?? skill.disableModelInvocation ?? false,
-        disableImplicitInvocation: skill.disableImplicitInvocation ?? false,
-        filePath: skill.filePath,
-      })),
-    ];
   }
 
   async consume(input: { consumerId: string; signal: AbortSignal; onEvent(event: DurableRunEvent, context: Readonly<{ signal: AbortSignal }>): void | Promise<void> }): Promise<DurableConsumer> {
@@ -596,10 +551,6 @@ export class AgentRuntime implements AgentRuntimeContract {
     return this.liveInteractions.wait(runId, request, signal, execution, expectedRevision, onRevision);
   }
 
-  onProvidersChanged(listener: () => void): () => void {
-    return this.resources.extensionRunner.onProvidersChanged(listener);
-  }
-
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -619,7 +570,7 @@ export class AgentRuntime implements AgentRuntimeContract {
     await this.owned.sealAndReleaseOwner();
   }
 
-  async snapshot(runId: RunId): Promise<RunSnapshot> {
+  private async snapshot(runId: RunId): Promise<RunSnapshot> {
     this.assertOpen();
     return this.owned.snapshotRun(runId);
   }
@@ -629,7 +580,7 @@ export class AgentRuntime implements AgentRuntimeContract {
     return this.owned.history(agentId);
   }
 
-  async respondInteraction(runId: RunId, input: { interactionId: string; input?: JsonValue; cancel?: boolean; metadata?: JsonObject }): Promise<void> {
+  private async respondInteraction(runId: RunId, input: { interactionId: string; input?: JsonValue; cancel?: boolean; metadata?: JsonObject }): Promise<void> {
     this.assertOpen();
     if (input.metadata !== undefined) assertMetadata(input.metadata, "input.metadata");
     const live = this.liveInteractions.get(runId, input.interactionId);
@@ -654,7 +605,7 @@ export class AgentRuntime implements AgentRuntimeContract {
           try {
             const resolution = await this.commands.resolve({ agent, token: agent.currentConfigToken });
             if (resolution.kind === "available") {
-              const latest = this.resolveConfig(resolution.config);
+              const latest = this.resolveConfiguration(resolution.config);
               pinnedConfigToken = await this.commands.storeSnapshot({
                 agent,
                 config: latest,
@@ -697,7 +648,7 @@ export class AgentRuntime implements AgentRuntimeContract {
     if (answered.state === "queued") void this.pump();
   }
 
-  async cancel(runId: RunId, reason?: string): Promise<RunBoundary> {
+  private async cancel(runId: RunId, reason?: string): Promise<RunBoundary> {
     this.assertOpen();
     this.cancelLiveInteractions(runId, reason ?? "Agent run stopped.");
     const done = this.executionDone.get(runId);
@@ -798,7 +749,7 @@ export class AgentRuntime implements AgentRuntimeContract {
     if (!caughtUp) subscription.caughtUp.resolve();
   }
 
-  async *observe(runId: RunId, options: { after?: EventCursor; signal?: AbortSignal } = {}): AsyncIterable<RunEvent> {
+  private async *observe(runId: RunId, options: { after?: EventCursor; signal?: AbortSignal } = {}): AsyncIterable<RunEvent> {
     let cursor = options.after;
     const subscription = this.transientEvents.subscribe(runId);
     let nextRunStateCheckAtMs = 0;
@@ -875,7 +826,7 @@ export class AgentRuntime implements AgentRuntimeContract {
     }
   }
 
-  async wait(runId: RunId, options: { signal?: AbortSignal } = {}): Promise<RunBoundary> {
+  private async wait(runId: RunId, options: { signal?: AbortSignal } = {}): Promise<RunBoundary> {
     while (true) {
       if (options.signal?.aborted) throw abortError();
       const snapshot = await this.snapshot(runId);
@@ -885,7 +836,7 @@ export class AgentRuntime implements AgentRuntimeContract {
   }
 
   async runOnce(
-    config: AgentConfiguration,
+    config: AgentConfiguration | ConfigurationSnapshot,
     input: UserInput,
     options: RunOnceOptions = {},
   ): Promise<RunOnceResult> {
@@ -898,15 +849,15 @@ export class AgentRuntime implements AgentRuntimeContract {
 
   /** Resolve one stored configuration to the snapshot this execution uses. A
    * stored snapshot is already source-qualified and is used as it stands. */
-  private resolveConfig(config: AgentConfiguration | ConfigurationSnapshot): ConfigurationSnapshot {
-    return isConfigurationSnapshot(config) ? config : resolveConfigurationSnapshot(this.resources, config);
+  resolveConfiguration(config: AgentConfiguration | ConfigurationSnapshot): ConfigurationSnapshot {
+    return resolveConfigurationSnapshot(this.resources, config);
   }
 
   private async resolveContextWindow(agent: AgentRecord): Promise<number> {
     if (!agent.currentConfigToken) return 128_000;
     const resolution = await this.commands.resolve({ agent, token: agent.currentConfigToken });
     if (resolution.kind !== "available") return 128_000;
-    return resolveContextWindowForConfig(this.resolveConfig(resolution.config));
+    return resolveContextWindowForConfig(this.resolveConfiguration(resolution.config));
   }
 
   private async requireAgent(agentId: AgentId): Promise<AgentRecord> {
@@ -938,7 +889,7 @@ export class AgentRuntime implements AgentRuntimeContract {
     try {
       const resolution = await this.commands.resolve({ agent, token });
       if (resolution.kind !== "available") return undefined;
-      const snapshot = this.resolveConfig(resolution.config);
+      const snapshot = this.resolveConfiguration(resolution.config);
       const assembly = assembleRegisteredExtensions(snapshot, this.resources.extensionRunner, {
         toolArchiveDir: this.archiveDirFor(agent.id),
         ...(scope === undefined ? {} : { scope }),
@@ -960,7 +911,7 @@ export class AgentRuntime implements AgentRuntimeContract {
 }
 
 class DurableRun implements AgentRun {
-  constructor(private readonly runtime: AgentRuntime, readonly id: RunId) {}
+  constructor(private readonly runtime: DurableRunDelegate, readonly id: RunId) {}
   snapshot(): Promise<RunSnapshot> { return this.runtime.snapshot(this.id); }
   observe(options?: { after?: EventCursor; signal?: AbortSignal }): AsyncIterable<RunEvent> { return this.runtime.observe(this.id, options); }
   wait(options?: { signal?: AbortSignal }): Promise<RunBoundary> { return this.runtime.wait(this.id, options); }

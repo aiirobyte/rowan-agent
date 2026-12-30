@@ -588,10 +588,10 @@ async function createConfiguredAgent(
       configs,
       bootstrap: async (registry: any) => {
         await registry.loadExtensions(extensions);
-        await registry.loadAgents({ sourceId: CLI_SOURCE, values: [definition] });
-        if (skills.length > 0) await registry.loadSkills({ sourceId: CLI_SOURCE, values: skills });
+        await registry.load({ kind: "agent", sourceId: CLI_SOURCE, values: [definition] });
+        if (skills.length > 0) await registry.load({ kind: "skill", sourceId: CLI_SOURCE, values: skills });
         if (phaseIds.length > 0) {
-          await registry.loadPhases({ sourceId: CLI_SOURCE, values: [...resources.phases.phases.values()] });
+          await registry.load({ kind: "phase", sourceId: CLI_SOURCE, values: [...resources.phases.phases.values()] });
         }
       },
     });

@@ -221,7 +221,7 @@ test("provider interact resolves when answered and live interaction is visible o
     // Wait until snapshot shows the live interaction while run is running
     let interactionId: string | undefined;
     for (let i = 0; i < 50; i++) {
-      const snap = await runtime.snapshot(run.id);
+      const snap = await run.snapshot();
       if ("interactions" in snap && snap.interactions && snap.interactions.length > 0) {
         interactionId = snap.interactions[0]!.id;
         expect(snap.interactions[0]!.prompt).toBe("Do you confirm deployment?");
@@ -234,7 +234,7 @@ test("provider interact resolves when answered and live interaction is visible o
     expect(interactionId).toBeDefined();
 
     // Respond to the live interaction
-    await runtime.respondInteraction(run.id, {
+    await run.respondInteraction({
       interactionId: interactionId!,
       input: "confirmed_by_user",
     });
@@ -281,7 +281,7 @@ test("provider interact rejects when cancelled or run is aborted", async () => {
 
     // Wait until interaction is pending
     for (let i = 0; i < 50; i++) {
-      const snap = await runtime.snapshot(run.id);
+      const snap = await run.snapshot();
       if ("interactions" in snap && snap.interactions && snap.interactions.length > 0) break;
       await Bun.sleep(20);
     }
@@ -339,7 +339,7 @@ test("provider tools.report produces tool_state_changed event with tool_call rep
 
     const observedEvents: any[] = [];
     const observer = (async () => {
-      for await (const event of runtime.observe(run.id)) {
+      for await (const event of run.observe()) {
         observedEvents.push(event);
       }
     })();
@@ -382,7 +382,7 @@ test("a provider-reported tool call records how many content blocks streamed bef
     const run = await runtime.start(agentId, "list files", { idempotencyKey: "run-report-position-key" });
     const observed: any[] = [];
     const observer = (async () => {
-      for await (const event of runtime.observe(run.id)) observed.push(event);
+      for await (const event of run.observe()) observed.push(event);
     })();
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     await observer;
@@ -462,7 +462,7 @@ test("durable provider tool reporting survives runtime reload / SQLite persisten
     try {
       // Replay via runtime.observe after reload
       const observedEvents: any[] = [];
-      for await (const event of runtime2.observe(run.id)) {
+      for await (const event of runtime2.run(run.id).observe()) {
         observedEvents.push(event);
       }
       const observedToolEvents = observedEvents.filter((e) => e.kind === "tool_state_changed");

@@ -1072,6 +1072,11 @@ export class ExtensionRunner {
   }
 
   private notifyProvidersChanged(): void {
+    try {
+      this.host.onProvidersChanged?.();
+    } catch (err) {
+      console.error("[extension-runner] Host providers-changed callback failed:", err);
+    }
     for (const listener of this.providersChangedListeners) {
       try {
         listener();

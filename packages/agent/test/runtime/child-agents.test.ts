@@ -104,8 +104,8 @@ async function setup(options: {
     concurrency: 4,
     bootstrap: async (registry) => {
       if (options.extensions) await registry.loadExtensions(options.extensions);
-      await registry.loadAgents({ sourceId: TEST_SOURCE, values: definitions });
-      await registry.loadPhases({ sourceId: TEST_SOURCE, values: [launch, ...childPhases] });
+      await registry.load({ kind: "agent", sourceId: TEST_SOURCE, values: definitions });
+      await registry.load({ kind: "phase", sourceId: TEST_SOURCE, values: [launch, ...childPhases] });
     },
   });
   return { runtime, store, parentId, childConfiguration, parentRun, view, restart };
@@ -551,7 +551,7 @@ test("owner loss during a held child Tool Call reports the failure to its parent
       toolCallIds: [reserved.toolCall.id],
     } as const;
     await expect(recovered.run(childRun.id).wait()).resolves.toEqual({ type: "failed", failure });
-    expect(await recovered.snapshot(childRun.id)).toMatchObject({ state: "failed", failure });
+    expect(await recovered.run(childRun.id).snapshot()).toMatchObject({ state: "failed", failure });
 
     const report = await eventually(async () => {
       const reports = reportsOf(await userMessages(recovered!, fixture.parentId), "rowan.child-outcome");
@@ -632,8 +632,8 @@ test("a live Interaction raised while the child's tool runs reaches the parent, 
       interactionKind: "permission",
     });
     expect(report!.content).toMatchObject({ prompt: "Allow writing to secrets.txt?", payload: { path: "secrets.txt" } });
-    await expect(fixture.runtime.snapshot(child!.runId)).resolves.toMatchObject({ state: "input_required", interactions: [{ id: report!.content.interactionId, phase: "work" }] });
-    await fixture.runtime.respondInteraction(child!.runId, { interactionId: report!.content.interactionId, input: "allow" });
+    await expect(fixture.runtime.run(child!.runId).snapshot()).resolves.toMatchObject({ state: "input_required", interactions: [{ id: report!.content.interactionId, phase: "work" }] });
+    await fixture.runtime.run(child!.runId).respondInteraction({ interactionId: report!.content.interactionId, input: "allow" });
     await expect(fixture.runtime.run(child!.runId).wait()).resolves.toMatchObject({ type: "completed" });
     expect(toolOutcome).toMatchObject({ ok: true });
   } finally {
@@ -679,7 +679,7 @@ test("a second held child Interaction reaches the parent, and each durable repor
     if (boundary.type !== "input_required") throw new Error("Expected two held child Interactions.");
     expect(boundary.interactions).toHaveLength(2);
     for (const interaction of boundary.interactions) {
-      await fixture.runtime.respondInteraction(child!.runId, { interactionId: interaction.id, input: "allow" });
+      await fixture.runtime.run(child!.runId).respondInteraction({ interactionId: interaction.id, input: "allow" });
     }
     await expect(fixture.runtime.run(child!.runId).wait()).resolves.toMatchObject({ type: "completed" });
     expect(answers).toEqual(["allow", "allow"]);

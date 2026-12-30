@@ -114,32 +114,37 @@ test("Skill, Context, and Phase selections use the same Core-retaining rule", as
         system = request.system ?? "";
         yield { type: "done", response: stopResponse("done") };
       };
-      const agentId = await createAgentWith(runtime, {
-        identity: name,
-        definition: {
-          name,
-          description: name,
-          prompt: "Shared selection.",
-          skills: selection.skills,
-          contexts: selection.contexts,
-          phases: { entryPhaseId: null, phaseIds: selection.phaseIds },
-        },
+      const definition = {
+        name,
+        description: name,
+        prompt: "Shared selection.",
+        skills: selection.skills,
+        contexts: selection.contexts,
+        phases: { entryPhaseId: null, phaseIds: selection.phaseIds },
+      };
+      const view = await seedResources(runtime, {
+        agents: [definition],
         skills: [skill("alpha"), skill("beta")],
         phases: [phase("review")],
+      });
+      const config = configuration({
+        identity: name,
+        definition: name,
+        view,
+        model: { provider: "test", id: "model" },
         contexts: [
           { name: "project", value: { id: "p" } },
           { name: "secret", value: { id: "s" } },
         ],
         stream,
-        options: { idempotencyKey: `${name}-agent` },
       });
+      const snapshot = runtime.resolveConfiguration(config);
+      const agentId = await runtime.createAgent(config, { idempotencyKey: `${name}-agent` });
       const run = await runtime.start(agentId, "go", { idempotencyKey: `${name}-run` });
       await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
       return {
         system,
-        phases: (await runtime.listInvocations(agentId, { source: "external" }))
-          .filter((entry) => entry.kind === "phase")
-          .map(({ name: phaseName }) => phaseName),
+        phases: [...snapshot.resources.phases!.phases.keys()],
       };
     };
 
@@ -214,7 +219,7 @@ test("Definition Layer can remove inherited resources but cannot restore or wide
     const config = {
       ...baseConfig,
       definition: {
-        ...baseConfig.definition,
+        name: definition.name,
         layer: {
           tools: ["-keeper"],
           skills: ["-alpha"],
@@ -227,9 +232,8 @@ test("Definition Layer can remove inherited resources but cannot restore or wide
     const run = await runtime.start(agentId, "go", { idempotencyKey: "layer-removal-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(observedTools).toEqual(["read", "bash", "edit", "write"]);
-    expect((await runtime.listInvocations(agentId, { source: "external" }))
-      .filter((entry) => entry.kind === "phase")
-      .map(({ name }) => name)).toEqual(["default", "stop"]);
+    expect([...runtime.resolveConfiguration(config).resources.phases!.phases.keys()])
+      .toEqual(["default", "stop"]);
     expect(warnings.mock.calls.some(([message]) =>
       String(message).includes('Tool "hidden"'))).toBe(false);
   } finally {
@@ -267,7 +271,7 @@ test("Definition Layer cannot restore a Tool removed by its parent", async () =>
     const agentId = await runtime.createAgent({
       ...baseConfig,
       definition: {
-        ...baseConfig.definition,
+        name: definition.name,
         layer: { tools: ["keeper"] },
       },
     }, { idempotencyKey: "parent-removed-agent" });

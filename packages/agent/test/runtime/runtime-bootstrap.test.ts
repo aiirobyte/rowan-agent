@@ -18,7 +18,7 @@ test("AgentRuntime does not become ready or start scheduling before bootstrap co
     store,
     bootstrap: async (registry) => {
       entered = true;
-      await registry.loadTools({ sourceId: "bootstrap", values: [tool("ready")] });
+      await registry.load({ kind: "tool", sourceId: "bootstrap", values: [tool("ready")] });
       await gate;
     },
   });

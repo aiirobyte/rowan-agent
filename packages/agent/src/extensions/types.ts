@@ -53,6 +53,7 @@ export interface ExtensionStateStore {
 }
 
 export interface ExtensionHost {
+  onProvidersChanged?(): void;
   getConfig(
     extensionId: string,
     scope?: ScopeRef,

@@ -178,10 +178,10 @@ async function seedAgentResources(
   }>,
 ) {
   const { definition } = input;
-  await runtime.loadAgents({ sourceId: TEST_SOURCE, values: [definition] });
-  if (input.tools) await runtime.loadTools({ sourceId: TEST_SOURCE, values: input.tools });
-  if (input.skills) await runtime.loadSkills({ sourceId: TEST_SOURCE, values: input.skills });
-  if (input.phases) await runtime.loadPhases({ sourceId: TEST_SOURCE, values: input.phases });
+  await runtime.load({ kind: "agent", sourceId: TEST_SOURCE, values: [definition] });
+  if (input.tools) await runtime.load({ kind: "tool", sourceId: TEST_SOURCE, values: input.tools });
+  if (input.skills) await runtime.load({ kind: "skill", sourceId: TEST_SOURCE, values: input.skills });
+  if (input.phases) await runtime.load({ kind: "phase", sourceId: TEST_SOURCE, values: input.phases });
 }
 
 test("a configuration change made while a Turn streams leaves that Turn alone", async () => {
@@ -223,12 +223,12 @@ test("a configuration change made while a Turn streams leaves that Turn alone", 
 
     await runtime.updateAgentConfig(agentId, configuration({
       identity: "turn-in-flight",
-      definition: config.definition.name,
+      definition: config.definition,
       view: ALL_SOURCES,
       model: { provider: "test", id: "model-b" },
       stream: streamB,
     }), { idempotencyKey: "switch-to-b" });
-    await runtime.loadTools({ sourceId: TEST_SOURCE, values: [tool("probe"), tool("added")] });
+    await runtime.load({ kind: "tool", sourceId: TEST_SOURCE, values: [tool("probe"), tool("added")] });
     release();
 
     await expect(first.wait()).resolves.toMatchObject({ type: "completed" });
@@ -273,7 +273,7 @@ test("a lossy stored prefix snapshot does not fail a new Turn", async () => {
     if (!token) throw new Error("Expected a prefix Config Token.");
     configs.markLossy(token);
 
-    await runtime.loadTools({ sourceId: TEST_SOURCE, values: [tool("base"), tool("added")] });
+    await runtime.load({ kind: "tool", sourceId: TEST_SOURCE, values: [tool("base"), tool("added")] });
     await expect((await runtime.start(agentId, "second", { idempotencyKey: "lossy-r2" })).wait())
       .resolves.toMatchObject({ type: "completed" });
 
@@ -326,8 +326,8 @@ test("a resource change keeps the prefix bytes and removed Tools wait for compac
     await expect(first.wait()).resolves.toMatchObject({ type: "completed" });
     const r1 = requests[0]!;
 
-    await runtime.loadTools({ sourceId: TEST_SOURCE, values: [] });
-    await runtime.loadSkills({ sourceId: TEST_SOURCE, values: [skill("s", "Skill S is available.")] });
+    await runtime.load({ kind: "tool", sourceId: TEST_SOURCE, values: [] });
+    await runtime.load({ kind: "skill", sourceId: TEST_SOURCE, values: [skill("s", "Skill S is available.")] });
     const second = await runtime.start(agentId, "second", { idempotencyKey: "r2" });
     await expect(second.wait()).resolves.toMatchObject({ type: "completed" });
     const r2 = requests[1]!;
@@ -391,7 +391,7 @@ test("nothing is added when nothing changed", async () => {
 
     await runtime.updateAgentConfig(agentId, configuration({
       identity: config.identity,
-      definition: config.definition.name,
+      definition: config.definition,
       view: config.resourceView,
       model: config.model,
       stream,
@@ -461,7 +461,7 @@ test("after restart a permission inside a Turn keeps its configuration", async (
       await expect(run.wait()).resolves.toMatchObject({ type: "input_required" });
       await firstRuntime.updateAgentConfig(agentId, configuration({
         identity: "permission-restart",
-        definition: created.config.definition.name,
+        definition: created.config.definition,
         view: ALL_SOURCES,
         model: { provider: "test", id: "model-b" },
         stream: streamB,
@@ -537,10 +537,10 @@ test("after restart a turn boundary reply uses the new configuration", async () 
       firstRunId = firstRun.id;
       const firstBoundary = await firstRun.wait();
       expect(firstBoundary).toMatchObject({ type: "input_required" });
-      await firstRuntime.loadTools({ sourceId: TEST_SOURCE, values: [tool("added")] });
+      await firstRuntime.load({ kind: "tool", sourceId: TEST_SOURCE, values: [tool("added")] });
       await firstRuntime.updateAgentConfig(agentId, configuration({
         identity: "boundary-restart",
-        definition: created.config.definition.name,
+        definition: created.config.definition,
         view: ALL_SOURCES,
         model: { provider: "test", id: "model-b" },
         stream: streamB,
@@ -595,7 +595,7 @@ test("a model switch also swaps the stream", async () => {
     await expect((await runtime.start(agentId, "one", { idempotencyKey: "one" })).wait()).resolves.toMatchObject({ type: "completed" });
     await runtime.updateAgentConfig(agentId, configuration({
       identity: config.identity,
-      definition: config.definition.name,
+      definition: config.definition,
       view: config.resourceView,
       model: { provider: "test", id: "model-b" },
       stream: streamB,
@@ -626,7 +626,7 @@ test("a removed current Phase restarts the Turn at the entry Phase", async () =>
     await expect((await runtime.start(agentId, "hello", { idempotencyKey: "run-1" })).wait())
       .resolves.toMatchObject({ type: "input_required" });
 
-    await runtime.loadPhases({ sourceId: TEST_SOURCE, values: [phase("q", "Q phase content")] });
+    await runtime.load({ kind: "phase", sourceId: TEST_SOURCE, values: [phase("q", "Q phase content")] });
     const reply = await runtime.start(agentId, "reply", { idempotencyKey: "run-2" });
     await expect(reply.wait()).resolves.toMatchObject({ type: "input_required" });
     const latest = requests.at(-1)!;
@@ -656,13 +656,14 @@ test("a Run suspended in the Phase-less entry Loop starts a new entry Phase", as
     const first = await runtime.start(agentId, "hello", { idempotencyKey: "entry-r1" });
     await expect(first.wait()).resolves.toMatchObject({ type: "input_required" });
 
-    await runtime.loadAgents({
+    await runtime.load({
+      kind: "agent",
       sourceId: TEST_SOURCE,
       values: [{ ...definition, phases: { entryPhaseId: "p", phaseIds: ["-default"] } }],
     });
     await runtime.updateAgentConfig(agentId, configuration({
       identity: config.identity,
-      definition: config.definition.name,
+      definition: config.definition,
       view: config.resourceView,
       model: config.model,
       stream,
@@ -699,10 +700,10 @@ test("answering a turn-boundary interaction starts a new Turn with the notice", 
     const boundary = await run.wait();
     if (boundary.type !== "input_required") throw new Error("Expected input_required");
 
-    await runtime.loadTools({ sourceId: TEST_SOURCE, values: [tool("added")] });
+    await runtime.load({ kind: "tool", sourceId: TEST_SOURCE, values: [tool("added")] });
     await runtime.updateAgentConfig(agentId, configuration({
       identity: config.identity,
-      definition: config.definition.name,
+      definition: config.definition,
       view: config.resourceView,
       model: { provider: "test", id: "model-b" },
       stream: streamB,

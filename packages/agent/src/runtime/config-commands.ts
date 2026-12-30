@@ -18,7 +18,7 @@ export class ConfigCommandService {
     private readonly storeIncarnation: string,
   ) {}
 
-  async createAgent(input: { config: AgentConfiguration; metadata?: JsonObject; parentAgentId?: AgentId; historySeed?: HistorySeed; idempotencyKey: string; signal?: AbortSignal }): Promise<AgentId> {
+  async createAgent(input: { config: AgentConfiguration | ConfigurationSnapshot; metadata?: JsonObject; parentAgentId?: AgentId; historySeed?: HistorySeed; idempotencyKey: string; signal?: AbortSignal }): Promise<AgentId> {
     const config = normalizeAgentConfiguration(input.config);
     const reserved = await this.store.reserveAgent({
       idempotencyKey: input.idempotencyKey,
@@ -43,7 +43,7 @@ export class ConfigCommandService {
     return reserved.id;
   }
 
-  async updateAgentConfig(input: { agentId: AgentId; config: AgentConfiguration; idempotencyKey: string; signal?: AbortSignal }): Promise<void> {
+  async updateAgentConfig(input: { agentId: AgentId; config: AgentConfiguration | ConfigurationSnapshot; idempotencyKey: string; signal?: AbortSignal }): Promise<void> {
     const config = normalizeAgentConfiguration(input.config);
     const agent = await this.findAgent(input.agentId);
     const operationId = this.operationId("update_agent_config", input.agentId, input.idempotencyKey);

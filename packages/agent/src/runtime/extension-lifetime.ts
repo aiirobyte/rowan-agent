@@ -16,13 +16,17 @@ import { createRouteTool } from "../harness/tools/route-tool";
 import type { Tool } from "./contracts";
 import {
   ResourceRegistry,
-  type LoadInput,
   type ResourceDiagnostic,
+  type ResourceLoadInput,
   type ResourceKind,
+  type ResourceUnloadInput,
 } from "./resource-registry";
 
 export type ExtensionContribution = LoadedExtension;
-export type ExtensionLoadInput = LoadInput<ExtensionContribution>;
+export type ExtensionLoadInput = Readonly<{
+  directory?: string;
+  values?: readonly ExtensionContribution[];
+}>;
 
 export type ExtensionActivationError = Readonly<{
   path: string;
@@ -147,9 +151,9 @@ export class RuntimeBootstrapRegistry extends ResourceRegistry {
       this.knownSources.set(kind, known);
       for (const [sourceId, values] of bySource) {
         known.add(sourceId);
-        if (kind === "tool") await this.loadTools({ sourceId, values: values as Tool[] });
-        else if (kind === "phase") await this.loadPhases({ sourceId, values: values as Phase[] });
-        else await this.loadSkills({ sourceId, values: values as Skill[] });
+        if (kind === "tool") await this.load({ kind, sourceId, values: values as Tool[] });
+        else if (kind === "phase") await this.load({ kind, sourceId, values: values as Phase[] });
+        else await this.load({ kind, sourceId, values: values as Skill[] });
       }
       for (const sourceId of [...known]) {
         if (bySource.has(sourceId)) continue;
@@ -163,6 +167,37 @@ export class RuntimeBootstrapRegistry extends ResourceRegistry {
 
   get extensionHost(): import("../extensions").ExtensionHost {
     return this.extensions.extensionHost;
+  }
+
+  override async load(input: ResourceLoadInput): Promise<import("./resource-registry").LoadResult> {
+    const phaseSourceId = input.kind === "phase"
+      && input.sourceId !== "rowan.extensions"
+      && !input.sourceId.startsWith("rowan.extensions:")
+      ? input.sourceId
+      : undefined;
+    if (phaseSourceId !== undefined) {
+      await this.extensions.extensionRunner.deactivatePhasesForSource(phaseSourceId);
+    }
+    const result = await super.load(input);
+    if (phaseSourceId !== undefined) {
+      const phases = this.resolveView({
+        agents: [],
+        tools: [],
+        skills: [],
+        phases: [phaseSourceId],
+      }).phases;
+      for (const phase of phases) {
+        await this.extensions.extensionRunner.activatePhase(phase, undefined, phaseSourceId);
+      }
+    }
+    return result;
+  }
+
+  override async unload(input: ResourceUnloadInput): Promise<import("./resource-registry").LoadResult> {
+    if (input.kind === "phase") {
+      await this.extensions.extensionRunner.deactivatePhasesForSource(input.sourceId);
+    }
+    return super.unload(input);
   }
 
   /** Install Rowan-owned implicit resources before any host source is read. */

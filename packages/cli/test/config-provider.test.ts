@@ -14,7 +14,7 @@ test("CliConfigProvider.delete removes persisted manifests for the deleted Agent
     const provider = new CliConfigProvider(manifestPath);
     const config = (identity: string): AgentConfiguration => ({
       identity,
-      definition: { inline: { prompt: "P" } },
+      prompt: "P",
       model: { provider: "test", id: "model" },
     });
     const deletedId = "agent-delete" as AgentId;

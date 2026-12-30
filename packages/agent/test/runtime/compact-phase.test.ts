@@ -8,6 +8,7 @@ import { AgentRuntime, InMemoryStore, SqliteStore } from "../../src/runtime/inde
 import type { ContextCompactionRecord } from "../../src/runtime/contracts";
 import type { Phase } from "../../src/harness/phases/types";
 import { createAgentWith, createPhaseAgent } from "../fixtures/configuration";
+import { initRuntimeWithContextApi } from "../fixtures/runtime-context-api";
 import { loadExtensionFromFactory } from "../../src/extensions/loader";
 import { stopResponse } from "./route-test-utils";
 
@@ -44,7 +45,7 @@ test("compact as single entry Phase commits a compaction", async () => {
       return origCommit(lease, record);
     };
 
-    const runtime = await AgentRuntime.init({ store, concurrency: 1 });
+    const { runtime, extensionApi } = await initRuntimeWithContextApi({ store, concurrency: 1 });
     try {
       const agentId = await createPhaseAgent(runtime, {
         identity: "compact-single-entry-agent",
@@ -69,7 +70,7 @@ test("compact as single entry Phase commits a compaction", async () => {
       expect(spy.record?.summary).toBe("Single entry summary");
       expect(spy.record?.coveredThrough).toBeDefined();
 
-      const status = await runtime.contextStatus(agentId);
+      const status = await extensionApi.agents.contextStatus(agentId);
       expect(status.coveredThrough?.messageId).toBe(spy.record?.coveredThrough?.messageId);
     } finally {
       await runtime.close();
@@ -121,7 +122,7 @@ test("compact in a 2-entry parallel fan-out commits one compaction with coveredT
       return origCommit(lease, record);
     };
 
-    const runtime = await AgentRuntime.init({ store, concurrency: 2 });
+    const { runtime, extensionApi } = await initRuntimeWithContextApi({ store, concurrency: 2 });
     try {
       const agentId = await createPhaseAgent(runtime, {
         identity: "compact-fanout-agent",
@@ -175,7 +176,7 @@ test("compact in a 2-entry parallel fan-out commits one compaction with coveredT
       expect(laterMessages.length).toBeGreaterThan(0);
 
       // Verify context status reflects the compaction
-      const status = await runtime.contextStatus(agentId);
+      const status = await extensionApi.agents.contextStatus(agentId);
       expect(status.coveredThrough?.messageId).toBe(fanoutUserMessage.id);
     } finally {
       await runtime.close();
@@ -204,7 +205,7 @@ test("control compact Run still commits exactly once", async () => {
       return origCommit(lease, record);
     };
 
-    const runtime = await AgentRuntime.init({ store, concurrency: 1 });
+    const { runtime, extensionApi } = await initRuntimeWithContextApi({ store, concurrency: 1 });
     try {
       const agentId = await createPhaseAgent(runtime, {
         identity: "control-compact-agent",
@@ -244,7 +245,7 @@ test("control compact Run still commits exactly once", async () => {
       expect(historyAfter).toHaveLength(historyBefore.length + 1);
       expect(spy.record?.coveredThrough?.messageId).toBe(historyAfter.at(-1)?.id);
 
-      const status = await runtime.contextStatus(agentId);
+      const status = await extensionApi.agents.contextStatus(agentId);
       expect(status.coveredThrough?.messageId).toBe(historyAfter.at(-1)?.id);
     } finally {
       await runtime.close();
@@ -292,7 +293,7 @@ test("compact in parallel fan-out on SqliteStore commits one compaction with pre
       return origCommit(lease, record);
     };
 
-    const runtime = await AgentRuntime.init({ store, concurrency: 2 });
+    const { runtime, extensionApi } = await initRuntimeWithContextApi({ store, concurrency: 2 });
     try {
       const agentId = await createPhaseAgent(runtime, {
         identity: "sqlite-compact-agent",
@@ -333,7 +334,7 @@ test("compact in parallel fan-out on SqliteStore commits one compaction with pre
       const fanoutUserMessage = allHistory.find((m) => m.runId === fanout.id && m.role === "user")!;
       expect(spy.record?.coveredThrough?.messageId).toBe(fanoutUserMessage.id);
 
-      const status = await runtime.contextStatus(agentId);
+      const status = await extensionApi.agents.contextStatus(agentId);
       expect(status.coveredThrough?.messageId).toBe(fanoutUserMessage.id);
     } finally {
       await runtime.close();
@@ -374,7 +375,7 @@ test("compact as route target mid-Run commits a compaction", async () => {
       return origCommit(lease, record);
     };
 
-    const runtime = await AgentRuntime.init({ store, concurrency: 1 });
+    const { runtime, extensionApi } = await initRuntimeWithContextApi({ store, concurrency: 1 });
     try {
       const agentId = await createPhaseAgent(runtime, {
         identity: "compact-route-agent",
@@ -393,7 +394,7 @@ test("compact as route target mid-Run commits a compaction", async () => {
 
       expect(spy.count).toBe(1);
       expect(spy.record?.summary).toBe("Mid-run compact summary");
-      const status = await runtime.contextStatus(agentId);
+      const status = await extensionApi.agents.contextStatus(agentId);
       expect(status.coveredThrough?.messageId).toBe(spy.record?.coveredThrough?.messageId);
     } finally {
       await runtime.close();

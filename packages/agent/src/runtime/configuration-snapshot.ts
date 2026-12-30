@@ -8,10 +8,7 @@ import {
   type ModelRef,
   type StreamFn,
 } from "@rowan-agent/models";
-import type {
-  AgentDefinition,
-  PhaseRegistrySelection,
-} from "../harness/definitions";
+import type { AgentDefinition, PhaseRegistrySelection } from "../harness/definitions";
 import { mergeSkills, selectResources, type ResourceSelection } from "../harness/resource-selection";
 import type { Phase, PhaseRegistry } from "../harness/phases/types";
 import {
@@ -46,35 +43,54 @@ export type AgentGenerationOptions = ModelGenerationOptions & Readonly<{
   providerOptions?: JsonObject;
 }>;
 
-export type InlineAgentDefinition = Readonly<
-  Omit<AgentDefinition, "name" | "description"> & {
-    name?: string;
-    description?: string;
-  }
->;
-
-export type AgentConfiguration = Readonly<{
+type AgentConfigurationBase = Readonly<{
   identity?: string;
-  definition:
-    | Readonly<{ name: string; layer?: DefinitionLayer }>
-    | Readonly<{ inline: InlineAgentDefinition }>;
+  model: ModelConfig | ModelRef | string;
   resourceView?: ResourceViewInput;
   contexts?: readonly ContextCandidate[];
   /** Trusted Host-owned Contexts rendered as durable user messages. */
   additionalContexts?: readonly ContextCandidate[];
   cwd?: string;
   maxAttempts?: number;
-  model: ModelConfig | ModelRef;
   stream?: StreamFn;
   generation?: AgentGenerationOptions;
 }>;
 
-export type NormalizedAgentConfiguration = AgentConfiguration & Readonly<{
-  identity: string;
-  definition: AgentConfiguration["definition"];
-  resourceView: ResourceView;
-  generation?: AgentGenerationOptions;
+export type InlineAgentConfiguration = AgentConfigurationBase & Readonly<{
+  prompt: string;
+  name?: string;
+  description?: string;
+  tools?: readonly string[];
+  skills?: readonly string[];
+  bundledSkills?: readonly import("../protocol").Skill[];
+  phases?: PhaseRegistrySelection;
+  definition?: never;
 }>;
+
+export type RegisteredAgentConfiguration = AgentConfigurationBase & Readonly<{
+  definition: string | Readonly<{ name: string; layer?: DefinitionLayer }>;
+  prompt?: never;
+  name?: never;
+  description?: never;
+  tools?: never;
+  skills?: never;
+  bundledSkills?: never;
+  phases?: never;
+}>;
+
+export type AgentConfiguration =
+  | InlineAgentConfiguration
+  | RegisteredAgentConfiguration;
+
+type WithNormalizedAgentFields<T> = T extends AgentConfiguration
+  ? Omit<T, "identity" | "resourceView" | "model"> & Readonly<{
+      identity: string;
+      resourceView: ResourceView;
+      model: ModelConfig | ModelRef;
+    }>
+  : never;
+
+export type NormalizedAgentConfiguration = WithNormalizedAgentFields<AgentConfiguration>;
 
 export type ConfigurationSnapshot = Readonly<{
   identity: string;
@@ -101,28 +117,40 @@ export type ConfigurationSnapshot = Readonly<{
 /** Resolve one Definition request into one immutable, source-qualified snapshot. */
 export function resolveConfigurationSnapshot(
   registry: ResourceRegistry,
-  input: AgentConfiguration,
+  input: AgentConfiguration | ConfigurationSnapshot,
 ): ConfigurationSnapshot {
-  const config = normalizeAgentConfiguration(input);
+  const normalized = normalizeAgentConfiguration(input);
+  if (isConfigurationSnapshot(normalized)) return normalized;
+  const config = normalized;
   const resolved = registry.resolveView(config.resourceView);
   let base: AgentDefinition;
   let layer: DefinitionLayer | undefined;
-  if ("inline" in config.definition) {
-    base = config.definition.inline as AgentDefinition;
+  const inline = config.definition === undefined;
+  if (inline) {
+    base = {
+      name: config.name ?? "inline",
+      description: config.description ?? config.name ?? "inline",
+      prompt: config.prompt,
+      ...(config.tools === undefined ? {} : { tools: config.tools }),
+      ...(config.skills === undefined ? {} : { skills: config.skills }),
+      ...(config.bundledSkills === undefined ? {} : { bundledSkills: config.bundledSkills }),
+      ...(config.phases === undefined ? {} : { phases: config.phases }),
+    };
   } else {
     const request = config.definition;
-    base = resolved.agents.find(({ name }) => name === request.name)!;
+    const definitionName = typeof request === "string" ? request : request.name;
+    base = resolved.agents.find(({ name }) => name === definitionName)!;
     if (!base) {
-      throw new Error(`Agent Definition "${request.name}" is not available in the Resource View.`);
+      throw new Error(`Agent Definition "${definitionName}" is not available in the Resource View.`);
     }
-    layer = request.layer;
+    layer = typeof request === "string" ? undefined : request.layer;
   }
   const definition = applyDefinitionLayer(base, layer);
 
   const contextSelection = selectResources({
     kind: "Context",
     candidates: config.contexts ?? [],
-    selection: base.contexts,
+    selection: inline ? undefined : base.contexts,
   });
   const additionalContexts = deduplicateContexts(config.additionalContexts ?? [], contextSelection.selected);
 
@@ -175,7 +203,7 @@ export function resolveConfigurationSnapshot(
       phases: phases.registry,
       revisions: resolved.revisions,
       refs: {
-        agent: "inline" in config.definition ? [] : selectedRefs(resolved.refs.agent, [base.name]),
+        agent: inline ? [] : selectedRefs(resolved.refs.agent, [base.name]),
         tool: selectedRefs(resolved.refs.tool, tools.map(({ name }) => name)),
         skill: selectedRefs(resolved.refs.skill, skills.map(({ name }) => name)),
         phase: selectedRefs(resolved.refs.phase, [...phases.registry.phases.keys()]),
@@ -193,16 +221,22 @@ export function resolveConfigurationSnapshot(
 }
 
 /** Validate and canonicalize one configuration request before storage or resolution. */
-export function normalizeAgentConfiguration(input: AgentConfiguration): NormalizedAgentConfiguration {
-  const { definition, resourceView, generation } = validateAgentConfiguration(input);
+export function normalizeAgentConfiguration(
+  input: AgentConfiguration | ConfigurationSnapshot,
+): NormalizedAgentConfiguration | ConfigurationSnapshot {
+  if (isConfigurationSnapshot(input)) return input;
+  if (isNormalizedAgentConfiguration(input)) return input;
+  const validated = validateAgentConfiguration(input);
+  if (isConfigurationSnapshot(validated)) return validated;
   const normalized = {
-    ...input,
-    definition,
-    resourceView,
-    ...(generation === undefined ? {} : { generation: snapshotGenerationOptions(generation) }),
+    ...validated,
+    resourceView: validated.resourceView ?? { agents: [], tools: [], skills: [], phases: [] },
+    ...(validated.generation === undefined
+      ? {}
+      : { generation: snapshotGenerationOptions(validated.generation) }),
   };
   const identity = input.identity ?? autoConfigurationIdentity(normalized);
-  const result: NormalizedAgentConfiguration = { ...normalized, identity };
+  const result = { ...normalized, identity } as NormalizedAgentConfiguration;
   normalizedConfigurations.add(result);
   return result;
 }
@@ -210,7 +244,9 @@ export function normalizeAgentConfiguration(input: AgentConfiguration): Normaliz
 const normalizedConfigurations = new WeakSet<object>();
 
 /** True for objects returned by {@link normalizeAgentConfiguration}. */
-export function isNormalizedAgentConfiguration(config: AgentConfiguration): config is NormalizedAgentConfiguration {
+export function isNormalizedAgentConfiguration(
+  config: AgentConfiguration | ConfigurationSnapshot,
+): config is NormalizedAgentConfiguration {
   return normalizedConfigurations.has(config);
 }
 
@@ -276,9 +312,57 @@ function serializeConfiguration(value: unknown): JsonValue {
 /** Whether one stored configuration is already a resolved snapshot. A snapshot
  * is used as it stands; a request is resolved against the current sources. */
 export function isConfigurationSnapshot(
-  config: AgentConfiguration | ConfigurationSnapshot,
+  config: unknown,
 ): config is ConfigurationSnapshot {
-  return "resources" in config;
+  if (!isRecord(config) || !isRecord(config.resources)) return false;
+  if (
+    !hasNonEmptyString(config.identity) ||
+    !isRecord(config.definition) ||
+    !hasNonEmptyString(config.definition.name) ||
+    !hasNonEmptyString(config.definition.description) ||
+    !hasNonEmptyString(config.definition.prompt) ||
+    !isSnapshotModel(config.model) ||
+    !isResourceView(config.resourceView) ||
+    !Array.isArray(config.contexts) ||
+    !Array.isArray(config.additionalContexts) ||
+    !Array.isArray(config.resources.tools) ||
+    !Array.isArray(config.resources.skills) ||
+    !isResourceMap(config.resources.revisions) ||
+    !isResourceMap(config.resources.refs)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+const RESOURCE_KINDS = ["agent", "tool", "skill", "phase"] as const;
+const RESOURCE_VIEW_KINDS = ["agents", "tools", "skills", "phases"] as const;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+function isResourceMap(value: unknown): value is Record<string, unknown[]> {
+  return isRecord(value) && RESOURCE_KINDS.every((kind) => Array.isArray(value[kind]));
+}
+
+function isResourceView(value: unknown): value is ResourceView {
+  return isRecord(value) && RESOURCE_VIEW_KINDS.every((kind) =>
+    Array.isArray(value[kind]) && value[kind].every(hasNonEmptyString));
+}
+
+function isSnapshotModel(value: unknown): value is ModelConfig | ModelRef {
+  if (!isRecord(value) || !hasNonEmptyString(value.provider) || !hasNonEmptyString(value.id)) {
+    return false;
+  }
+  const hasProtocol = Object.hasOwn(value, "protocol");
+  const hasBaseUrl = Object.hasOwn(value, "baseUrl");
+  if (hasProtocol !== hasBaseUrl) return false;
+  return !hasProtocol || (hasNonEmptyString(value.protocol) && hasNonEmptyString(value.baseUrl));
 }
 
 function applyDefinitionLayer(base: AgentDefinition, layer: DefinitionLayer | undefined): AgentDefinition {

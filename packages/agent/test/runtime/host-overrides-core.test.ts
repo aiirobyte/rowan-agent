@@ -525,8 +525,8 @@ test("Existing Scope override behaviour for non-core resources is unchanged: pee
   });
 
   const registry = new ResourceRegistry();
-  await registry.loadTools({ sourceId: "scope-a", values: [tool("shared_tool")] });
-  await registry.loadTools({ sourceId: "scope-b", values: [tool("shared_tool")] });
+  await registry.load({ kind: "tool", sourceId: "scope-a", values: [tool("shared_tool")] });
+  await registry.load({ kind: "tool", sourceId: "scope-b", values: [tool("shared_tool")] });
 
   // Resolving a view with two peer host sources containing the same non-core tool collides
   expect(() => registry.resolveView({ agents: [], tools: ["scope-a", "scope-b"], skills: [], phases: [] }))
