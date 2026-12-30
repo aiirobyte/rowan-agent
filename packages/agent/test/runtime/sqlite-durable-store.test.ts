@@ -53,6 +53,8 @@ test("SQLite DurableStore initializes the canonical rowan:1 DDL", async () => {
     const catalog = await tableCatalog(filename);
     expect(catalog.filter((name) => !name.endsWith("_idx"))).toEqual([
       "agents",
+      "blob_refs",
+      "blobs",
       "config_operations",
       "config_snapshots",
       "consumer_checkpoints",
@@ -70,6 +72,8 @@ test("SQLite DurableStore initializes the canonical rowan:1 DDL", async () => {
     ]);
     expect(catalog.filter((name) => name.endsWith("_idx"))).toEqual([
       "agents_created_idx",
+      "blob_refs_agent_idx",
+      "blob_refs_hash_idx",
       "config_operations_agent_idx",
       "config_snapshots_agent_idx",
       "history_seeds_agent_idx",

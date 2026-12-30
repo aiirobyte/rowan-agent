@@ -17,6 +17,10 @@ import { throwIfAborted } from "./config-provider";
 import { assertUtf8ByteLimit } from "./json";
 import { RuntimeError } from "./errors";
 import { createId, createTimestamp } from "../utils";
+import {
+  encodeBlob, externalizeLargeValues, hydrateBlobValues, isBlobRef,
+  type BlobKind, type BlobPutResult,
+} from "./blob-codec";
 import type { InMemoryStoreState } from "./durable-store";
 import { buildDurableEvent, buildEventBase, DurableStoreCore } from "./store-kernel";
 import type {
@@ -29,7 +33,7 @@ const RETENTION_FLOOR_KEY = "retention_floor";
 const AGENT_COLUMNS = "id, agent_sequence, metadata_json, parent_agent_id, config_token, config_identity, created_at, activated_at, updated_at";
 
 const CANONICAL_TABLES = [
-  "agents", "config_operations", "config_snapshots", "consumer_checkpoints",
+  "agents", "blob_refs", "blobs", "config_operations", "config_snapshots", "consumer_checkpoints",
   "context_compactions", "history_seeds", "idempotency", "input_requests",
   "messages", "operation_receipts", "run_events", "runs",
   "runtime_meta", "runtime_owner", "tool_calls",
@@ -39,6 +43,8 @@ const CANONICAL_SCHEMA_SQL = `
   CREATE TABLE runtime_meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
   CREATE TABLE runtime_owner (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), owner_id TEXT, owner_token TEXT, epoch INTEGER NOT NULL, expires_at INTEGER, released_epoch INTEGER);
   CREATE TABLE agents (id TEXT PRIMARY KEY NOT NULL, agent_sequence INTEGER NOT NULL, metadata_json TEXT, parent_agent_id TEXT, config_token TEXT, config_identity TEXT, created_at TEXT NOT NULL, activated_at TEXT, updated_at TEXT NOT NULL);
+  CREATE TABLE blobs (hash TEXT PRIMARY KEY NOT NULL, codec TEXT NOT NULL, raw_bytes INTEGER NOT NULL, data BLOB NOT NULL, created_at TEXT NOT NULL);
+  CREATE TABLE blob_refs (owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL, agent_id TEXT NOT NULL, blob_hash TEXT NOT NULL, PRIMARY KEY (owner_kind, owner_id, blob_hash));
   CREATE TABLE config_snapshots (token TEXT PRIMARY KEY NOT NULL, agent_id TEXT NOT NULL, identity TEXT NOT NULL, digest TEXT NOT NULL, config_json TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (agent_id, identity, digest));
   CREATE TABLE config_operations (operation_id TEXT PRIMARY KEY NOT NULL, agent_id TEXT NOT NULL, identity TEXT NOT NULL, digest TEXT NOT NULL, token TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (agent_id, identity, digest));
   CREATE TABLE runs (id TEXT PRIMARY KEY NOT NULL, agent_id TEXT NOT NULL, agent_sequence INTEGER NOT NULL, state TEXT NOT NULL, revision INTEGER NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (agent_id, agent_sequence));
@@ -52,6 +58,8 @@ const CANONICAL_SCHEMA_SQL = `
   CREATE TABLE history_seeds (agent_id TEXT NOT NULL, sequence INTEGER NOT NULL, payload_json TEXT NOT NULL, PRIMARY KEY (agent_id, sequence));
   CREATE TABLE context_compactions (agent_id TEXT PRIMARY KEY NOT NULL, payload_json TEXT NOT NULL);
   CREATE INDEX agents_created_idx ON agents (created_at, id);
+  CREATE INDEX blob_refs_hash_idx ON blob_refs (blob_hash);
+  CREATE INDEX blob_refs_agent_idx ON blob_refs (agent_id);
   CREATE INDEX config_snapshots_agent_idx ON config_snapshots (agent_id, created_at);
   CREATE INDEX config_operations_agent_idx ON config_operations (agent_id, created_at);
   CREATE INDEX runs_active_idx ON runs (agent_id, state, agent_sequence);
@@ -62,7 +70,8 @@ const CANONICAL_SCHEMA_SQL = `
   CREATE INDEX history_seeds_agent_idx ON history_seeds (agent_id, sequence);
 `;
 
-type SqlParam = string | number | null;
+type SqlParam = string | number | Uint8Array | null;
+type BlobRow = { codec: string; raw_bytes: number; data: Uint8Array | ArrayBuffer };
 type SessionArchiveEntry = { agentId: AgentId; value: unknown };
 type LiveConfig = { token: ConfigToken; agentId: AgentId; config: AgentConfiguration | ConfigurationSnapshot };
 type PayloadRow = { payload_json: string };
@@ -123,13 +132,145 @@ class SqliteRepository implements StoreRepository {
     return this.database.query(sql).all(...params) as T[];
   }
 
+  private putBlob(raw: Uint8Array, kind: BlobKind): BlobPutResult {
+    const encoded = encodeBlob(raw, { kind });
+    this.run(
+      "INSERT OR IGNORE INTO blobs (hash, codec, raw_bytes, data, created_at) VALUES (?, ?, ?, ?, ?)",
+      encoded.hash, encoded.codec, encoded.rawBytes, encoded.data, createTimestamp(),
+    );
+    return { hash: encoded.hash, codec: encoded.codec, rawBytes: encoded.rawBytes };
+  }
+
+  private getBlob(hash: string): { data: Uint8Array; codec: string; rawBytes: number } | undefined {
+    const row = this.get<BlobRow>("SELECT codec, raw_bytes, data FROM blobs WHERE hash = ?", hash);
+    if (!row) return undefined;
+    return {
+      codec: row.codec,
+      rawBytes: row.raw_bytes,
+      data: row.data instanceof Uint8Array ? row.data : new Uint8Array(row.data),
+    };
+  }
+
+  private gcUnreferencedBlobs(hashes: Iterable<string>): void {
+    const unique = hashes instanceof Set ? hashes : new Set(hashes);
+    for (const hash of unique) {
+      this.run(
+        "DELETE FROM blobs WHERE hash = ? AND NOT EXISTS (SELECT 1 FROM blob_refs WHERE blob_hash = blobs.hash)",
+        hash,
+      );
+    }
+  }
+
+  private syncBlobRefs(ownerKind: string, ownerId: string, agentId: string, nextHashes: ReadonlySet<string>): void {
+    const existingRows = this.all<{ blob_hash: string }>(
+      "SELECT blob_hash FROM blob_refs WHERE owner_kind = ? AND owner_id = ?",
+      ownerKind, ownerId,
+    );
+    const removed: string[] = [];
+    const existing = new Set<string>();
+    for (const row of existingRows) {
+      existing.add(row.blob_hash);
+      if (!nextHashes.has(row.blob_hash)) {
+        this.run(
+          "DELETE FROM blob_refs WHERE owner_kind = ? AND owner_id = ? AND blob_hash = ?",
+          ownerKind, ownerId, row.blob_hash,
+        );
+        removed.push(row.blob_hash);
+      }
+    }
+    for (const hash of nextHashes) {
+      if (!existing.has(hash)) {
+        this.run(
+          "INSERT OR IGNORE INTO blob_refs (owner_kind, owner_id, agent_id, blob_hash) VALUES (?, ?, ?, ?)",
+          ownerKind, ownerId, agentId, hash,
+        );
+      }
+    }
+    if (removed.length > 0) this.gcUnreferencedBlobs(removed);
+  }
+
+  private deleteBlobRefsForOwner(ownerKind: string, ownerId: string): void {
+    const rows = this.all<{ blob_hash: string }>(
+      "SELECT blob_hash FROM blob_refs WHERE owner_kind = ? AND owner_id = ?",
+      ownerKind, ownerId,
+    );
+    if (rows.length === 0) return;
+    this.run("DELETE FROM blob_refs WHERE owner_kind = ? AND owner_id = ?", ownerKind, ownerId);
+    this.gcUnreferencedBlobs(rows.map((r) => r.blob_hash));
+  }
+
+  private deleteBlobRefsForOwners(ownerKind: string, ownerIds: readonly string[]): void {
+    if (ownerIds.length === 0) return;
+    const hashes: string[] = [];
+    for (const ownerId of ownerIds) {
+      const rows = this.all<{ blob_hash: string }>(
+        "SELECT blob_hash FROM blob_refs WHERE owner_kind = ? AND owner_id = ?",
+        ownerKind, ownerId,
+      );
+      if (rows.length === 0) continue;
+      this.run("DELETE FROM blob_refs WHERE owner_kind = ? AND owner_id = ?", ownerKind, ownerId);
+      for (const row of rows) hashes.push(row.blob_hash);
+    }
+    if (hashes.length > 0) this.gcUnreferencedBlobs(hashes);
+  }
+
+  private deleteBlobRefsForKindAndAgent(ownerKind: string, agentId: AgentId): void {
+    const rows = this.all<{ blob_hash: string }>(
+      "SELECT blob_hash FROM blob_refs WHERE owner_kind = ? AND agent_id = ?",
+      ownerKind, agentId,
+    );
+    if (rows.length === 0) return;
+    this.run("DELETE FROM blob_refs WHERE owner_kind = ? AND agent_id = ?", ownerKind, agentId);
+    this.gcUnreferencedBlobs(rows.map((r) => r.blob_hash));
+  }
+
+  private deleteBlobRefsForAgent(agentId: AgentId): void {
+    const rows = this.all<{ blob_hash: string }>(
+      "SELECT blob_hash FROM blob_refs WHERE agent_id = ?",
+      agentId,
+    );
+    if (rows.length === 0) return;
+    this.run("DELETE FROM blob_refs WHERE agent_id = ?", agentId);
+    this.gcUnreferencedBlobs(rows.map((r) => r.blob_hash));
+  }
+
+  private encodeValue(ownerKind: string, ownerId: string, agentId: string, value: unknown, kind: BlobKind): string {
+    const refs = new Set<string>();
+    const externalized = externalizeLargeValues(
+      value,
+      (raw, blobKind) => {
+        const stored = this.putBlob(raw, blobKind);
+        refs.add(stored.hash);
+        return stored;
+      },
+      { kind },
+    );
+    this.syncBlobRefs(ownerKind, ownerId, agentId, refs);
+    return JSON.stringify(externalized);
+  }
+
+  private decodeStringPayload(value: string): string {
+    if (!value.startsWith('{"$blob":')) return value;
+    try {
+      const parsed = parseJson<unknown>(value);
+      if (isBlobRef(parsed)) return hydrateBlobValues<string>(parsed, (hash) => this.getBlob(hash));
+    } catch { /* raw string */ }
+    return value;
+  }
+
+  private decodeValue<T>(json: string): T {
+    const parsed = parseJson<unknown>(json);
+    if (!json.includes("$blob") && !json.includes("$esc")) return parsed as T;
+    return hydrateBlobValues<T>(parsed, (hash) => this.getBlob(hash));
+  }
+
   private getPayload<T>(sql: string, ...params: SqlParam[]): T | undefined {
     const row = this.get<PayloadRow>(sql, ...params);
-    return row ? parseJson<T>(row.payload_json) : undefined;
+    return row ? this.decodeValue<T>(row.payload_json) : undefined;
   }
 
   private allPayloads<T>(sql: string, ...params: SqlParam[]): T[] {
-    return this.all<PayloadRow>(sql, ...params).map((row) => parseJson<T>(row.payload_json));
+    return this.all<PayloadRow>(sql, ...params).map((row) => this.decodeValue<T>(row.payload_json));
   }
 
   private run(sql: string, ...params: SqlParam[]): { changes: number; lastInsertRowid: number } {
@@ -143,14 +284,29 @@ class SqliteRepository implements StoreRepository {
 
   private getReceipt(table: "idempotency" | "operation_receipts", keyCol: "scope" | "operation_key", key: string): IdempotencyReceipt | undefined {
     const row = this.get<ReceiptRow>(`SELECT payload_json, result_json FROM ${table} WHERE ${keyCol} = ?`, key);
-    return row ? { payload: row.payload_json, result: parseJson(row.result_json) } : undefined;
+    if (!row) return undefined;
+    return { payload: this.decodeStringPayload(row.payload_json), result: this.decodeValue(row.result_json) };
   }
 
   private putReceipt(table: "idempotency" | "operation_receipts", keyCol: "scope" | "operation_key", key: string, receipt: IdempotencyReceipt): void {
+    const ownerKind = table === "idempotency" ? "idempotency" : "operation_receipt";
+    const resultAgentId = (receipt.result && typeof receipt.result === "object" && "agentId" in receipt.result && typeof (receipt.result as { agentId?: unknown }).agentId === "string")
+      ? (receipt.result as { agentId: string }).agentId
+      : "";
+    const refs = new Set<string>();
+    const put = (raw: Uint8Array, blobKind: BlobKind): BlobPutResult => {
+      const stored = this.putBlob(raw, blobKind);
+      refs.add(stored.hash);
+      return stored;
+    };
+    const encodedPayload = externalizeLargeValues(receipt.payload, put, { kind: "json" });
+    const payloadJson = typeof encodedPayload === "string" ? receipt.payload : JSON.stringify(encodedPayload);
+    const resultJson = JSON.stringify(externalizeLargeValues(receipt.result, put, { kind: "json" }));
+    this.syncBlobRefs(ownerKind, key, resultAgentId, refs);
     this.run(
       `INSERT INTO ${table} (${keyCol}, payload_json, result_json) VALUES (?, ?, ?)
        ON CONFLICT(${keyCol}) DO UPDATE SET payload_json = excluded.payload_json, result_json = excluded.result_json`,
-      key, receipt.payload, JSON.stringify(receipt.result),
+      key, payloadJson, resultJson,
     );
   }
 
@@ -302,7 +458,10 @@ class SqliteRepository implements StoreRepository {
     );
   }
 
-  deleteAgent(agentId: AgentId): void { this.run("DELETE FROM agents WHERE id = ?", agentId); }
+  deleteAgent(agentId: AgentId): void {
+    this.deleteBlobRefsForAgent(agentId);
+    this.run("DELETE FROM agents WHERE id = ?", agentId);
+  }
 
   getRun(runId: RunId): StoredRun | undefined {
     return this.getPayload<StoredRun>("SELECT payload_json FROM runs WHERE id = ?", runId);
@@ -329,24 +488,27 @@ class SqliteRepository implements StoreRepository {
   }
 
   upsertRun(run: StoredRun): void {
+    const payloadJson = this.encodeValue("run", run.id, run.agentId, run, "json");
     this.run(
       `INSERT INTO runs (id, agent_id, agent_sequence, state, revision, payload_json, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET agent_id = excluded.agent_id, agent_sequence = excluded.agent_sequence,
          state = excluded.state, revision = excluded.revision, payload_json = excluded.payload_json,
          created_at = excluded.created_at, updated_at = excluded.updated_at`,
-      run.id, run.agentId, run.agentSequence, run.state, run.revision, JSON.stringify(run), run.createdAt, run.updatedAt,
+      run.id, run.agentId, run.agentSequence, run.state, run.revision, payloadJson, run.createdAt, run.updatedAt,
     );
   }
 
   deleteRuns(runIds: readonly RunId[]): void {
     for (const runId of runIds) {
+      this.deleteBlobRefsForOwner("run", runId);
       this.run("DELETE FROM runs WHERE id = ?", runId);
       this.run("DELETE FROM input_requests WHERE run_id = ?", runId);
     }
   }
 
   deleteRunsForAgent(agentId: AgentId): void {
+    this.deleteBlobRefsForKindAndAgent("run", agentId);
     this.deleteForAgentRuns("input_requests", agentId);
     this.run("DELETE FROM runs WHERE agent_id = ?", agentId);
   }
@@ -368,18 +530,27 @@ class SqliteRepository implements StoreRepository {
   }
 
   upsertMessage(message: Message): void {
+    const payloadJson = this.encodeValue("message", message.id, message.agentId, message, "message_content");
     this.run(
       `INSERT INTO messages (id, agent_id, run_id, sequence_within_run, role, payload_json, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET agent_id = excluded.agent_id, run_id = excluded.run_id,
          sequence_within_run = excluded.sequence_within_run, role = excluded.role,
          payload_json = excluded.payload_json, created_at = excluded.created_at`,
-      message.id, message.agentId, message.runId, message.sequenceWithinRun, message.role, JSON.stringify(message), message.createdAt,
+      message.id, message.agentId, message.runId, message.sequenceWithinRun, message.role, payloadJson, message.createdAt,
     );
   }
 
-  deleteMessages(messageIds: readonly MessageId[]): void { for (const id of messageIds) this.run("DELETE FROM messages WHERE id = ?", id); }
-  deleteMessagesForAgent(agentId: AgentId): void { this.run("DELETE FROM messages WHERE agent_id = ?", agentId); }
+  deleteMessages(messageIds: readonly MessageId[]): void {
+    for (const id of messageIds) {
+      this.deleteBlobRefsForOwner("message", id);
+      this.run("DELETE FROM messages WHERE id = ?", id);
+    }
+  }
+  deleteMessagesForAgent(agentId: AgentId): void {
+    this.deleteBlobRefsForKindAndAgent("message", agentId);
+    this.run("DELETE FROM messages WHERE agent_id = ?", agentId);
+  }
 
   getToolCall(toolCallId: ToolCallId): StoredToolCall | undefined {
     return this.getPayload<StoredToolCall>("SELECT payload_json FROM tool_calls WHERE id = ?", toolCallId);
@@ -393,16 +564,31 @@ class SqliteRepository implements StoreRepository {
   listAllToolCalls(): StoredToolCall[] { return this.allPayloads<StoredToolCall>("SELECT payload_json FROM tool_calls"); }
 
   upsertToolCall(toolCall: StoredToolCall): void {
+    const payloadJson = this.encodeValue("tool_call", toolCall.id, toolCall.agentId ?? "", toolCall, "tool_result");
     this.run(
       `INSERT INTO tool_calls (id, run_id, execution_id, state, payload_json) VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET run_id = excluded.run_id, execution_id = excluded.execution_id,
          state = excluded.state, payload_json = excluded.payload_json`,
-      toolCall.id, toolCall.runId, toolCall.executionId ?? "", toolCall.status ?? toolCall.state ?? "pending", JSON.stringify(toolCall),
+      toolCall.id, toolCall.runId, toolCall.executionId ?? "", toolCall.status ?? toolCall.state ?? "pending", payloadJson,
     );
   }
 
-  deleteToolCallsForRuns(runIds: readonly RunId[]): void { for (const runId of runIds) this.run("DELETE FROM tool_calls WHERE run_id = ?", runId); }
-  deleteToolCallsForAgent(agentId: AgentId): void { this.deleteForAgentRuns("tool_calls", agentId); }
+  deleteToolCallsForRuns(runIds: readonly RunId[]): void {
+    for (const runId of runIds) {
+      const ids = this.all<{ id: string }>("SELECT id FROM tool_calls WHERE run_id = ?", runId);
+      for (const row of ids) this.deleteBlobRefsForOwner("tool_call", row.id);
+      this.run("DELETE FROM tool_calls WHERE run_id = ?", runId);
+    }
+  }
+  deleteToolCallsForAgent(agentId: AgentId): void {
+    const ids = this.all<{ id: string }>(
+      "SELECT id FROM tool_calls WHERE run_id IN (SELECT id FROM runs WHERE agent_id = ?)",
+      agentId,
+    ).map((row) => row.id);
+    this.deleteBlobRefsForOwners("tool_call", ids);
+    this.deleteBlobRefsForKindAndAgent("tool_call", agentId);
+    this.deleteForAgentRuns("tool_calls", agentId);
+  }
 
   eventSequence(): number {
     const seqRow = this.get<{ seq: number }>("SELECT seq FROM sqlite_sequence WHERE name = 'run_events'");
@@ -414,7 +600,8 @@ class SqliteRepository implements StoreRepository {
     const createdAt = createTimestamp();
     const seq = this.run("INSERT INTO run_events (id, run_id, payload_json, created_at) VALUES (?, ?, '{}', ?)", id, run.id, createdAt).lastInsertRowid;
     const event = buildDurableEvent(buildEventBase({ id, cursor: `${this.incarnation()}:${seq}` as EventCursor, createdAt, run, runRevision }), draft);
-    this.run("UPDATE run_events SET payload_json = ? WHERE sequence = ?", JSON.stringify(event), seq);
+    const payloadJson = this.encodeValue("run_event", id, event.agentId, event, "json");
+    this.run("UPDATE run_events SET payload_json = ? WHERE sequence = ?", payloadJson, seq);
     this.pendingArchive?.push({ agentId: event.agentId, value: { schemaVersion: 1, kind: "rowan_event", event } });
     return event;
   }
@@ -435,8 +622,15 @@ class SqliteRepository implements StoreRepository {
     return `${this.incarnation()}:${row.sequence}` as EventCursor;
   }
 
-  deleteEventsThrough(sequence: number): number { return this.run("DELETE FROM run_events WHERE sequence <= ?", sequence).changes; }
-  deleteEventsForAgent(agentId: AgentId): void { this.deleteForAgentRuns("run_events", agentId); }
+  deleteEventsThrough(sequence: number): number {
+    const ids = this.all<{ id: string }>("SELECT id FROM run_events WHERE sequence <= ?", sequence);
+    for (const row of ids) this.deleteBlobRefsForOwner("run_event", row.id);
+    return this.run("DELETE FROM run_events WHERE sequence <= ?", sequence).changes;
+  }
+  deleteEventsForAgent(agentId: AgentId): void {
+    this.deleteBlobRefsForKindAndAgent("run_event", agentId);
+    this.deleteForAgentRuns("run_events", agentId);
+  }
 
   listConsumerCheckpoints(): [string, EventCursor][] {
     const inc = this.incarnation();
@@ -466,6 +660,7 @@ class SqliteRepository implements StoreRepository {
     const matchers = [...runIds].map(String);
     for (const row of this.all<{ scope: string }>("SELECT scope FROM idempotency")) {
       if (row.scope.includes(agentId) || matchers.some((id) => row.scope.includes(id))) {
+        this.deleteBlobRefsForOwner("idempotency", row.scope);
         this.run("DELETE FROM idempotency WHERE scope = ?", row.scope);
       }
     }
@@ -473,11 +668,14 @@ class SqliteRepository implements StoreRepository {
 
   getOperationReceipt(key: string): IdempotencyReceipt | undefined { return this.getReceipt("operation_receipts", "operation_key", key); }
   putOperationReceipt(key: string, receipt: IdempotencyReceipt): void { this.putReceipt("operation_receipts", "operation_key", key, receipt); }
-  deleteOperationReceipt(key: string): void { this.run("DELETE FROM operation_receipts WHERE operation_key = ?", key); }
+  deleteOperationReceipt(key: string): void {
+    this.deleteBlobRefsForOwner("operation_receipt", key);
+    this.run("DELETE FROM operation_receipts WHERE operation_key = ?", key);
+  }
   listOperationReceipts(): [string, IdempotencyReceipt][] {
     return this.all<{ operation_key: string; payload_json: string; result_json: string }>(
       "SELECT operation_key, payload_json, result_json FROM operation_receipts",
-    ).map((r) => [r.operation_key, { payload: r.payload_json, result: parseJson(r.result_json) }]);
+    ).map((r) => [r.operation_key, { payload: this.decodeStringPayload(r.payload_json), result: this.decodeValue(r.result_json) }]);
   }
 
   getHistorySeed(agentId: AgentId): readonly Message[] {
@@ -485,26 +683,37 @@ class SqliteRepository implements StoreRepository {
   }
 
   putHistorySeed(agentId: AgentId, messages: readonly Message[]): void {
+    this.deleteBlobRefsForKindAndAgent("history_seed", agentId);
     this.run("DELETE FROM history_seeds WHERE agent_id = ?", agentId);
     const insert = this.database.prepare("INSERT INTO history_seeds (agent_id, sequence, payload_json) VALUES (?, ?, ?)");
-    messages.forEach((msg, index) => insert.run(agentId, index, JSON.stringify(msg)));
+    messages.forEach((msg, index) => {
+      const payloadJson = this.encodeValue("history_seed", `${agentId}:${index}`, agentId, msg, "message_content");
+      insert.run(agentId, index, payloadJson);
+    });
   }
 
-  deleteHistorySeed(agentId: AgentId): void { this.run("DELETE FROM history_seeds WHERE agent_id = ?", agentId); }
+  deleteHistorySeed(agentId: AgentId): void {
+    this.deleteBlobRefsForKindAndAgent("history_seed", agentId);
+    this.run("DELETE FROM history_seeds WHERE agent_id = ?", agentId);
+  }
 
   getContextCompaction(agentId: AgentId): ContextCompactionRecord | undefined {
     return this.getPayload<ContextCompactionRecord>("SELECT payload_json FROM context_compactions WHERE agent_id = ?", agentId);
   }
 
   upsertContextCompaction(record: ContextCompactionRecord): void {
+    const payloadJson = this.encodeValue("context_compaction", record.agentId, record.agentId, record, "checkpoint");
     this.run(
       "INSERT INTO context_compactions (agent_id, payload_json) VALUES (?, ?) ON CONFLICT(agent_id) DO UPDATE SET payload_json = excluded.payload_json",
-      record.agentId, JSON.stringify(record),
+      record.agentId, payloadJson,
     );
     this.pendingArchive?.push({ agentId: record.agentId, value: { schemaVersion: 1, kind: "context_compacted", record } });
   }
 
-  deleteContextCompaction(agentId: AgentId): void { this.run("DELETE FROM context_compactions WHERE agent_id = ?", agentId); }
+  deleteContextCompaction(agentId: AgentId): void {
+    this.deleteBlobRefsForOwner("context_compaction", agentId);
+    this.run("DELETE FROM context_compactions WHERE agent_id = ?", agentId);
+  }
 
   putConfigSnapshot(input: { agentId: AgentId; config: AgentConfiguration | ConfigurationSnapshot; operationId: string }): ConfigPutResult {
     const config = ensureNormalizedConfiguration(input.config);
@@ -528,9 +737,21 @@ class SqliteRepository implements StoreRepository {
     assertUtf8ByteLimit(serialized, 4 * 1024 * 1024, "config snapshot");
     const token = createId("cfg") as ConfigToken;
     const createdAt = createTimestamp();
+    const refs = new Set<string>();
+    const encoded = externalizeLargeValues(
+      serialized,
+      (raw, blobKind) => {
+        const stored = this.putBlob(raw, blobKind);
+        refs.add(stored.hash);
+        return stored;
+      },
+      { kind: "config_resource" },
+    );
+    const configJson = typeof encoded === "string" ? serialized : JSON.stringify(encoded);
+    this.syncBlobRefs("config_snapshot", token, input.agentId, refs);
     this.run(
       "INSERT INTO config_snapshots (token, agent_id, identity, digest, config_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      token, input.agentId, config.identity, digest, serialized, createdAt,
+      token, input.agentId, config.identity, digest, configJson, createdAt,
     );
     this.run(
       "INSERT INTO config_operations (operation_id, agent_id, identity, digest, token, created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -551,10 +772,11 @@ class SqliteRepository implements StoreRepository {
     const row = this.get<{ agent_id: string; config_json: string }>("SELECT agent_id, config_json FROM config_snapshots WHERE token = ?", token);
     if (!row) return { kind: "unavailable", reason: "Config Token is not retained." };
     if (row.agent_id !== agentId) return { kind: "unavailable", reason: "Config Token belongs to another Agent." };
-    return { kind: "available", config: deserializeConfigurationSnapshot(row.config_json) };
+    return { kind: "available", config: deserializeConfigurationSnapshot(this.decodeStringPayload(row.config_json)) };
   }
 
   deleteConfigForAgent(agentId: AgentId): void {
+    this.deleteBlobRefsForKindAndAgent("config_snapshot", agentId);
     this.run("DELETE FROM config_operations WHERE agent_id = ?", agentId);
     this.run("DELETE FROM config_snapshots WHERE agent_id = ?", agentId);
     if (this.pendingLiveDeletes) {
@@ -569,6 +791,12 @@ class SqliteRepository implements StoreRepository {
     for (const [token, entry] of this.liveSnapshots) {
       if (entry.agentId === agentId) this.liveSnapshots.delete(token);
     }
+  }
+
+  listIdempotencyEntries(): [string, IdempotencyReceipt][] {
+    return this.all<{ scope: string; payload_json: string; result_json: string }>(
+      "SELECT scope, payload_json, result_json FROM idempotency",
+    ).map((r) => [r.scope, { payload: this.decodeStringPayload(r.payload_json), result: this.decodeValue(r.result_json) }]);
   }
 
   contextArchiveDir(agentId: AgentId): string { return join(this.archiveRoot, String(agentId)); }
@@ -676,8 +904,7 @@ export class SqliteStore extends DurableStoreCore implements DurableStore {
       const compaction = repo.getContextCompaction(agent.id);
       if (compaction) contextCompactions.push([agent.id, compaction]);
     }
-    const idempotency = (this.database.query("SELECT scope, payload_json, result_json FROM idempotency").all() as { scope: string; payload_json: string; result_json: string }[])
-      .map((r): [string, IdempotencyReceipt] => [r.scope, { payload: r.payload_json, result: parseJson(r.result_json) }]);
+    const idempotency = repo.listIdempotencyEntries();
     return {
       incarnation: repo.incarnation(),
       agents,

@@ -18,6 +18,8 @@ type StoreFactory = () => Promise<{
 
 const CANONICAL_TABLES = [
   "agents",
+  "blob_refs",
+  "blobs",
   "config_operations",
   "config_snapshots",
   "consumer_checkpoints",
