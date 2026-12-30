@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { appendFileSync, chmodSync, mkdirSync, rmSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import type {
@@ -9,8 +9,8 @@ import type {
   RunState, ToolCallId, ToolCallSnapshot,
 } from "./contracts";
 import {
-  configurationSnapshotDigest, deserializeConfigurationSnapshot, ensureNormalizedConfiguration,
-  serializeConfigurationSnapshot, type AgentConfiguration, type ConfigurationSnapshot,
+  configurationSnapshotDigest, ensureNormalizedConfiguration, hydrateConfigurationSnapshotValue,
+  serializeConfigurationSnapshotValue, type AgentConfiguration, type ConfigurationSnapshot,
 } from "./configuration-snapshot";
 import { assertConfigIdentity } from "./config-identity";
 import { throwIfAborted } from "./config-provider";
@@ -30,7 +30,16 @@ import type {
 const SCHEMA_VALUE = "rowan:1";
 const OWNER_SINGLETON = 1;
 const RETENTION_FLOOR_KEY = "retention_floor";
+const DEFAULT_MAX_ARCHIVE_BYTES = 4 * 1024 * 1024;
+const MAX_LIVE_SNAPSHOTS = 64;
 const AGENT_COLUMNS = "id, agent_sequence, metadata_json, parent_agent_id, config_token, config_identity, created_at, activated_at, updated_at";
+
+export interface SqliteStoreOptions {
+  /** Mirror semantic events to `context-archives/<agentId>/session.jsonl` for debugging. Defaults to `false`. */
+  archiveEvents?: boolean;
+  /** Maximum byte size of each `session.jsonl` file when `archiveEvents` is enabled. Defaults to 4 MiB. */
+  maxArchiveBytes?: number;
+}
 
 const CANONICAL_TABLES = [
   "agents", "blob_refs", "blobs", "config_operations", "config_snapshots", "consumer_checkpoints",
@@ -113,16 +122,52 @@ function assertOperationId(operationId: string): void {
   assertUtf8ByteLimit(operationId, 512, "operationId");
 }
 
+function hasNonSerializableStream(config: AgentConfiguration | ConfigurationSnapshot): boolean {
+  return "stream" in config && typeof config.stream === "function";
+}
+
+function boundJsonlTail(existing: string, appendedLines: readonly string[], maxBytes: number): string {
+  const combinedLines = (existing.length > 0 ? existing.split("\n").filter((line) => line.length > 0) : [])
+    .concat(appendedLines.map((line) => line.endsWith("\n") ? line.slice(0, -1) : line));
+  const kept: string[] = [];
+  let totalBytes = 0;
+  for (let i = combinedLines.length - 1; i >= 0; i--) {
+    const line = combinedLines[i]!;
+    const lineBytes = Buffer.byteLength(line, "utf8") + 1;
+    if (lineBytes > maxBytes) continue;
+    if (totalBytes + lineBytes > maxBytes) break;
+    totalBytes += lineBytes;
+    kept.push(line);
+  }
+  kept.reverse();
+  return kept.length > 0 ? `${kept.join("\n")}\n` : "";
+}
+
 class SqliteRepository implements StoreRepository {
   private pendingArchive: SessionArchiveEntry[] | undefined;
   private pendingArchiveDeletes: AgentId[] | undefined;
   private pendingLiveConfigs: LiveConfig[] | undefined;
   private pendingLiveDeletes: Set<AgentId> | undefined;
-  // Retains in-process config objects so non-serializable `stream` callbacks survive snapshot round-trips.
+  // Retains in-process config objects ONLY when they carry a non-serializable `stream` callback.
   private readonly liveSnapshots = new Map<ConfigToken, { agentId: AgentId; config: AgentConfiguration | ConfigurationSnapshot }>();
   private configured = false;
 
-  constructor(readonly database: Database, readonly archiveRoot: string) {}
+  constructor(
+    readonly database: Database,
+    readonly archiveRoot: string,
+    private readonly archiveEvents = false,
+    private readonly maxArchiveBytes = DEFAULT_MAX_ARCHIVE_BYTES,
+  ) {}
+
+  private setLiveSnapshot(token: ConfigToken, entry: { agentId: AgentId; config: AgentConfiguration | ConfigurationSnapshot }): void {
+    if (this.liveSnapshots.has(token)) this.liveSnapshots.delete(token);
+    this.liveSnapshots.set(token, entry);
+    while (this.liveSnapshots.size > MAX_LIVE_SNAPSHOTS) {
+      const oldest = this.liveSnapshots.keys().next().value;
+      if (oldest === undefined) break;
+      this.liveSnapshots.delete(oldest);
+    }
+  }
 
   private get<T>(sql: string, ...params: SqlParam[]): T | null {
     return this.database.query(sql).get(...params) as T | null;
@@ -397,7 +442,7 @@ class SqliteRepository implements StoreRepository {
         if (entry.agentId === agentId) this.liveSnapshots.delete(token);
       }
     }
-    for (const item of liveConfigs) this.liveSnapshots.set(item.token, { agentId: item.agentId, config: item.config });
+    for (const item of liveConfigs) this.setLiveSnapshot(item.token, { agentId: item.agentId, config: item.config });
     this.appendSessionArchive(entries);
     for (const agentId of archiveDeletes) {
       rmSync(this.contextArchiveDir(agentId), { recursive: true, force: true });
@@ -529,8 +574,87 @@ class SqliteRepository implements StoreRepository {
     return this.get<{ next_seq: number }>("SELECT COALESCE(MAX(sequence_within_run), -1) + 1 AS next_seq FROM messages WHERE run_id = ?", runId)?.next_seq ?? 0;
   }
 
+  private materializeEventMessageRefs(runId: string, messageId: string, payloadJson: string): void {
+    const rows = this.all<{ sequence: number; id: string; payload_json: string }>(
+      "SELECT sequence, id, payload_json FROM run_events WHERE run_id = ? AND (payload_json LIKE ? OR payload_json LIKE ?)",
+      runId,
+      `%"messageId":"${messageId}"%`,
+      `%"outputMessageId":"${messageId}"%`,
+    );
+    if (rows.length === 0) return;
+    const message = this.decodeValue<Message>(payloadJson);
+    for (const row of rows) {
+      const event = this.decodeValue<Record<string, unknown>>(row.payload_json);
+      let changed = false;
+      if (event.kind === "message_committed" && event.messageId === messageId && event.message === undefined) {
+        delete event.messageId;
+        event.message = message;
+        changed = true;
+      }
+      if (event.kind === "run_state_changed" && event.outputMessageId === messageId && event.output === undefined) {
+        delete event.outputMessageId;
+        event.output = message;
+        changed = true;
+      }
+      if (!changed) continue;
+      const updatedJson = this.encodeValue("run_event", row.id, String(event.agentId ?? ""), event, "json");
+      this.run("UPDATE run_events SET payload_json = ? WHERE sequence = ?", updatedJson, row.sequence);
+    }
+  }
+
+  private batchLoadMessages(ids: ReadonlySet<string>): Map<string, Message> {
+    const map = new Map<string, Message>();
+    if (ids.size === 0) return map;
+    const list = [...ids];
+    const chunkSize = 900;
+    for (let i = 0; i < list.length; i += chunkSize) {
+      const chunk = list.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.all<{ id: string; payload_json: string }>(
+        `SELECT id, payload_json FROM messages WHERE id IN (${placeholders})`,
+        ...chunk,
+      );
+      for (const row of rows) map.set(row.id, this.decodeValue<Message>(row.payload_json));
+    }
+    return map;
+  }
+
+  private hydrateEventRows(rows: readonly PayloadRow[]): DurableRunEvent[] {
+    if (rows.length === 0) return [];
+    const parsed = rows.map((row) => this.decodeValue<Record<string, unknown>>(row.payload_json));
+    const neededIds = new Set<string>();
+    for (const event of parsed) {
+      if (event.kind === "message_committed" && typeof event.messageId === "string" && event.message === undefined) {
+        neededIds.add(event.messageId);
+      }
+      if (event.kind === "run_state_changed" && typeof event.outputMessageId === "string" && event.output === undefined) {
+        neededIds.add(event.outputMessageId);
+      }
+    }
+    const messages = this.batchLoadMessages(neededIds);
+    return parsed.map((event) => {
+      if (event.kind === "message_committed" && typeof event.messageId === "string" && event.message === undefined) {
+        const message = messages.get(event.messageId);
+        if (!message) throw new Error(`Missing referenced message ${event.messageId} for run_event ${String(event.id)}`);
+        const { messageId: _omit, ...rest } = event;
+        return { ...rest, message } as unknown as DurableRunEvent;
+      }
+      if (event.kind === "run_state_changed" && typeof event.outputMessageId === "string" && event.output === undefined) {
+        const output = messages.get(event.outputMessageId);
+        if (!output) throw new Error(`Missing referenced output message ${event.outputMessageId} for run_event ${String(event.id)}`);
+        const { outputMessageId: _omit, ...rest } = event;
+        return { ...rest, output } as unknown as DurableRunEvent;
+      }
+      return event as unknown as DurableRunEvent;
+    });
+  }
+
   upsertMessage(message: Message): void {
+    const prev = this.get<{ run_id: string; payload_json: string }>("SELECT run_id, payload_json FROM messages WHERE id = ?", message.id);
     const payloadJson = this.encodeValue("message", message.id, message.agentId, message, "message_content");
+    if (prev && (prev.run_id !== message.runId || prev.payload_json !== payloadJson)) {
+      this.materializeEventMessageRefs(prev.run_id, message.id, prev.payload_json);
+    }
     this.run(
       `INSERT INTO messages (id, agent_id, run_id, sequence_within_run, role, payload_json, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -543,6 +667,8 @@ class SqliteRepository implements StoreRepository {
 
   deleteMessages(messageIds: readonly MessageId[]): void {
     for (const id of messageIds) {
+      const prev = this.get<{ run_id: string; payload_json: string }>("SELECT run_id, payload_json FROM messages WHERE id = ?", id);
+      if (prev) this.materializeEventMessageRefs(prev.run_id, id, prev.payload_json);
       this.deleteBlobRefsForOwner("message", id);
       this.run("DELETE FROM messages WHERE id = ?", id);
     }
@@ -600,16 +726,30 @@ class SqliteRepository implements StoreRepository {
     const createdAt = createTimestamp();
     const seq = this.run("INSERT INTO run_events (id, run_id, payload_json, created_at) VALUES (?, ?, '{}', ?)", id, run.id, createdAt).lastInsertRowid;
     const event = buildDurableEvent(buildEventBase({ id, cursor: `${this.incarnation()}:${seq}` as EventCursor, createdAt, run, runRevision }), draft);
-    const payloadJson = this.encodeValue("run_event", id, event.agentId, event, "json");
+    let storedEvent: unknown = event;
+    if (event.kind === "message_committed" && this.hasMessage(event.message.id)) {
+      const { message: _omit, ...rest } = event;
+      storedEvent = { ...rest, messageId: event.message.id };
+    } else if (event.kind === "run_state_changed" && event.to === "completed" && event.output !== undefined) {
+      const storedMsg = this.getMessage(event.output.id);
+      if (storedMsg !== undefined && JSON.stringify(storedMsg) === JSON.stringify(event.output)) {
+        const { output: _omit, ...rest } = event;
+        storedEvent = { ...rest, outputMessageId: event.output.id };
+      }
+    }
+    const payloadJson = this.encodeValue("run_event", id, event.agentId, storedEvent, "json");
     this.run("UPDATE run_events SET payload_json = ? WHERE sequence = ?", payloadJson, seq);
-    this.pendingArchive?.push({ agentId: event.agentId, value: { schemaVersion: 1, kind: "rowan_event", event } });
+    if (this.archiveEvents) {
+      this.pendingArchive?.push({ agentId: event.agentId, value: { schemaVersion: 1, kind: "rowan_event", event } });
+    }
     return event;
   }
 
   listEvents(afterSequence?: number): DurableRunEvent[] {
-    return afterSequence === undefined
-      ? this.allPayloads<DurableRunEvent>("SELECT payload_json FROM run_events ORDER BY sequence ASC")
-      : this.allPayloads<DurableRunEvent>("SELECT payload_json FROM run_events WHERE sequence > ? ORDER BY sequence ASC", afterSequence);
+    const rows = afterSequence === undefined
+      ? this.all<PayloadRow>("SELECT payload_json FROM run_events ORDER BY sequence ASC")
+      : this.all<PayloadRow>("SELECT payload_json FROM run_events WHERE sequence > ? ORDER BY sequence ASC", afterSequence);
+    return this.hydrateEventRows(rows);
   }
 
   lastEventCursorForRun(runId: RunId): EventCursor | undefined {
@@ -707,7 +847,9 @@ class SqliteRepository implements StoreRepository {
       "INSERT INTO context_compactions (agent_id, payload_json) VALUES (?, ?) ON CONFLICT(agent_id) DO UPDATE SET payload_json = excluded.payload_json",
       record.agentId, payloadJson,
     );
-    this.pendingArchive?.push({ agentId: record.agentId, value: { schemaVersion: 1, kind: "context_compacted", record } });
+    if (this.archiveEvents) {
+      this.pendingArchive?.push({ agentId: record.agentId, value: { schemaVersion: 1, kind: "context_compacted", record } });
+    }
   }
 
   deleteContextCompaction(agentId: AgentId): void {
@@ -733,22 +875,12 @@ class SqliteRepository implements StoreRepository {
     );
     if (existing) return { kind: "stored", token: existing.token as ConfigToken };
 
-    const serialized = serializeConfigurationSnapshot(config);
-    assertUtf8ByteLimit(serialized, 4 * 1024 * 1024, "config snapshot");
+    const serializedObject = serializeConfigurationSnapshotValue(config);
+    const configByteCheck = JSON.stringify(serializedObject);
+    assertUtf8ByteLimit(configByteCheck, 4 * 1024 * 1024, "config snapshot");
     const token = createId("cfg") as ConfigToken;
     const createdAt = createTimestamp();
-    const refs = new Set<string>();
-    const encoded = externalizeLargeValues(
-      serialized,
-      (raw, blobKind) => {
-        const stored = this.putBlob(raw, blobKind);
-        refs.add(stored.hash);
-        return stored;
-      },
-      { kind: "config_resource" },
-    );
-    const configJson = typeof encoded === "string" ? serialized : JSON.stringify(encoded);
-    this.syncBlobRefs("config_snapshot", token, input.agentId, refs);
+    const configJson = this.encodeValue("config_snapshot", token, input.agentId, serializedObject, "config_resource");
     this.run(
       "INSERT INTO config_snapshots (token, agent_id, identity, digest, config_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
       token, input.agentId, config.identity, digest, configJson, createdAt,
@@ -757,22 +889,27 @@ class SqliteRepository implements StoreRepository {
       "INSERT INTO config_operations (operation_id, agent_id, identity, digest, token, created_at) VALUES (?, ?, ?, ?, ?, ?)",
       input.operationId, input.agentId, config.identity, digest, token, createdAt,
     );
-    if (this.pendingLiveConfigs) this.pendingLiveConfigs.push({ token, agentId: input.agentId, config });
-    else this.liveSnapshots.set(token, { agentId: input.agentId, config });
+    if (hasNonSerializableStream(config)) {
+      if (this.pendingLiveConfigs) this.pendingLiveConfigs.push({ token, agentId: input.agentId, config });
+      else this.setLiveSnapshot(token, { agentId: input.agentId, config });
+    }
     return { kind: "stored", token };
   }
 
   resolveConfigSnapshot(agentId: AgentId, token: ConfigToken): ConfigResolution {
     const live = this.liveSnapshots.get(token);
     if (live) {
-      return live.agentId !== agentId
-        ? { kind: "unavailable", reason: "Config Token belongs to another Agent." }
-        : { kind: "available", config: live.config };
+      if (live.agentId !== agentId) {
+        return { kind: "unavailable", reason: "Config Token belongs to another Agent." };
+      }
+      this.setLiveSnapshot(token, live);
+      return { kind: "available", config: live.config };
     }
     const row = this.get<{ agent_id: string; config_json: string }>("SELECT agent_id, config_json FROM config_snapshots WHERE token = ?", token);
     if (!row) return { kind: "unavailable", reason: "Config Token is not retained." };
     if (row.agent_id !== agentId) return { kind: "unavailable", reason: "Config Token belongs to another Agent." };
-    return { kind: "available", config: deserializeConfigurationSnapshot(this.decodeStringPayload(row.config_json)) };
+    const hydrated = this.decodeValue<unknown>(row.config_json);
+    return { kind: "available", config: hydrateConfigurationSnapshotValue(hydrated) };
   }
 
   deleteConfigForAgent(agentId: AgentId): void {
@@ -821,7 +958,7 @@ class SqliteRepository implements StoreRepository {
   }
 
   private appendSessionArchive(entries: readonly SessionArchiveEntry[]): void {
-    if (entries.length === 0) return;
+    if (!this.archiveEvents || entries.length === 0) return;
     mkdirSync(this.archiveRoot, { recursive: true, mode: 0o700 });
     chmodSync(this.archiveRoot, 0o700);
     const linesByAgent = new Map<string, string[]>();
@@ -834,7 +971,16 @@ class SqliteRepository implements StoreRepository {
       mkdirSync(archiveDir, { recursive: true, mode: 0o700 });
       chmodSync(archiveDir, 0o700);
       const sessionPath = join(archiveDir, "session.jsonl");
-      appendFileSync(sessionPath, lines.join(""), { encoding: "utf8", mode: 0o600 });
+      const chunk = lines.join("");
+      const chunkBytes = Buffer.byteLength(chunk, "utf8");
+      const existingBytes = existsSync(sessionPath) ? statSync(sessionPath).size : 0;
+      if (existingBytes + chunkBytes <= this.maxArchiveBytes) {
+        appendFileSync(sessionPath, chunk, { encoding: "utf8", mode: 0o600 });
+      } else {
+        const existing = existingBytes > 0 ? readFileSync(sessionPath, "utf8") : "";
+        const bounded = boundJsonlTail(existing, lines, this.maxArchiveBytes);
+        writeFileSync(sessionPath, bounded, { encoding: "utf8", mode: 0o600 });
+      }
       chmodSync(sessionPath, 0o600);
     }
   }
@@ -864,13 +1010,18 @@ export class SqliteStore extends DurableStoreCore implements DurableStore {
   private readonly sqliteRepo: SqliteRepository;
   private closed = false;
 
-  constructor(filename = ":memory:") {
+  constructor(filename = ":memory:", options: SqliteStoreOptions = {}) {
+    const archiveEvents = options.archiveEvents ?? false;
+    const maxArchiveBytes = options.maxArchiveBytes ?? DEFAULT_MAX_ARCHIVE_BYTES;
+    if (!Number.isInteger(maxArchiveBytes) || maxArchiveBytes <= 0) {
+      throw new RangeError("maxArchiveBytes must be a positive integer");
+    }
     // Only open the handle here; schema inspection, PRAGMAs, and writes happen in openOwner().
     const database = new Database(filename, { create: true, readwrite: true, strict: true });
     const archiveRoot = filename === ":memory:"
       ? join(tmpdir(), `rowan-context-archives-${crypto.randomUUID()}`)
       : join(dirname(resolve(filename)), "context-archives");
-    const repo = new SqliteRepository(database, archiveRoot);
+    const repo = new SqliteRepository(database, archiveRoot, archiveEvents, maxArchiveBytes);
     super(repo, () => repo.ensureStorage(), () => this.assertOpen());
     this.database = database;
     this.sqliteRepo = repo;

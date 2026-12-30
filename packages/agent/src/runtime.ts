@@ -1,6 +1,6 @@
 export { AgentRuntime } from "./runtime/durable-runtime";
 export { InMemoryStore } from "./runtime/durable-store";
-export { SqliteStore } from "./runtime/sqlite-durable-store";
+export { SqliteStore, type SqliteStoreOptions } from "./runtime/sqlite-durable-store";
 export { InMemoryConfigProvider, InMemoryConfigRepository, brandConfigToken } from "./runtime/config-provider";
 export { assertConfigIdentity, CONFIG_IDENTITY_BYTES } from "./runtime/config-identity";
 export { ResourceRegistry, ResourceRegistryError } from "./runtime/resource-registry";

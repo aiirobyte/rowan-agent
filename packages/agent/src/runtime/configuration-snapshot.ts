@@ -264,17 +264,21 @@ export function configurationSnapshotDigest(
   return sha256Hex(canonicalJson(serialized as JsonValue));
 }
 
+export function serializeConfigurationSnapshotValue(
+  config: AgentConfiguration | ConfigurationSnapshot,
+): JsonValue {
+  return serializeSnapshotValue(config, new Set()) as JsonValue;
+}
+
 export function serializeConfigurationSnapshot(
   config: AgentConfiguration | ConfigurationSnapshot,
 ): string {
-  const serialized = serializeSnapshotValue(config, new Set());
-  return canonicalJson(serialized as JsonValue);
+  return canonicalJson(serializeConfigurationSnapshotValue(config));
 }
 
-export function deserializeConfigurationSnapshot(
-  serialized: string,
+export function hydrateConfigurationSnapshotValue(
+  parsed: unknown,
 ): AgentConfiguration | ConfigurationSnapshot {
-  const parsed = JSON.parse(serialized) as unknown;
   if (!isRecord(parsed)) {
     throw new TypeError("Corrupted configuration snapshot: expected a JSON object.");
   }
@@ -292,6 +296,12 @@ export function deserializeConfigurationSnapshot(
     return parsed;
   }
   return validateAgentConfiguration(parsed as AgentConfiguration);
+}
+
+export function deserializeConfigurationSnapshot(
+  serialized: string,
+): AgentConfiguration | ConfigurationSnapshot {
+  return hydrateConfigurationSnapshotValue(JSON.parse(serialized) as unknown);
 }
 
 /** Return an already-normalized configuration or snapshot, normalizing otherwise. */

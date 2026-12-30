@@ -226,4 +226,5 @@ export const runtimeTypeExports = [
   "RuntimeErrorCode",
   "RuntimeErrorDetails",
   "Skill",
+  "SqliteStoreOptions",
 ] as const;

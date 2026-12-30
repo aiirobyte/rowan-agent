@@ -1,5 +1,5 @@
 export { InMemoryStore } from "./durable-store";
-export { SqliteStore } from "./sqlite-durable-store";
+export { SqliteStore, type SqliteStoreOptions } from "./sqlite-durable-store";
 export { InMemoryConfigProvider, InMemoryConfigRepository, brandConfigToken, validateConfigResolution } from "./config-provider";
 export { ConfigCommandService, CONFIG_PROVIDER_DEADLINE_MS } from "./config-commands";
 export { pageAgents, pageRuns } from "./read-models";

@@ -274,7 +274,7 @@ test("SQLite DurableStore lists materialized Events without hydrating aggregate 
 test("SQLite DurableStore appends semantic Events to an owner-only session archive", async () => {
   const directory = await mkdtemp(join(tmpdir(), "rowan-durable-mirror-"));
   const filename = join(directory, "runtime.sqlite");
-  const store = new SqliteStore(filename);
+  const store = new SqliteStore(filename, { archiveEvents: true });
   try {
     const owner = await store.openOwner({ ownerId: "owner-mirror", leaseMs: 10_000 });
     const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-mirror" });
@@ -295,7 +295,7 @@ test("SQLite DurableStore appends semantic Events to an owner-only session archi
 test("SQLite DurableStore does not archive Events from a rolled-back transaction", async () => {
   const directory = await mkdtemp(join(tmpdir(), "rowan-durable-mirror-rollback-"));
   const filename = join(directory, "runtime.sqlite");
-  const store = new SqliteStore(filename);
+  const store = new SqliteStore(filename, { archiveEvents: true });
   try {
     const owner = await store.openOwner({ ownerId: "owner-mirror-rollback", leaseMs: 10_000 });
     const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-mirror-rollback" });
@@ -331,7 +331,7 @@ test("SQLite DurableStore does not archive Events from a rolled-back transaction
 test("SQLite DurableStore preserves liveSnapshots and context archive on rolled-back delete", async () => {
   const directory = await mkdtemp(join(tmpdir(), "rowan-durable-delete-rollback-"));
   const filename = join(directory, "runtime.sqlite");
-  const store = new SqliteStore(filename);
+  const store = new SqliteStore(filename, { archiveEvents: true });
   try {
     const owner = await store.openOwner({ ownerId: "owner-delete-rollback", leaseMs: 10_000 });
     const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-delete-rollback" });
