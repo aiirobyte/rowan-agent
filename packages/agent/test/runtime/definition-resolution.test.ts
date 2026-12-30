@@ -354,7 +354,8 @@ test("Runtime rejects duplicate executable Tool candidates at registration", asy
   });
   const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
   try {
-    await expect(runtime.loadTools({
+    await expect(runtime.load({
+      kind: "tool",
       sourceId: TEST_SOURCE,
       values: [duplicate("First"), duplicate("Second")],
     })).rejects.toThrow(/Duplicate Tool resource "duplicate" in source "test\.source"/);

@@ -8,9 +8,9 @@ import {
   type AgentConfiguration,
   type ConfigurationSnapshot,
   type DefinitionLayer,
-  type InlineAgentDefinition,
   type NormalizedAgentConfiguration,
 } from "./configuration-snapshot";
+import type { AgentDefinition } from "../harness/definitions";
 import type { AgentId, ConfigToken, JsonObject } from "../runtime-events";
 import { assertConfigIdentity } from "./config-identity";
 import { CONFIG_TOKEN_BYTES } from "./idempotency";
@@ -158,7 +158,7 @@ function snapshotConfigurationSnapshot(snapshot: ConfigurationSnapshot): Configu
     }))),
     resourceView: normalizeResourceView(snapshot.resourceView),
     ...(snapshot.generation === undefined ? {} : { generation: snapshotGenerationOptions(snapshot.generation) }),
-  });
+  }) as ConfigurationSnapshot;
 }
 
 function snapshotPhaseRegistry(registry: PhaseRegistry): PhaseRegistry {
@@ -182,16 +182,30 @@ function snapshotPhase(phase: Phase): Phase {
 }
 
 function snapshotConfiguration(config: NormalizedAgentConfiguration): NormalizedAgentConfiguration {
-  const definition = "inline" in config.definition
-    ? Object.freeze({ inline: snapshotDefinition(config.definition.inline) })
-    : Object.freeze({
-        name: config.definition.name,
-        ...(config.definition.layer === undefined ? {} : { layer: snapshotLayer(config.definition.layer) }),
-      });
+  const definition = config.definition === undefined
+    ? undefined
+    : typeof config.definition === "string"
+      ? Object.freeze({ name: config.definition })
+      : Object.freeze({
+          name: config.definition.name,
+          ...(config.definition.layer === undefined ? {} : { layer: snapshotLayer(config.definition.layer) }),
+        });
   return Object.freeze({
     ...config,
-    definition,
+    ...(definition === undefined ? {} : { definition }),
     resourceView: config.resourceView,
+    model: Object.freeze({ ...config.model }),
+    ...(config.tools ? { tools: Object.freeze([...config.tools]) } : {}),
+    ...(config.skills ? { skills: Object.freeze([...config.skills]) } : {}),
+    ...(config.bundledSkills ? {
+      bundledSkills: Object.freeze(config.bundledSkills.map((skill) => Object.freeze({ ...skill }))),
+    } : {}),
+    ...(config.phases ? {
+      phases: Object.freeze({
+        entryPhaseId: config.phases.entryPhaseId,
+        phaseIds: Object.freeze([...config.phases.phaseIds]),
+      }),
+    } : {}),
     ...(config.generation === undefined ? {} : { generation: config.generation }),
     ...(config.contexts ? {
       contexts: Object.freeze(config.contexts.map((context) => Object.freeze({
@@ -205,10 +219,10 @@ function snapshotConfiguration(config: NormalizedAgentConfiguration): Normalized
         value: snapshotJsonValue(context.value),
       }))),
     } : {}),
-  });
+  }) as NormalizedAgentConfiguration;
 }
 
-function snapshotDefinition<T extends InlineAgentDefinition>(definition: T): T {
+function snapshotDefinition<T extends AgentDefinition>(definition: T): T {
   return Object.freeze({
     ...definition,
     ...(definition.tools ? { tools: Object.freeze([...definition.tools]) } : {}),

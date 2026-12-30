@@ -1,6 +1,6 @@
 import { createModelStream } from "@rowan-agent/models";
 import type { ModelConfig, ModelRef, StreamFn } from "@rowan-agent/models";
-import type { AgentConfiguration, ConfigurationSnapshot } from "./configuration-snapshot";
+import type { ConfigurationSnapshot } from "./configuration-snapshot";
 
 let modelCatalogPromise: Promise<typeof import("@rowan-agent/models/catalog")> | undefined;
 
@@ -14,7 +14,7 @@ function loadModelCatalog() {
   return modelCatalogPromise;
 }
 
-function isModelConfig(model: AgentConfiguration["model"]): model is ModelConfig {
+function isModelConfig(model: ModelConfig | ModelRef): model is ModelConfig {
   return "protocol" in model && typeof model.protocol === "string";
 }
 

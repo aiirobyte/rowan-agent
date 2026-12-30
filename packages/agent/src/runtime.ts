@@ -11,7 +11,11 @@ export {
   RuntimeExtensionLifetime,
 } from "./runtime/extension-lifetime";
 export { RuntimeError, isRuntimeError } from "./runtime/errors";
-export { mergeToolCall } from "./runtime/contracts";
+export {
+  assertAgentConfiguration,
+  mergeToolCall,
+  validateAgentConfiguration,
+} from "./runtime/contracts";
 export { loadSkill, loadSkills } from "./harness/skills";
 export { loadPhase, loadPhases } from "./harness/phases/loader";
 export {
@@ -35,7 +39,8 @@ export type {
   AgentGenerationOptions,
   ConfigurationSnapshot,
   DefinitionLayer,
-  InlineAgentDefinition,
+  InlineAgentConfiguration,
+  RegisteredAgentConfiguration,
 } from "./runtime/configuration-snapshot";
 export type {
   AgentDefinition,
@@ -54,8 +59,6 @@ export type {
   ExecutionId,
   ExecutionToken,
   HistorySeed,
-  InvocationCatalogEntry,
-  InvocationSource,
   ModelRetry,
   OpaqueId,
   Outcome,
@@ -66,6 +69,7 @@ export type {
   RunRecord,
   RunOnceOptions,
   RunOnceResult,
+  ValidatedAgentConfiguration,
 } from "./runtime/contracts";
 export type {
   AnyRuntimeError,
@@ -89,13 +93,14 @@ export type {
 export type { FrontmatterResult } from "./harness/loader";
 export type { CoreToolContext } from "./harness/tools";
 export type {
-  LoadInput,
   LoadResult,
   ResourceDiagnostic,
+  ResourceLoadInput,
   ResourceKind,
   ResourceRef,
   ResourceRegistryErrorCode,
   ResourceSourceId,
+  ResourceUnloadInput,
   ResourceView,
   ResourceViewInput,
   ResolvedResourceView,

@@ -9,6 +9,7 @@ import {
 import { resolveConfigurationSnapshot } from "../../src/runtime/configuration-snapshot";
 import { assembleRegisteredExtensions } from "../../src/runtime/extensions";
 import type { ExtensionAPI, LoadedExtension } from "../../src/extensions";
+import type { Phase } from "../../src/harness/phases/types";
 
 const extension = (
   path: string,
@@ -57,6 +58,71 @@ test("global Extension activation freezes after bootstrap and disposes in revers
   await lifetime.close();
 });
 
+test("bootstrap phase resources activate and unload through the discriminated API", async () => {
+  const lifetime = new RuntimeExtensionLifetime();
+  const registry = new RuntimeBootstrapRegistry(lifetime);
+  const activations: string[] = [];
+  const phase: Phase = {
+    name: "bootstrap-phase",
+    description: "Bootstrap phase",
+    content: "Bootstrap content.",
+    filePath: "<bootstrap-phase>",
+    baseDir: "<bootstrap-phase>",
+    extensionFactory: () => {
+      activations.push("active");
+      return () => {
+        activations.push("disposed");
+      };
+    },
+  };
+  try {
+    await registry.load({ kind: "phase", sourceId: "bootstrap", values: [phase] });
+    expect(activations).toEqual(["active"]);
+
+    await registry.unload({ kind: "phase", sourceId: "bootstrap" });
+    expect(activations).toEqual(["active", "disposed"]);
+  } finally {
+    await registry.closeExtensions();
+  }
+});
+
+test("reloading a phase source replaces its active handler", async () => {
+  const lifetime = new RuntimeExtensionLifetime();
+  const registry = new RuntimeBootstrapRegistry(lifetime);
+  const disposed: string[] = [];
+  const createPhase = (message: string): Phase => ({
+    name: "reload-phase",
+    description: "Reloadable phase",
+    content: "Reloadable content.",
+    filePath: "<reload-phase>",
+    baseDir: "<reload-phase>",
+    extensionFactory: (api) => {
+      api.phases.execute(() => ({ message }));
+      return () => {
+        disposed.push(message);
+      };
+    },
+  });
+
+  try {
+    await registry.load({ kind: "phase", sourceId: "reload-source", values: [createPhase("old")] });
+    const oldHandler = registry.extensionRunner.getPhaseHandler("reload-phase");
+    expect(oldHandler).toBeDefined();
+    if (!oldHandler) throw new Error("Expected the initial phase handler to be active");
+    expect(await oldHandler({} as never, {} as never)).toEqual({ message: "old" });
+
+    await registry.load({ kind: "phase", sourceId: "reload-source", values: [createPhase("new")] });
+    const newHandler = registry.extensionRunner.getPhaseHandler("reload-phase");
+    expect(disposed).toEqual(["old"]);
+    expect(newHandler).toBeDefined();
+    expect(newHandler).not.toBe(oldHandler);
+    if (!newHandler) throw new Error("Expected the reloaded phase handler to be active");
+    expect(await newHandler({} as never, {} as never)).toEqual({ message: "new" });
+  } finally {
+    await registry.closeExtensions();
+  }
+});
+
 test("Extension registers a Skill directory, appears in resolved Definition context by name, and unregister / disposal removes it", async () => {
   const tempDir = await mkdtemp(join(tmpdir(), "rowan-skill-ext-"));
   const skillDir = join(tempDir, "custom-skill");
@@ -76,7 +142,8 @@ test("Extension registers a Skill directory, appears in resolved Definition cont
   const registry = new RuntimeBootstrapRegistry(lifetime);
 
   try {
-    await registry.loadAgents({
+    await registry.load({
+      kind: "agent",
       sourceId: "definitions",
       values: [{
         name: "test-agent",
@@ -149,7 +216,8 @@ test("Post-activation registrations and unregistrations reach the Registry and r
   const registry = new RuntimeBootstrapRegistry(lifetime);
 
   try {
-    await registry.loadAgents({
+    await registry.load({
+      kind: "agent",
       sourceId: "definitions",
       values: [{
         name: "test-agent",

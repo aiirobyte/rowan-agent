@@ -1,12 +1,20 @@
 import { expect, spyOn, test } from "bun:test";
 import Type from "typebox";
 import {
+  AgentRuntime,
+  InMemoryConfigProvider,
+  InMemoryStore,
+  validateAgentConfiguration,
+} from "../../src/runtime";
+import {
   ResourceRegistry,
   type ResourceView,
 } from "../../src/runtime/resource-registry";
 import {
+  isConfigurationSnapshot,
   resolveConfigurationSnapshot,
   type AgentConfiguration,
+  type ConfigurationSnapshot,
 } from "../../src/runtime/configuration-snapshot";
 
 const view: ResourceView = {
@@ -27,7 +35,8 @@ test("snapshot resolution applies Definition, Layer, and Phase narrowing monoton
   const warnings = spyOn(console, "warn").mockImplementation(() => undefined);
   try {
     const registry = new ResourceRegistry();
-    await registry.loadAgents({
+    await registry.load({
+      kind: "agent",
       sourceId: "definitions",
       values: [{
         name: "base",
@@ -47,15 +56,17 @@ test("snapshot resolution applies Definition, Layer, and Phase narrowing monoton
         contexts: ["project"],
       }],
     });
-    await registry.loadTools({ sourceId: "project-tools", values: [tool("keep"), tool("drop"), tool("phase-only")] });
-    await registry.loadSkills({
+    await registry.load({ kind: "tool", sourceId: "project-tools", values: [tool("keep"), tool("drop"), tool("phase-only")] });
+    await registry.load({
+      kind: "skill",
       sourceId: "project-skills",
       values: [
         { name: "review", description: "Review", filePath: "<test>", baseDir: "<test>", content: "Review", disableModelInvocation: false },
         { name: "drop-skill", description: "Drop", filePath: "<test>", baseDir: "<test>", content: "Drop", disableModelInvocation: false },
       ],
     });
-    await registry.loadPhases({
+    await registry.load({
+      kind: "phase",
       sourceId: "project-phases",
       values: [
         { name: "review", description: "Review", content: "Review", filePath: "<test>", baseDir: "<test>", tools: ["keep"] },
@@ -101,7 +112,8 @@ test("preserves Host additional Contexts without widening ordinary Definition se
   const warnings = spyOn(console, "warn").mockImplementation(() => undefined);
   try {
     const registry = new ResourceRegistry();
-    await registry.loadAgents({
+    await registry.load({
+      kind: "agent",
       sourceId: "definitions",
       values: [{
         name: "base",
@@ -110,9 +122,9 @@ test("preserves Host additional Contexts without widening ordinary Definition se
         contexts: ["project"],
       }],
     });
-    await registry.loadTools({ sourceId: "project-tools", values: [] });
-    await registry.loadSkills({ sourceId: "project-skills", values: [] });
-    await registry.loadPhases({ sourceId: "project-phases", values: [] });
+    await registry.load({ kind: "tool", sourceId: "project-tools", values: [] });
+    await registry.load({ kind: "skill", sourceId: "project-skills", values: [] });
+    await registry.load({ kind: "phase", sourceId: "project-phases", values: [] });
 
     const input: AgentConfiguration = {
       identity: "additional-context-v1",
@@ -146,10 +158,10 @@ test("a Definition Layer cannot widen a parent selection", async () => {
   const warnings = spyOn(console, "warn").mockImplementation(() => undefined);
   try {
     const registry = new ResourceRegistry();
-    await registry.loadAgents({ sourceId: "definitions", values: [{
+    await registry.load({ kind: "agent", sourceId: "definitions", values: [{
       name: "base", description: "Base", prompt: "Base", tools: ["keep"], skills: [],
     }] });
-    await registry.loadTools({ sourceId: "project-tools", values: [tool("keep"), tool("hidden")] });
+    await registry.load({ kind: "tool", sourceId: "project-tools", values: [tool("keep"), tool("hidden")] });
     const snapshot = resolveConfigurationSnapshot(registry, {
       identity: "narrow-v1",
       definition: { name: "base", layer: { tools: ["hidden"] } },
@@ -167,7 +179,8 @@ test("host-declared Core Tools and Phases survive empty selections and Definitio
   const warnings = spyOn(console, "warn").mockImplementation(() => undefined);
   try {
     const registry = new ResourceRegistry();
-    await registry.loadAgents({
+    await registry.load({
+      kind: "agent",
       sourceId: "definitions",
       values: [
         {
@@ -186,12 +199,14 @@ test("host-declared Core Tools and Phases survive empty selections and Definitio
         },
       ],
     });
-    await registry.loadTools({
+    await registry.load({
+      kind: "tool",
       sourceId: "project-tools",
       values: [tool("host-core-tool"), tool("ordinary")].map((value) =>
         value.name === "host-core-tool" ? { ...value, core: true } : value),
     });
-    await registry.loadPhases({
+    await registry.load({
+      kind: "phase",
       sourceId: "project-phases",
       values: [
         { name: "host-core-phase", description: "Core", content: "Core", filePath: "<core>", baseDir: "<core>", core: true },
@@ -239,15 +254,15 @@ test("a default entry is absent when the core Phase source resolved no Phase", a
   const warnings = spyOn(console, "warn").mockImplementation(() => undefined);
   try {
     const registry = new ResourceRegistry();
-    await registry.loadAgents({ sourceId: "definitions", values: [{
+    await registry.load({ kind: "agent", sourceId: "definitions", values: [{
       name: "base",
       description: "Base",
       prompt: "Base",
       phases: { entryPhaseId: "default", phaseIds: [] },
     }] });
-    await registry.loadTools({ sourceId: "project-tools", values: [] });
-    await registry.loadSkills({ sourceId: "project-skills", values: [] });
-    await registry.loadPhases({ sourceId: "project-phases", values: [] });
+    await registry.load({ kind: "tool", sourceId: "project-tools", values: [] });
+    await registry.load({ kind: "skill", sourceId: "project-skills", values: [] });
+    await registry.load({ kind: "phase", sourceId: "project-phases", values: [] });
 
     const snapshot = resolveConfigurationSnapshot(registry, {
       identity: "default-entry-v1",
@@ -261,5 +276,69 @@ test("a default entry is absent when the core Phase source resolved no Phase", a
       String(message).includes('Phase entry "default"'))).toBe(true);
   } finally {
     warnings.mockRestore();
+  }
+});
+
+test("ConfigurationSnapshot passes through resolveConfiguration, createAgent, and updateAgentConfig", async () => {
+  const provider = new InMemoryConfigProvider();
+  const received: Array<AgentConfiguration | ConfigurationSnapshot> = [];
+  const put = provider.put.bind(provider);
+  provider.put = async (input) => {
+    received.push(input.config);
+    return put(input);
+  };
+  const runtime = await AgentRuntime.init({
+    store: new InMemoryStore(),
+    configs: provider,
+    concurrency: 1,
+  });
+  try {
+    const snapshot = resolveConfigurationSnapshot(new ResourceRegistry(), {
+      identity: "pass-through-v1",
+      prompt: "Snapshot pass-through.",
+      model: { provider: "test", id: "model" },
+    });
+    expect(runtime.resolveConfiguration(snapshot)).toBe(snapshot);
+
+    const agentId = await runtime.createAgent(snapshot, { idempotencyKey: "snapshot-create" });
+    expect(received[0]).toBe(snapshot);
+
+    const updateSnapshot = resolveConfigurationSnapshot(new ResourceRegistry(), {
+      identity: "pass-through-v2",
+      prompt: "Updated snapshot pass-through.",
+      model: { provider: "test", id: "model" },
+    });
+    await runtime.updateAgentConfig(agentId, updateSnapshot, { idempotencyKey: "snapshot-update" });
+    expect(received[1]).toBe(updateSnapshot);
+    expect(runtime.resolveConfiguration(updateSnapshot)).toBe(updateSnapshot);
+  } finally {
+    await runtime.close();
+  }
+});
+
+test("ConfigurationSnapshot structural guard accepts JSON-deserialized snapshots", () => {
+  const snapshot = resolveConfigurationSnapshot(new ResourceRegistry(), {
+    identity: "serialized-snapshot-v1",
+    prompt: "Serialized snapshot.",
+    model: { provider: "test", id: "model" },
+  });
+  const deserialized = JSON.parse(JSON.stringify(snapshot)) as unknown;
+  if (!isConfigurationSnapshot(deserialized)) {
+    throw new Error("Expected the deserialized snapshot to pass structural validation");
+  }
+
+  expect(resolveConfigurationSnapshot(new ResourceRegistry(), deserialized)).toBe(deserialized);
+});
+
+test("malformed resource-shaped objects do not bypass configuration validation", async () => {
+  const malformed = { resources: {} } as never;
+  expect(isConfigurationSnapshot(malformed)).toBe(false);
+  expect(() => validateAgentConfiguration(malformed)).toThrow();
+
+  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  try {
+    expect(() => runtime.resolveConfiguration(malformed)).toThrow();
+  } finally {
+    await runtime.close();
   }
 });

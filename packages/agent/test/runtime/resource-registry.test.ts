@@ -25,9 +25,10 @@ const tool = (name: string) => ({
 
 test("source transaction rejects duplicates without changing the previous revision", async () => {
   const registry = new ResourceRegistry();
-  await registry.loadTools({ sourceId: "project-a", values: [tool("keep")] });
+  await registry.load({ kind: "tool", sourceId: "project-a", values: [tool("keep")] });
 
-  await expect(registry.loadTools({
+  await expect(registry.load({
+    kind: "tool",
     sourceId: "project-a",
     values: [tool("keep"), tool("keep")],
   })).rejects.toMatchObject({ code: "resource_collision" });
@@ -46,7 +47,8 @@ test("Phase resource name previous is reserved for routing", async () => {
     content: "Reserved",
   };
 
-  await expect(registry.loadPhases({
+  await expect(registry.load({
+    kind: "phase",
     sourceId: "project-a",
     values: [phase],
   })).rejects.toMatchObject({ code: "resource_collision" });
@@ -54,7 +56,8 @@ test("Phase resource name previous is reserved for routing", async () => {
 
 test("Agent source transactions treat old key names as ordinary data", async () => {
   const registry = new ResourceRegistry();
-  await registry.loadAgents({
+  await registry.load({
+    kind: "agent",
     sourceId: "project-a",
     values: [{ name: "keep", description: "Keep", prompt: "Keep" }],
   });
@@ -69,7 +72,8 @@ test("Agent source transactions treat old key names as ordinary data", async () 
     entryPhase: "verify",
   };
   assertAgentDefinition(definition);
-  await registry.loadAgents({
+  await registry.load({
+    kind: "agent",
     sourceId: "project-a",
     values: [definition],
   });
@@ -82,8 +86,8 @@ test("Agent source transactions treat old key names as ordinary data", async () 
 
 test("replacing one source atomically removes stale resources", async () => {
   const registry = new ResourceRegistry();
-  await registry.loadTools({ sourceId: "project-a", values: [tool("old"), tool("keep")] });
-  const result = await registry.loadTools({ sourceId: "project-a", values: [tool("new")] });
+  await registry.load({ kind: "tool", sourceId: "project-a", values: [tool("old"), tool("keep")] });
+  const result = await registry.load({ kind: "tool", sourceId: "project-a", values: [tool("new")] });
 
   expect(result.registered.map(({ name }) => name)).toEqual(["new"]);
   expect(registry.resolveView(emptyView(["project-a"])).tools.map(({ name }) => name)).toEqual(["new"]);
@@ -91,8 +95,8 @@ test("replacing one source atomically removes stale resources", async () => {
 
 test("same-kind names may coexist in separate sources but collide in one view", async () => {
   const registry = new ResourceRegistry();
-  await registry.loadTools({ sourceId: "project-a", values: [tool("review")] });
-  await registry.loadTools({ sourceId: "project-b", values: [tool("review")] });
+  await registry.load({ kind: "tool", sourceId: "project-a", values: [tool("review")] });
+  await registry.load({ kind: "tool", sourceId: "project-b", values: [tool("review")] });
 
   expect(registry.resolveView(emptyView(["project-a"])).tools.map(({ name }) => name)).toEqual(["review"]);
   expect(registry.resolveView(emptyView(["project-b"])).tools.map(({ name }) => name)).toEqual(["review"]);
@@ -102,8 +106,8 @@ test("same-kind names may coexist in separate sources but collide in one view", 
 
 test("unload removes one complete source and leaves unrelated sources intact", async () => {
   const registry = new ResourceRegistry();
-  await registry.loadTools({ sourceId: "project-a", values: [tool("a")] });
-  await registry.loadTools({ sourceId: "project-b", values: [tool("b")] });
+  await registry.load({ kind: "tool", sourceId: "project-a", values: [tool("a")] });
+  await registry.load({ kind: "tool", sourceId: "project-b", values: [tool("b")] });
 
   await registry.unload({ kind: "tool", sourceId: "project-a" });
 
@@ -120,7 +124,8 @@ test("directory and inline values commit as one source and skip only invalid sib
     await writeFile(join(root, "bad", "SKILL.md"), "---\nname: bad\n---\nMissing description.\n");
 
     const registry = new ResourceRegistry();
-    const result = await registry.loadSkills({
+    const result = await registry.load({
+      kind: "skill",
       sourceId: "project-a",
       directory: root,
       values: [{
@@ -144,9 +149,37 @@ test("directory and inline values commit as one source and skip only invalid sib
   }
 });
 
+test("phase directory loads through the discriminated ResourceRegistry API", async () => {
+  const root = await mkdtemp(join(tmpdir(), "rowan-phase-registry-"));
+  try {
+    await mkdir(join(root, "review"));
+    await writeFile(
+      join(root, "review", "PHASE.md"),
+      "---\nname: review\ndescription: Review phase\n---\nReview instructions.\n",
+    );
+    const registry = new ResourceRegistry();
+    const result = await registry.load({
+      kind: "phase",
+      sourceId: "project-phases",
+      directory: root,
+    });
+
+    expect(result.registered.map(({ name }) => name)).toEqual(["review"]);
+    expect(registry.resolveView({
+      agents: [],
+      tools: [],
+      skills: [],
+      phases: ["project-phases"],
+    }).phases.map(({ name }) => name)).toEqual(["review"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("a missing directory commits an empty source with a diagnostic", async () => {
   const registry = new ResourceRegistry();
-  const result = await registry.loadSkills({
+  const result = await registry.load({
+    kind: "skill",
     sourceId: "missing",
     directory: join(tmpdir(), "rowan-registry-does-not-exist"),
   });
@@ -162,7 +195,8 @@ test("a duplicate between directory and inline values rejects the entire replace
     await mkdir(join(root, "review"));
     await writeFile(join(root, "review", "SKILL.md"), "---\nname: review\ndescription: Review\n---\nReview body.\n");
     const registry = new ResourceRegistry();
-    await registry.loadSkills({
+    await registry.load({
+      kind: "skill",
       sourceId: "project-a",
       values: [{
         name: "keep",
@@ -174,7 +208,8 @@ test("a duplicate between directory and inline values rejects the entire replace
       }],
     });
 
-    await expect(registry.loadSkills({
+    await expect(registry.load({
+      kind: "skill",
       sourceId: "project-a",
       directory: root,
       values: [{

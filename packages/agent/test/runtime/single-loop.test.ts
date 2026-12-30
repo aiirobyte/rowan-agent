@@ -14,6 +14,7 @@ import type { Tool } from "../../src/runtime/contracts";
 import type { Phase } from "../../src/harness/phases/types";
 import { loadExtensionFromFactory } from "../../src/extensions/loader";
 import { createAgentWith, seedResources } from "../fixtures/configuration";
+import { initRuntimeWithContextApi } from "../fixtures/runtime-context-api";
 import { routeResponse, stopResponse } from "./route-test-utils";
 
 const plainResponse = (content: string) => ({
@@ -877,7 +878,7 @@ test("context overflow still compacts inside a default-only Single Loop", async 
     if (calls === 1) throw new Error("provider context window exceeded");
     yield plainResponse(isCompaction ? "overflow summary" : "retried reply");
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const { runtime, extensionApi } = await initRuntimeWithContextApi({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "single-loop-overflow",
@@ -897,7 +898,7 @@ test("context overflow still compacts inside a default-only Single Loop", async 
     });
     expect(calls).toBe(3);
     expect(compactionPromptSeen).toBe(true);
-    expect((await runtime.contextStatus(agentId)).coveredThrough).toBeDefined();
+    expect((await extensionApi.agents.contextStatus(agentId)).coveredThrough).toBeDefined();
   } finally {
     await runtime.close();
   }

@@ -288,7 +288,7 @@ Definition body.
   expect(() => assertAgentDefinition({ ...definition, metadata: [] })).toThrow(/metadata/i);
 
   const registry = new ResourceRegistry();
-  await registry.loadAgents({ sourceId: "definitions", values: [definition] });
+  await registry.load({ kind: "agent", sourceId: "definitions", values: [definition] });
   const snapshot = resolveConfigurationSnapshot(registry, {
     identity: "metadata-snapshot:v1",
     definition: { name: definition.name },

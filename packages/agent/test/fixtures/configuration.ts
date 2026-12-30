@@ -3,7 +3,7 @@ import type { AgentDefinition } from "../../src/harness/definitions";
 import type { Phase } from "../../src/harness/phases/types";
 import type { ResourceView } from "../../src/runtime/resource-registry";
 import type { AgentConfiguration } from "../../src/runtime/configuration-snapshot";
-import type { AgentRuntime, LoadInput } from "../../src/runtime/index";
+import type { AgentRuntime, ResourceLoadInput } from "../../src/runtime/index";
 
 /** A view that reads no source. */
 export const EMPTY_VIEW: ResourceView = { agents: [], tools: [], skills: [], phases: [] };
@@ -11,13 +11,13 @@ export const EMPTY_VIEW: ResourceView = { agents: [], tools: [], skills: [], pha
 /** The source a test's own resources are registered under. */
 export const TEST_SOURCE = "test.source";
 
-type Loaded<T extends (input: never) => unknown> =
-  NonNullable<Parameters<T>[0]["values"]>[number];
+type ResourceValues<Kind extends ResourceLoadInput["kind"]> =
+  NonNullable<Extract<ResourceLoadInput, { kind: Kind }>["values"]>[number];
 type SeededResources = Readonly<{
   agents?: readonly AgentDefinition[];
-  skills?: readonly Loaded<AgentRuntime["loadSkills"]>[];
+  skills?: readonly ResourceValues<"skill">[];
   phases?: readonly Phase[];
-  tools?: readonly Loaded<AgentRuntime["loadTools"]>[];
+  tools?: readonly ResourceValues<"tool">[];
 }>;
 
 /**
@@ -35,19 +35,19 @@ export async function seedResources(
 ): Promise<ResourceView> {
   const seeded: Array<keyof SeededResources> = [];
   if (input.agents?.length) {
-    await runtime.loadAgents({ sourceId: TEST_SOURCE, values: input.agents } satisfies LoadInput<AgentDefinition>);
+    await runtime.load({ kind: "agent", sourceId: TEST_SOURCE, values: input.agents });
     seeded.push("agents");
   }
   if (input.skills?.length) {
-    await runtime.loadSkills({ sourceId: TEST_SOURCE, values: input.skills });
+    await runtime.load({ kind: "skill", sourceId: TEST_SOURCE, values: input.skills });
     seeded.push("skills");
   }
   if (input.phases?.length) {
-    await runtime.loadPhases({ sourceId: TEST_SOURCE, values: input.phases } satisfies LoadInput<Phase>);
+    await runtime.load({ kind: "phase", sourceId: TEST_SOURCE, values: input.phases });
     seeded.push("phases");
   }
   if (input.tools?.length) {
-    await runtime.loadTools({ sourceId: TEST_SOURCE, values: input.tools });
+    await runtime.load({ kind: "tool", sourceId: TEST_SOURCE, values: input.tools });
     seeded.push("tools");
   }
   // Include "rowan.extensions" in tools/skills/phases so test extension contributions are visible.
@@ -70,9 +70,9 @@ type ConfigurationInput = Readonly<{
   additionalContexts?: AgentConfiguration["additionalContexts"];
 }>;
 
-export type TestAgentConfiguration = AgentConfiguration & Readonly<{
+export type TestAgentConfiguration = Extract<AgentConfiguration, { definition: unknown }> & Readonly<{
   identity: string;
-  definition: Readonly<{ name: string }>;
+  definition: string;
   resourceView: ResourceView;
 }>;
 
@@ -81,7 +81,7 @@ export function configuration(input: ConfigurationInput): TestAgentConfiguration
   const { identity, definition, view, ...rest } = input;
   return {
     identity,
-    definition: { name: definition },
+    definition,
     resourceView: view,
     ...rest,
   } as TestAgentConfiguration;
@@ -104,9 +104,9 @@ export async function createAgentWith(
     identity: string;
     stream: StreamFn;
     definition?: Partial<AgentDefinition>;
-    skills?: readonly Loaded<AgentRuntime["loadSkills"]>[];
+    skills?: readonly ResourceValues<"skill">[];
     phases?: readonly Phase[];
-    tools?: readonly Loaded<AgentRuntime["loadTools"]>[];
+    tools?: readonly ResourceValues<"tool">[];
     maxAttempts?: number;
     contexts?: AgentConfiguration["contexts"];
     additionalContexts?: AgentConfiguration["additionalContexts"];

@@ -44,6 +44,7 @@ export type {
   RunRecord,
   RunOnceOptions,
   RunOnceResult,
+  ValidatedAgentConfiguration,
   RunSnapshot,
   RunBoundary,
   RunEvent,
@@ -98,13 +99,14 @@ export {
 } from "../harness/phases/interactions";
 export type {
   AgentDefinition,
-  LoadInput,
   LoadResult,
   ResourceDiagnostic,
+  ResourceLoadInput,
   ResourceKind,
   ResourceRef,
   ResourceRegistryErrorCode,
   ResourceSourceId,
+  ResourceUnloadInput,
   ResourceView,
   ResourceViewInput,
   ResolvedResourceView,
@@ -114,7 +116,8 @@ export type {
   AgentGenerationOptions,
   ConfigurationSnapshot,
   DefinitionLayer,
-  InlineAgentDefinition,
+  InlineAgentConfiguration,
+  RegisteredAgentConfiguration,
 } from "./configuration-snapshot";
 export {
   assertAgentConfiguration,
@@ -124,6 +127,7 @@ export {
   isAssistantMessage,
   isRunFailure,
   normalizeUserInput,
+  validateAgentConfiguration,
   projectToolDefinition,
   mergeToolCall,
   isValidPresentationOutput,

@@ -173,7 +173,7 @@ test("host Core resources survive Phase-local filters and enter the automatic ro
   }
 });
 
-test("Runtime invocation catalog applies policy after authored selection and keeps Core Phases", async () => {
+test("Resolved resources preserve authored and Core Phase invocation policies", async () => {
   const stream: StreamFn = async function* () { yield { type: "done" }; };
   const authored: Phase = {
     name: "review",
@@ -206,20 +206,30 @@ test("Runtime invocation catalog applies policy after authored selection and kee
       skills: [skill],
       phases: [authored],
     });
-    const agentId = await runtime.createAgent(configuration({
+    const config = configuration({
       identity: "core-invocation-catalog-v1",
       definition: definition.name,
       view,
       model: { provider: "test", id: "model" },
       stream,
-    }), { idempotencyKey: "core-invocation-catalog-agent" });
-    const implicit = await runtime.listInvocations(agentId, { source: "implicit" });
-    expect(implicit.filter((entry) => entry.kind === "phase").map(({ name }) => name)).toEqual(["stop", "compact", "review"]);
-    expect(implicit.some((entry) => entry.name === "private")).toBe(false);
-    const automatic = await runtime.listInvocations(agentId, { source: "auto" });
-    expect(automatic.some((entry) => entry.name === "review")).toBe(false);
-    expect(automatic.some((entry) => entry.name === "compact")).toBe(false);
-    expect(automatic.some((entry) => entry.name === "private")).toBe(true);
+    });
+    const snapshot = runtime.resolveConfiguration(config);
+    await runtime.createAgent(config, { idempotencyKey: "core-invocation-catalog-agent" });
+    const phases = snapshot.resources.phases!.phases;
+    const skills = new Map(snapshot.resources.skills.map((value) => [value.name, value]));
+    expect([...phases.keys()]).toEqual(["default", "stop", "compact", "review"]);
+    expect(phases.get("review")).toMatchObject({
+      disableAutoInvocation: true,
+      disableImplicitInvocation: false,
+    });
+    expect(phases.get("compact")).toMatchObject({
+      disableAutoInvocation: true,
+      disableImplicitInvocation: false,
+    });
+    expect(skills.get("private")).toMatchObject({
+      disableAutoInvocation: false,
+      disableImplicitInvocation: true,
+    });
   } finally {
     await runtime.close();
   }

@@ -302,7 +302,8 @@ export default function(api) {
 
   try {
     // Load the phase into runtime
-    await runtime.loadPhases({
+    await runtime.load({
+      kind: "phase",
       sourceId: "ext-phase-source",
       values: [phase],
     });
@@ -403,7 +404,7 @@ test("Extension Phase with no execute handler runs as model Phase", async () => 
   });
 
   try {
-    await runtime.loadPhases({ sourceId: "fallback-source", values: [phase] });
+    await runtime.load({ kind: "phase", sourceId: "fallback-source", values: [phase] });
     expect(activations).toBe(1);
 
     const agentId = await createAgentWith(runtime, {
@@ -438,7 +439,7 @@ test("an Extension Phase asks the host for namespaces as a phase", async () => {
     host: new InMemoryExtensionHost({ extendApi: (id, kind) => { asked.push(`${kind}:${id}`); return undefined; } }),
   });
   try {
-    await runtime.loadPhases({ sourceId: "kind-source", values: [phase] });
+    await runtime.load({ kind: "phase", sourceId: "kind-source", values: [phase] });
     expect(asked).toEqual(["phase:kind-phase"]);
   } finally {
     await runtime.close();
@@ -465,7 +466,7 @@ test("Simple run Phase still works", async () => {
   });
 
   try {
-    await runtime.loadPhases({ sourceId: "simple-source", values: [phase] });
+    await runtime.load({ kind: "phase", sourceId: "simple-source", values: [phase] });
 
     const agentId = await createAgentWith(runtime, {
       identity: "agent-simple",
@@ -497,6 +498,7 @@ Phase body.
 `);
 
   let factoryCalled = false;
+  let phaseNames: string[] = [];
   const ext = {
     name: "ordinary-ext",
     path: join(extDir, "index.ts"),
@@ -512,14 +514,13 @@ Phase body.
     concurrency: 1,
     bootstrap: async (reg) => {
       await reg.loadExtensions([ext]);
+      phaseNames = reg.extensionPhases.map(({ name }) => name);
     },
   });
 
   try {
     expect(factoryCalled).toBe(true);
-    // The sniffed-phase should NOT exist in the runtime
-    const invocations = await runtime.listInvocations("agent-none" as any, { source: "auto" }).catch(() => []);
-    expect(invocations.some((inv) => inv.name === "sniffed-phase")).toBe(false);
+    expect(phaseNames).not.toContain("sniffed-phase");
   } finally {
     await runtime.close();
     await rm(root, { recursive: true, force: true });
@@ -579,7 +580,7 @@ test("Extension Phase registered in a non-Global Scope resolves handler when Run
         phaseIds: ["scoped-ext-phase"],
       },
     });
-    await runtime.loadAgents({ sourceId: "test-agents", values: [def] });
+    await runtime.load({ kind: "agent", sourceId: "test-agents", values: [def] });
 
     const agentId = await runtime.createAgent({
       identity: "agent-scoped",

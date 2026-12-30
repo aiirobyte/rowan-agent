@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import type { StreamFn } from "@rowan-agent/models";
 import { AgentRuntime, InMemoryStore } from "../../src/runtime/index";
 import type { Phase, PhaseRegistry } from "../../src/harness/phases/types";
+import type { ResourceLoadInput } from "../../src/runtime/resource-registry";
 import { createAgentWith } from "../fixtures/configuration";
 
 /** An Agent whose Phases are registered the Host way, with core in the view. */
@@ -11,7 +12,7 @@ function phaseAgent(
     identity: string;
     stream: StreamFn;
     phases?: Map<string, Phase> | Readonly<{ phases: Map<string, Phase>; entryPhaseId: string | null }>;
-    skills?: NonNullable<Parameters<AgentRuntime["loadSkills"]>[0]["values"]>;
+    skills?: NonNullable<Extract<ResourceLoadInput, { kind: "skill" }>["values"]>;
     entryPhaseId?: string | null;
     options?: Readonly<{ idempotencyKey?: string }>;
   }>,

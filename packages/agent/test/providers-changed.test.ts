@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { models, type ExtensionAPI } from "../src/index";
 import type { ProviderConfig } from "../src/extensions/types";
 import { createExtensionRunner } from "../src/extensions";
+import { InMemoryExtensionHost } from "../src/extensions/host";
 import { AgentRuntime, InMemoryStore } from "../src/runtime";
 
 const provider: ProviderConfig = {
@@ -63,7 +64,7 @@ test("provider registration forwards the auth mode to registered models", async 
   await runner.close();
 });
 
-test("pending registrations notify once at bind; AgentRuntime delegates", async () => {
+test("pending registrations notify once at bind and invoke ExtensionHost.onProvidersChanged", async () => {
   const runner = createExtensionRunner();
   let calls = 0;
   runner.onProvidersChanged(() => { calls++; });
@@ -80,9 +81,24 @@ test("pending registrations notify once at bind; AgentRuntime delegates", async 
   expect(calls).toBe(1);
   await runner.close();
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore() });
-  const off = runtime.onProvidersChanged(() => {});
-  expect(typeof off).toBe("function");
-  off();
+  let hostCalls = 0;
+  const host = Object.assign(new InMemoryExtensionHost(), {
+    onProvidersChanged: () => { hostCalls++; },
+  });
+  const runtime = await AgentRuntime.init({
+    store: new InMemoryStore(),
+    host,
+    bootstrap: async (registry) => {
+      await registry.loadExtensions([{
+        path: "<test:host-providers>",
+        name: "host-providers",
+        factory: (api) => {
+          api.models.registerProvider({ ...provider, id: "host-providers-test" });
+        },
+      }]);
+    },
+  });
+  expect(hostCalls).toBe(1);
   await runtime.close();
+  expect(hostCalls).toBe(2);
 });

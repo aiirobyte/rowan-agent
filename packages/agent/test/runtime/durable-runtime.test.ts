@@ -20,6 +20,7 @@ import type { AssistantMessage, ModelRetry, RunId, ToolCallDelta } from "../../s
 import type { Phase } from "../../src/harness/phases/types";
 import { loadExtensionFromFactory } from "../../src/extensions/loader";
 import { configuration, createAgentWith, createPhaseAgent, seedResources, testDefinition } from "../fixtures/configuration";
+import { initRuntimeWithContextApi } from "../fixtures/runtime-context-api";
 import { stopResponse } from "./route-test-utils";
 
 type SimpleAgentOverrides = Readonly<Pick<
@@ -166,7 +167,7 @@ test("AgentRuntime preserves manual Control Run input while keeping system compa
     yield { type: "text_delta", text, partial: { role: "assistant", contentBlocks: [{ type: "text", text }] } };
     yield { type: "done", response: stopResponse(text) };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const { runtime, extensionApi } = await initRuntimeWithContextApi({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "compact-agent" });
     const ordinary = await runtime.start(agentId, "hello", { idempotencyKey: "compact-ordinary" });
@@ -196,7 +197,7 @@ test("AgentRuntime preserves manual Control Run input while keeping system compa
       content: "/compact Keep the architecture decisions.",
     });
     expect(requests[1].at(-1)).toContain("Additional compaction instructions:\nKeep the architecture decisions.");
-    expect((await runtime.contextStatus(agentId)).coveredThrough?.messageId).toBe(after.at(-1)?.id);
+    expect((await extensionApi.agents.contextStatus(agentId)).coveredThrough?.messageId).toBe(after.at(-1)?.id);
     const compactSnapshot = await compact.snapshot();
     expect("output" in compactSnapshot ? compactSnapshot.output : undefined).toBeUndefined();
 
@@ -223,7 +224,7 @@ test("AgentRuntime allows manual compaction while a Run waits for input", async 
     yield { type: "text_delta", text, partial: { role: "assistant", contentBlocks: [{ type: "text", text }] } };
     yield { type: "done", response: { content: text, stopReason: "stop" } };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const { runtime, extensionApi } = await initRuntimeWithContextApi({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createPhaseAgent(runtime, {
       identity: "runtime-test-v1",
@@ -236,7 +237,7 @@ test("AgentRuntime allows manual compaction while a Run waits for input", async 
 
     const compact = await runtime.compactContext(agentId);
     await expect(compact.wait()).resolves.toMatchObject({ type: "completed" });
-    expect((await runtime.contextStatus(agentId)).coveredThrough).toBeDefined();
+    expect((await extensionApi.agents.contextStatus(agentId)).coveredThrough).toBeDefined();
     expect((await waiting.snapshot()).state).toBe("input_required");
   } finally {
     await runtime.close();
@@ -295,7 +296,7 @@ test("AgentRuntime routes an over-threshold queued Run through automatic compact
     yield { type: "text_delta", text, partial: { role: "assistant", contentBlocks: [{ type: "text", text }] } };
     yield { type: "done", response: stopResponse(text) };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const { runtime, extensionApi } = await initRuntimeWithContextApi({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, {
       idempotencyKey: "auto-compact-agent",
@@ -314,7 +315,7 @@ test("AgentRuntime routes an over-threshold queued Run through automatic compact
     expect(calls).toHaveLength(2);
     expect(calls[0]?.some((message) => message.includes("x".repeat(100)))).toBe(true);
     expect(calls[1]?.some((message) => message.includes("[Context summary]"))).toBe(true);
-    expect((await runtime.contextStatus(agentId)).coveredThrough).toBeDefined();
+    expect((await extensionApi.agents.contextStatus(agentId)).coveredThrough).toBeDefined();
   } finally {
     await runtime.close();
   }
@@ -331,14 +332,14 @@ test("AgentRuntime compacts once and retries after a provider context overflow",
     yield { type: "text_delta", text, partial: { role: "assistant", contentBlocks: [{ type: "text", text }] } };
     yield { type: "done", response: stopResponse(text) };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const { runtime, extensionApi } = await initRuntimeWithContextApi({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "overflow-agent" });
     const run = await runtime.start(agentId, "hello", { idempotencyKey: "overflow-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(calls).toBe(3);
     expect((await runtime.history(agentId)).filter((m): m is AssistantMessage => m.role === "assistant").map(({ content }) => content)).toEqual(["retried reply"]);
-    expect((await runtime.contextStatus(agentId)).coveredThrough).toBeDefined();
+    expect((await extensionApi.agents.contextStatus(agentId)).coveredThrough).toBeDefined();
   } finally {
     await runtime.close();
   }

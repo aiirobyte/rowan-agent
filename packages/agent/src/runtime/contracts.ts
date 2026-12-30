@@ -1,6 +1,7 @@
 import Type from "typebox";
 import {
   THINKING_LEVELS,
+  parseModelRef,
   validateModelGenerationOptions,
 } from "@rowan-agent/models";
 import type {
@@ -9,6 +10,7 @@ import type {
   ImageBlock,
   LlmTokenUsage,
   LlmToolDefinition,
+  ModelConfig,
   ModelRef,
   ResourceBlock,
   ResourceLinkBlock,
@@ -63,19 +65,28 @@ import type {
   WithdrawnUserInput,
 } from "../runtime-events";
 import type { Skill } from "../protocol";
-import type { Phase, PhaseRegistry } from "../harness/phases/types";
+import type { PhaseRegistry } from "../harness/phases/types";
 import type { RunInteraction, RunInteractionDriver, RunInteractionKind, RunInteractionRequest } from "../harness/phases/interactions";
-import type { AgentDefinition } from "../harness/definitions";
-import { normalizeInlineAgentDefinition } from "../harness/definitions";
+import type { PhaseRegistrySelection } from "../harness/definitions";
+import { normalizeInlineAgentFields } from "../harness/definitions";
+import { normalizeSelectionEntries } from "../harness/resource-selection";
 import {
   normalizeResourceView,
 } from "./resource-registry";
 import type {
-  LoadInput,
   LoadResult,
+  ResourceLoadInput,
+  ResourceUnloadInput,
 } from "./resource-registry";
 import type { RuntimeBootstrapRegistry } from "./extension-lifetime";
-import type { AgentConfiguration, ConfigurationSnapshot } from "./configuration-snapshot";
+import {
+  isConfigurationSnapshot,
+  type AgentConfiguration,
+  type ConfigurationSnapshot,
+  type DefinitionLayer,
+  type InlineAgentConfiguration,
+  type RegisteredAgentConfiguration,
+} from "./configuration-snapshot";
 import { assertConfigIdentity } from "./config-identity";
 import { assertJsonValue, assertUtf8ByteLimit, canonicalJson, isJsonValue } from "./json";
 import { validateMaxAttempts } from "../loop/types";
@@ -254,17 +265,6 @@ export type AfterToolCall = (input: Readonly<{
   context: ToolInvocationContext;
   signal: AbortSignal;
 }>) => ToolResult | Promise<ToolResult>;
-export type InvocationSource = "auto" | "implicit" | "external";
-export type InvocationCatalogEntry = Readonly<{
-  kind: "phase" | "skill";
-  name: string;
-  description: string;
-  input?: Phase["input"];
-  core?: boolean;
-  disableAutoInvocation: boolean;
-  disableImplicitInvocation: boolean;
-  filePath: string;
-}>;
 export type ResolvedAgentContext = Readonly<{
   systemPrompt: string;
   tools: readonly Tool[];
@@ -580,13 +580,11 @@ export type RunOnceResult = Readonly<{
 
 export interface AgentRuntime {
   readonly host: import("../extensions").ExtensionHost;
-  loadAgents(input: LoadInput<AgentDefinition>): Promise<LoadResult>;
-  loadSkills(input: LoadInput<Skill>): Promise<LoadResult>;
-  loadPhases(input: LoadInput<import("../harness/phases/types").Phase>): Promise<LoadResult>;
-  loadTools(input: Readonly<{ sourceId: string; values: readonly Tool[] }>): Promise<LoadResult>;
-  unload(input: Readonly<{ kind: import("./resource-registry").ResourceKind; sourceId: string }>): Promise<LoadResult>;
-  createAgent(config: AgentConfiguration, options?: { idempotencyKey?: string; metadata?: JsonObject; historySeed?: HistorySeed }): Promise<AgentId>;
-  updateAgentConfig(agentId: AgentId, config: AgentConfiguration, options: { idempotencyKey: string }): Promise<void>;
+  load(input: ResourceLoadInput): Promise<LoadResult>;
+  unload(input: ResourceUnloadInput): Promise<LoadResult>;
+  createAgent(config: AgentConfiguration | ConfigurationSnapshot, options?: { idempotencyKey?: string; metadata?: JsonObject; historySeed?: HistorySeed }): Promise<AgentId>;
+  updateAgentConfig(agentId: AgentId, config: AgentConfiguration | ConfigurationSnapshot, options: { idempotencyKey: string }): Promise<void>;
+  resolveConfiguration(config: AgentConfiguration | ConfigurationSnapshot): ConfigurationSnapshot;
   deleteAgent(input: AgentDeletionRequest): Promise<void>;
   revise(agentId: AgentId, input: {
     messageId: MessageId;
@@ -605,7 +603,6 @@ export interface AgentRuntime {
     entryPhases?: ReadonlyArray<EntryPhaseSpec>;
   }): Promise<AgentRun>;
   run(runId: RunId): AgentRun;
-  contextStatus(agentId: AgentId, options?: { contextWindow?: number }): Promise<ContextStatus>;
   compactContext(agentId: AgentId, options?: { input?: UserInput; instructions?: string; idempotencyKey?: string }): Promise<AgentRun>;
   runPhase(agentId: AgentId, options: {
     phase: string;
@@ -616,15 +613,12 @@ export interface AgentRuntime {
     /** Host correlation data merged beside Rowan's reserved `rowan` Control Run metadata. */
     metadata?: JsonObject;
   }): Promise<AgentRun>;
-  listInvocations(agentId: AgentId, options: { source: InvocationSource }): Promise<readonly InvocationCatalogEntry[]>;
   history(agentId: AgentId): Promise<readonly Message[]>;
   listAgents(input?: { after?: AgentListCursor; limit?: number }): Promise<Page<AgentSummary, AgentListCursor>>;
   listRuns(input?: { agentId?: AgentId; states?: readonly RunState[]; after?: RunListCursor; limit?: number }): Promise<Page<RunSummary, RunListCursor>>;
   consume(input: { consumerId: string; signal: AbortSignal; onEvent(event: DurableRunEvent, context: Readonly<{ signal: AbortSignal }>): void | Promise<void> }): Promise<DurableConsumer>;
-  /** Called after an Extension registers, replaces or unregisters a Provider in the model registry. */
-  onProvidersChanged(listener: () => void): () => void;
   runOnce(
-    config: AgentConfiguration,
+    config: AgentConfiguration | ConfigurationSnapshot,
     input: UserInput,
     options?: RunOnceOptions,
   ): Promise<RunOnceResult>;
@@ -797,52 +791,174 @@ export function assertValidRunSnapshot(value: unknown, options: { committedMessa
       throw new TypeError("Invalid Run state");
   }
 }
-export type ValidatedAgentConfiguration = Readonly<{
-  definition: AgentConfiguration["definition"];
-  resourceView: ReturnType<typeof normalizeResourceView>;
-  generation?: NonNullable<AgentConfiguration["generation"]>;
-}>;
+export type ValidatedAgentConfiguration = AgentConfiguration | ConfigurationSnapshot;
 
-export function validateAgentConfiguration(config: AgentConfiguration): ValidatedAgentConfiguration {
+export function validateAgentConfiguration(
+  config: AgentConfiguration | ConfigurationSnapshot,
+): ValidatedAgentConfiguration {
+  if (isConfigurationSnapshot(config)) return config;
   if (!config || typeof config !== "object") throw new TypeError("config is invalid");
   if (config.identity !== undefined) assertConfigIdentity(config.identity);
-  let definition: AgentConfiguration["definition"];
-  if (!config.definition || typeof config.definition !== "object") {
-    throw new TypeError("config.definition is invalid");
-  }
-  if ("inline" in config.definition) {
-    definition = { inline: normalizeInlineAgentDefinition(config.definition.inline) };
-  } else {
-    if (typeof config.definition.name !== "string" || config.definition.name.trim() === "") {
-      throw new TypeError("config.definition.name must be non-empty");
-    }
-    if (config.definition.layer !== undefined && !isRecord(config.definition.layer)) {
-      throw new TypeError("config.definition.layer must be an object");
-    }
-    definition = config.definition;
+  const record = config as unknown as Record<string, unknown>;
+  const definitionValue = record.definition;
+  const inlineOnlyFields = ["prompt", "name", "description", "tools", "skills", "bundledSkills", "phases"];
+  const isRegistered = definitionValue !== undefined;
+  if (isRegistered && inlineOnlyFields.some((field) => Object.hasOwn(record, field))) {
+    throw new TypeError("Registered Agent configuration cannot include inline-only fields");
   }
   const resourceView = normalizeResourceView(config.resourceView);
   validateMaxAttempts(config.maxAttempts);
   const generation = config.generation === undefined
     ? undefined
     : validateAgentGenerationOptions(config.generation);
-  for (const context of config.contexts ?? []) {
-    if (typeof context.name !== "string" || context.name.trim() === "") throw new TypeError("Context candidate name must be non-empty");
-    assertJsonValue(context.value, `Context candidate "${context.name}" value`);
+  const model = normalizeAgentModel(record.model);
+  const contexts = normalizeContextCandidates(config.contexts, "Context candidate");
+  const additionalContexts = normalizeContextCandidates(config.additionalContexts, "Additional Context candidate");
+  const common = {
+    ...config,
+    model,
+    resourceView,
+    ...(contexts === undefined ? {} : { contexts }),
+    ...(additionalContexts === undefined ? {} : { additionalContexts }),
+    ...(generation === undefined ? {} : { generation }),
+  };
+  if (isRegistered) {
+    const definition = normalizeRegisteredDefinition(definitionValue);
+    return { ...common, definition } as RegisteredAgentConfiguration;
   }
-  for (const context of config.additionalContexts ?? []) {
-    if (typeof context.name !== "string" || context.name.trim() === "") throw new TypeError("Additional Context candidate name must be non-empty");
-    assertJsonValue(context.value, `Additional Context candidate "${context.name}" value`);
+  const inline = normalizeInlineAgentFields(config);
+  return { ...common, ...inline } as InlineAgentConfiguration;
+}
+
+export function assertAgentConfiguration(config: AgentConfiguration | ConfigurationSnapshot): void {
+  validateAgentConfiguration(config);
+}
+
+function normalizeContextCandidates(
+  value: readonly ContextCandidate[] | undefined,
+  field: string,
+): readonly ContextCandidate[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw new TypeError(`${field} must be an array`);
+  return value.map((context, index) => {
+    if (!isRecord(context) || typeof context.name !== "string" || context.name.trim() === "") {
+      throw new TypeError(`${field} ${index} name must be non-empty`);
+    }
+    assertJsonValue(context.value, `${field} "${context.name}" value`);
+    return { name: context.name.trim(), value: JSON.parse(canonicalJson(context.value)) as JsonValue };
+  });
+}
+
+function normalizeAgentModel(value: unknown): ModelConfig | ModelRef {
+  if (typeof value === "string") {
+    const model = parseModelRef(value.trim());
+    if (!model || model.provider.trim() === "" || model.id.trim() === "") {
+      throw new TypeError("config.model must be a valid ModelRef string or ModelConfig object");
+    }
+    return { provider: model.provider.trim(), id: model.id.trim() };
+  }
+  if (!isRecord(value)
+    || typeof value.provider !== "string"
+    || value.provider.trim() === ""
+    || typeof value.id !== "string"
+    || value.id.trim() === "") {
+    throw new TypeError("config.model must be a valid ModelRef string or ModelConfig object");
+  }
+
+  const provider = value.provider.trim();
+  const id = value.id.trim();
+  const hasProtocol = Object.hasOwn(value, "protocol");
+  const hasBaseUrl = Object.hasOwn(value, "baseUrl");
+  if (hasProtocol !== hasBaseUrl) {
+    throw new TypeError("config.model must be a valid ModelRef string or ModelConfig object");
+  }
+  if (!hasProtocol) return { ...value, provider, id } as ModelRef;
+  if (
+    typeof value.protocol !== "string" ||
+    value.protocol.trim() === "" ||
+    typeof value.baseUrl !== "string" ||
+    value.baseUrl.trim() === ""
+  ) {
+    throw new TypeError("config.model must be a valid ModelRef string or ModelConfig object");
   }
   return {
-    definition,
-    resourceView,
-    ...(generation === undefined ? {} : { generation }),
+    ...value,
+    provider,
+    id,
+    protocol: value.protocol.trim(),
+    baseUrl: value.baseUrl.trim(),
+  } as ModelConfig;
+}
+
+function normalizeRegisteredDefinition(value: unknown): RegisteredAgentConfiguration["definition"] {
+  if (typeof value === "string") {
+    const name = value.trim();
+    if (name === "") throw new TypeError("config.definition must be non-empty");
+    return { name };
+  }
+  if (!isRecord(value) || typeof value.name !== "string" || value.name.trim() === "") {
+    throw new TypeError("config.definition.name must be non-empty");
+  }
+  return {
+    name: value.name.trim(),
+    ...(value.layer === undefined ? {} : { layer: normalizeDefinitionLayer(value.layer) }),
   };
 }
 
-export function assertAgentConfiguration(config: AgentConfiguration): void {
-  validateAgentConfiguration(config);
+function normalizeDefinitionLayer(value: unknown): DefinitionLayer {
+  if (!isRecord(value)) throw new TypeError("config.definition.layer must be an object");
+  const layer: {
+    description?: string;
+    prompt?: string;
+    model?: ModelRef;
+    tools?: readonly string[];
+    skills?: readonly string[];
+    phases?: PhaseRegistrySelection;
+  } = {};
+  for (const field of ["description", "prompt"] as const) {
+    const item = value[field];
+    if (item !== undefined) {
+      if (typeof item !== "string" || item.trim() === "") {
+        throw new TypeError(`config.definition.layer.${field} must be non-empty`);
+      }
+      layer[field] = item.trim();
+    }
+  }
+  if (value.model !== undefined) {
+    if (!isRecord(value.model)
+      || typeof value.model.provider !== "string"
+      || value.model.provider.trim() === ""
+      || typeof value.model.id !== "string"
+      || value.model.id.trim() === "") {
+      throw new TypeError("config.definition.layer.model must be a valid model reference");
+    }
+    layer.model = { provider: value.model.provider.trim(), id: value.model.id.trim() };
+  }
+  for (const field of ["tools", "skills"] as const) {
+    const selection = value[field];
+    if (selection === undefined) continue;
+    if (!Array.isArray(selection) || !selection.every((item) => typeof item === "string")) {
+      throw new TypeError(`config.definition.layer.${field} must be an array of strings`);
+    }
+    const normalized = normalizeSelectionEntries(selection, field === "tools" ? "Tool" : "Skill");
+    layer[field] = normalized.map(({ name, remove }) => remove ? `-${name}` : name);
+  }
+  if (value.phases !== undefined) {
+    if (!isRecord(value.phases) || !Array.isArray(value.phases.phaseIds)) {
+      throw new TypeError("config.definition.layer.phases must include phaseIds");
+    }
+    if (value.phases.entryPhaseId !== null
+      && (typeof value.phases.entryPhaseId !== "string" || value.phases.entryPhaseId.trim() === "")) {
+      throw new TypeError("config.definition.layer.phases.entryPhaseId must be non-empty or null");
+    }
+    const phaseIds = normalizeSelectionEntries(value.phases.phaseIds, "Phase")
+      .map(({ name, remove }) => remove ? `-${name}` : name);
+    layer.phases = {
+      entryPhaseId: value.phases.entryPhaseId === null ? null : value.phases.entryPhaseId.trim(),
+      phaseIds,
+    };
+  }
+  return layer;
 }
 
 function validateAgentGenerationOptions(generation: unknown): NonNullable<AgentConfiguration["generation"]> {
