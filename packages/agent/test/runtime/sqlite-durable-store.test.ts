@@ -324,6 +324,61 @@ test("SQLite DurableStore does not archive Events from a rolled-back transaction
   }
 });
 
+test("SQLite DurableStore preserves liveSnapshots and context archive on rolled-back delete", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "rowan-durable-delete-rollback-"));
+  const filename = join(directory, "runtime.sqlite");
+  const store = new SqliteStore(filename);
+  try {
+    const owner = await store.openOwner({ ownerId: "owner-delete-rollback", leaseMs: 10_000 });
+    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-delete-rollback" });
+    await owner.createRun({ agentId: agent.id, input: "hello", idempotencyKey: "run-delete-rollback" });
+    const stream = () => {
+      throw new Error("should not be called");
+    };
+    const putResult = await store.defaultConfigProvider().put({
+      agentId: agent.id,
+      config: {
+        identity: "live-delete-rollback-v1",
+        prompt: "Keep live snapshot on rollback.",
+        model: { provider: "test", id: "model" },
+        stream,
+      },
+      operationId: "op-live-delete-rollback",
+      signal: AbortSignal.timeout(5_000),
+    });
+    expect(putResult.kind).toBe("stored");
+    if (putResult.kind !== "stored") throw new Error("expected stored token");
+    const token = putResult.token;
+
+    const sessionPath = join(directory, "context-archives", String(agent.id), "session.jsonl");
+    const archiveBefore = await readFile(sessionPath, "utf8");
+    const repo = (store as unknown as {
+      sqliteRepo: {
+        withWrite<T>(fn: () => T): T;
+        deleteConfigForAgent(agentId: typeof agent.id): void;
+        deleteContextArchive(agentId: typeof agent.id): void;
+        resolveConfigSnapshot(agentId: typeof agent.id, configToken: typeof token): { kind: string; config?: { stream?: unknown } };
+      };
+    }).sqliteRepo;
+
+    expect(() => repo.withWrite(() => {
+      repo.deleteConfigForAgent(agent.id);
+      repo.deleteContextArchive(agent.id);
+      throw new Error("rollback delete");
+    })).toThrow("rollback delete");
+
+    const resolved = repo.resolveConfigSnapshot(agent.id, token);
+    expect(resolved.kind).toBe("available");
+    expect(resolved.config?.stream).toBe(stream);
+    expect(await readFile(sessionPath, "utf8")).toBe(archiveBefore);
+
+    await owner.sealAndReleaseOwner();
+  } finally {
+    store.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("SQLite DurableStore persists domain state and fences expired executions", async () => {
   const directory = await mkdtemp(join(tmpdir(), "rowan-durable-sqlite-"));
   const filename = join(directory, "restart.sqlite");

@@ -106,7 +106,9 @@ function assertOperationId(operationId: string): void {
 
 class SqliteRepository implements StoreRepository {
   private pendingArchive: SessionArchiveEntry[] | undefined;
+  private pendingArchiveDeletes: AgentId[] | undefined;
   private pendingLiveConfigs: LiveConfig[] | undefined;
+  private pendingLiveDeletes: Set<AgentId> | undefined;
   // Retains in-process config objects so non-serializable `stream` callbacks survive snapshot round-trips.
   private readonly liveSnapshots = new Map<ConfigToken, { agentId: AgentId; config: AgentConfiguration | ConfigurationSnapshot }>();
   private configured = false;
@@ -214,9 +216,13 @@ class SqliteRepository implements StoreRepository {
     if (this.pendingArchive !== undefined) return fn();
     this.database.run("BEGIN IMMEDIATE");
     const entries: SessionArchiveEntry[] = [];
+    const archiveDeletes: AgentId[] = [];
     const liveConfigs: LiveConfig[] = [];
+    const liveDeletes = new Set<AgentId>();
     this.pendingArchive = entries;
+    this.pendingArchiveDeletes = archiveDeletes;
     this.pendingLiveConfigs = liveConfigs;
+    this.pendingLiveDeletes = liveDeletes;
     let result: T;
     try {
       result = fn();
@@ -226,10 +232,20 @@ class SqliteRepository implements StoreRepository {
       throw error;
     } finally {
       this.pendingArchive = undefined;
+      this.pendingArchiveDeletes = undefined;
       this.pendingLiveConfigs = undefined;
+      this.pendingLiveDeletes = undefined;
+    }
+    for (const agentId of liveDeletes) {
+      for (const [token, entry] of this.liveSnapshots) {
+        if (entry.agentId === agentId) this.liveSnapshots.delete(token);
+      }
     }
     for (const item of liveConfigs) this.liveSnapshots.set(item.token, { agentId: item.agentId, config: item.config });
     this.appendSessionArchive(entries);
+    for (const agentId of archiveDeletes) {
+      rmSync(this.contextArchiveDir(agentId), { recursive: true, force: true });
+    }
     return result;
   }
 
@@ -541,6 +557,15 @@ class SqliteRepository implements StoreRepository {
   deleteConfigForAgent(agentId: AgentId): void {
     this.run("DELETE FROM config_operations WHERE agent_id = ?", agentId);
     this.run("DELETE FROM config_snapshots WHERE agent_id = ?", agentId);
+    if (this.pendingLiveDeletes) {
+      this.pendingLiveDeletes.add(agentId);
+      if (this.pendingLiveConfigs) {
+        for (let i = this.pendingLiveConfigs.length - 1; i >= 0; i--) {
+          if (this.pendingLiveConfigs[i]!.agentId === agentId) this.pendingLiveConfigs.splice(i, 1);
+        }
+      }
+      return;
+    }
     for (const [token, entry] of this.liveSnapshots) {
       if (entry.agentId === agentId) this.liveSnapshots.delete(token);
     }
@@ -557,7 +582,10 @@ class SqliteRepository implements StoreRepository {
     }
   }
 
-  deleteContextArchive(agentId: AgentId): void { rmSync(this.contextArchiveDir(agentId), { recursive: true, force: true }); }
+  deleteContextArchive(agentId: AgentId): void {
+    if (this.pendingArchiveDeletes) this.pendingArchiveDeletes.push(agentId);
+    else rmSync(this.contextArchiveDir(agentId), { recursive: true, force: true });
+  }
 
   afterCompact(): void {
     this.database.run("PRAGMA wal_checkpoint(PASSIVE)");

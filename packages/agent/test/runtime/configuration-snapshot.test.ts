@@ -368,4 +368,7 @@ test("deserializeConfigurationSnapshot validates snapshots and configs and rejec
   expect(() => deserializeConfigurationSnapshot("[]")).toThrow(/expected a JSON object/i);
   expect(() => deserializeConfigurationSnapshot(JSON.stringify({ resources: {} }))).toThrow(/invalid ConfigurationSnapshot shape/i);
   expect(() => deserializeConfigurationSnapshot(JSON.stringify({ identity: "bad" }))).toThrow();
+  const corruptGenerationSnapshot = JSON.parse(serializeConfigurationSnapshot(snapshot)) as Record<string, unknown>;
+  corruptGenerationSnapshot.generation = { temperature: "hot" };
+  expect(() => deserializeConfigurationSnapshot(JSON.stringify(corruptGenerationSnapshot))).toThrow(/config\.generation\.temperature/i);
 });

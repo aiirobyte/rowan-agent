@@ -1019,7 +1019,7 @@ function normalizeDefinitionLayer(value: unknown): DefinitionLayer {
   return layer;
 }
 
-function validateAgentGenerationOptions(generation: unknown): NonNullable<AgentConfiguration["generation"]> {
+export function validateAgentGenerationOptions(generation: unknown): NonNullable<AgentConfiguration["generation"]> {
   if (!isRecord(generation) || Array.isArray(generation)) throw new TypeError("config.generation must be an object");
   const picked = validateModelGenerationOptions(generation, "config.generation", {
     rejectUnknown: true,

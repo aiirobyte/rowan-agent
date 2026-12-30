@@ -26,7 +26,7 @@ import {
   type ResourceView,
   type ResourceViewInput,
 } from "./resource-registry";
-import { validateAgentConfiguration } from "./contracts";
+import { validateAgentConfiguration, validateAgentGenerationOptions } from "./contracts";
 import { canonicalJson } from "./json";
 import { PhaseRouteTool } from "../harness/tools";
 
@@ -283,6 +283,9 @@ export function deserializeConfigurationSnapshot(
   if (isRecord(resources)) {
     if (!isConfigurationSnapshot(parsed)) {
       throw new TypeError("Corrupted configuration snapshot: invalid ConfigurationSnapshot shape.");
+    }
+    if (parsed.generation !== undefined) {
+      validateAgentGenerationOptions(parsed.generation);
     }
     return parsed;
   }
