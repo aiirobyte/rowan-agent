@@ -120,7 +120,9 @@ export function resolveConfigurationSnapshot(
   input: AgentConfiguration | ConfigurationSnapshot,
 ): ConfigurationSnapshot {
   const normalized = normalizeAgentConfiguration(input);
-  if (isConfigurationSnapshot(normalized)) return normalized;
+  if (isConfigurationSnapshot(normalized)) {
+    return rehydrateConfigurationSnapshot(registry, normalized);
+  }
   const config = normalized;
   const resolved = registry.resolveView(config.resourceView);
   let base: AgentDefinition;
@@ -581,4 +583,107 @@ function withWarnings<T extends { name: string; core?: boolean }>(
 function selectedRefs(refs: readonly ResourceRef[], names: readonly string[]): readonly ResourceRef[] {
   const selected = new Set(names);
   return refs.filter(({ name }) => selected.has(name));
+}
+
+function findRehydratedResource<T extends { name: string }>(
+  name: string,
+  candidates: readonly T[],
+  candidateRefs: readonly ResourceRef[],
+  pinnedRefs: readonly ResourceRef[],
+): T | undefined {
+  const pinnedSourceId = pinnedRefs.find((ref) => ref.name === name)?.sourceId;
+  if (pinnedSourceId !== undefined) {
+    const exactIndex = candidateRefs.findIndex(
+      (ref) => ref.name === name && ref.sourceId === pinnedSourceId,
+    );
+    if (exactIndex !== -1 && candidates[exactIndex]) {
+      return candidates[exactIndex];
+    }
+  }
+  return candidates.find((candidate) => candidate.name === name);
+}
+
+/** Rehydrate non-serializable tool.execute and phase.run functions on a
+ * JSON-deserialized ConfigurationSnapshot from the live ResourceRegistry.
+ * Returns the original snapshot reference untouched when all functions exist. */
+function rehydrateConfigurationSnapshot(
+  registry: ResourceRegistry,
+  snapshot: ConfigurationSnapshot,
+): ConfigurationSnapshot {
+  const needsToolRehydration = snapshot.resources.tools.some(
+    (tool) => typeof tool.execute !== "function",
+  );
+  const phaseMap = snapshot.resources.phases?.phases;
+  const needsPhaseRehydration =
+    phaseMap instanceof Map
+    && [...phaseMap.values()].some(
+      (phase) => typeof phase.run !== "function" && typeof phase.extensionFactory !== "function",
+    );
+
+  if (!needsToolRehydration && !needsPhaseRehydration) return snapshot;
+
+  const resolved = registry.resolveView(snapshot.resourceView);
+  let toolsChanged = false;
+  const tools = needsToolRehydration
+    ? snapshot.resources.tools.map((tool) => {
+        if (typeof tool.execute === "function") return tool;
+        const live = findRehydratedResource(
+          tool.name,
+          resolved.tools,
+          resolved.refs.tool,
+          snapshot.resources.refs.tool,
+        );
+        if (!live || typeof live.execute !== "function") return tool;
+        toolsChanged = true;
+        return tool.core === true || CORE_TOOL_NAMES.has(tool.name)
+          ? { ...live, core: true }
+          : live;
+      })
+    : snapshot.resources.tools;
+
+  let phasesChanged = false;
+  let phases = snapshot.resources.phases;
+  if (needsPhaseRehydration && phases) {
+    const rehydratedEntries: [string, Phase][] = [];
+    for (const [id, phase] of phases.phases.entries()) {
+      if (typeof phase.run === "function" || typeof phase.extensionFactory === "function") {
+        rehydratedEntries.push([id, phase]);
+        continue;
+      }
+      const live = findRehydratedResource(
+        phase.name,
+        resolved.phases,
+        resolved.refs.phase,
+        snapshot.resources.refs.phase,
+      );
+      if (!live || (typeof live.run !== "function" && typeof live.extensionFactory !== "function")) {
+        rehydratedEntries.push([id, phase]);
+        continue;
+      }
+      phasesChanged = true;
+      rehydratedEntries.push([
+        id,
+        phase.core === true || CORE_PHASE_NAMES.has(phase.name)
+          ? { ...live, core: true }
+          : live,
+      ]);
+    }
+    if (phasesChanged) {
+      phases = {
+        ...phases,
+        phases: new Map(rehydratedEntries),
+      };
+    }
+  }
+
+  if (!toolsChanged && !phasesChanged) return snapshot;
+
+  return {
+    ...snapshot,
+    resources: {
+      ...snapshot.resources,
+      ...(toolsChanged ? { tools } : {}),
+      ...(phasesChanged && phases ? { phases } : {}),
+    },
+  };
 }

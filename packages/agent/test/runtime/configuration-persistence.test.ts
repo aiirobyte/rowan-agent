@@ -7,8 +7,11 @@ import type { StreamFn } from "@rowan-agent/models";
 import { AgentRuntime, InMemoryConfigProvider, InMemoryStore, SqliteStore } from "../../src/runtime/index";
 import { ConfigCommandService } from "../../src/runtime/config-commands";
 import { resolveConfigurationSnapshot, type AgentConfiguration } from "../../src/runtime/configuration-snapshot";
+import type { Tool } from "../../src/runtime/contracts";
 import { ResourceRegistry } from "../../src/runtime/resource-registry";
-import type { AgentId } from "../../src/runtime-events";
+import type { Phase } from "../../src/harness/phases/types";
+import { loadExtensionFromFactory } from "../../src/extensions/loader";
+import type { AgentId, RunId } from "../../src/runtime-events";
 import { EMPTY_VIEW, configuration, seedResources, testDefinition } from "../fixtures/configuration";
 import { stopResponse } from "./route-test-utils";
 
@@ -220,6 +223,214 @@ async function verifyInternalConfigurationLifecycle(
     await owner.sealAndReleaseOwner();
   }
 }
+
+test("SqliteStore rehydrates tool.execute across cold restart including input_required tool-approval resume", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "rowan-sqlite-tool-rehydrate-"));
+  const filename = join(directory, "store.sqlite");
+  const executedValues: string[] = [];
+
+  const makeEchoTool = (): Tool => ({
+    name: "echo_tool",
+    description: "Echo a value.",
+    parameters: {
+      type: "object",
+      properties: { value: { type: "string" } },
+      required: ["value"],
+    },
+    async execute(args) {
+      const value = String((args as { value?: unknown }).value ?? "");
+      executedValues.push(value);
+      return { content: [{ type: "text", text: `echo:${value}` }], details: {} };
+    },
+  });
+
+  const makeApprovalExtension = (requireApproval: boolean) => loadExtensionFromFactory((api) => {
+    api.hooks.on("before_tool_call", (event) => {
+      if (event.tool.name !== "echo_tool") return { allow: true };
+      if (!requireApproval || event.answer !== undefined) {
+        return { allow: true };
+      }
+      return {
+        interaction: {
+          kind: "confirmation",
+          prompt: "Allow echo_tool?",
+        },
+      };
+    });
+  }, process.cwd(), "<approval-extension>");
+
+  const makeStream = (triggerToolCall: boolean): StreamFn => {
+    let calls = 0;
+    return async function* (request) {
+      calls++;
+      if (triggerToolCall && calls === 1) {
+        const id = "tc-1";
+        const args = JSON.stringify({ value: "after-restart" });
+        const partial = {
+          role: "assistant" as const,
+          contentBlocks: [{ type: "tool_call" as const, id, name: "echo_tool", args }],
+        };
+        yield { type: "tool_call_start", id, name: "echo_tool", partial };
+        yield { type: "tool_call_delta", id, arguments: args, partial };
+        yield { type: "tool_call_end", id, name: "echo_tool", arguments: args, partial };
+        yield { type: "done" };
+        return;
+      }
+      const toolOutput = request.messages
+        .flatMap((message) => Array.isArray(message.content) ? message.content : [])
+        .filter((block) => block.type === "tool_result")
+        .map((block) => typeof block.content === "string" ? block.content : JSON.stringify(block.content))
+        .join("|");
+      const reply = toolOutput || "done";
+      yield { type: "text_delta", text: reply, partial: { role: "assistant", contentBlocks: [{ type: "text", text: reply }] } };
+      yield { type: "done", response: stopResponse(reply) };
+    };
+  };
+
+  let agentId!: AgentId;
+  let runId!: RunId;
+  let interactionId!: string;
+  let firstStore: SqliteStore | undefined;
+  let firstRuntime: AgentRuntime | undefined;
+  try {
+    firstStore = new SqliteStore(filename);
+    firstRuntime = await AgentRuntime.init({
+      store: firstStore,
+      concurrency: 1,
+      resolveModelStream: () => ({
+        kind: "available",
+        model: { provider: "test", id: "model" },
+        stream: makeStream(true),
+      }),
+      bootstrap: async (registry) => {
+        await registry.loadExtensions([makeApprovalExtension(true)]);
+      },
+    });
+    await firstRuntime.load({ kind: "tool", sourceId: "custom-tools", values: [makeEchoTool()] });
+    const snapshot = firstRuntime.resolveConfiguration({
+      identity: "cold-restart-tool-v1",
+      prompt: "Call echo_tool.",
+      tools: ["echo_tool"],
+      resourceView: { tools: ["custom-tools"] },
+      model: { provider: "test", id: "model" },
+    });
+    agentId = await firstRuntime.createAgent(snapshot, { idempotencyKey: "cold-restart-tool-agent" });
+    const run = await firstRuntime.run(agentId, "run echo", { idempotencyKey: "cold-restart-tool-run-1" });
+    const boundary = await run.wait();
+    expect(boundary).toMatchObject({ type: "input_required" });
+    if (boundary.type !== "input_required") return;
+    runId = run.id;
+    interactionId = boundary.interactions[0]!.id;
+  } finally {
+    await firstRuntime?.close();
+    firstStore?.close();
+  }
+
+  let secondStore: SqliteStore | undefined;
+  let secondRuntime: AgentRuntime | undefined;
+  try {
+    secondStore = new SqliteStore(filename);
+    secondRuntime = await AgentRuntime.init({
+      store: secondStore,
+      concurrency: 1,
+      resolveModelStream: () => ({
+        kind: "available",
+        model: { provider: "test", id: "model" },
+        stream: makeStream(false),
+      }),
+      bootstrap: async (registry) => {
+        await registry.loadExtensions([makeApprovalExtension(false)]);
+      },
+    });
+    await secondRuntime.load({ kind: "tool", sourceId: "custom-tools", values: [makeEchoTool()] });
+
+    const resumed = secondRuntime.getRun(runId);
+    await resumed.respondInteraction({ interactionId, input: "yes" });
+    const completed = await resumed.wait();
+    expect(completed.type).toBe("completed");
+    expect(executedValues).toEqual(["after-restart"]);
+  } finally {
+    await secondRuntime?.close();
+    secondStore?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("SqliteStore rehydrates phase.run across cold restart", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "rowan-sqlite-phase-rehydrate-"));
+  const filename = join(directory, "store.sqlite");
+  const executedPhases: string[] = [];
+
+  const makePhase = (): Phase => ({
+    name: "custom_phase",
+    description: "Custom phase that runs after restart.",
+    filePath: "",
+    baseDir: "",
+    content: "Complete with custom phase.",
+    async run(ctx) {
+      executedPhases.push(ctx.state.current);
+      return { message: "phase-ok", route: "stop" };
+    },
+  });
+
+  const stream: StreamFn = async function* () {
+    yield { type: "text_delta", text: "phase-ok", partial: { role: "assistant", contentBlocks: [{ type: "text", text: "phase-ok" }] } };
+    yield { type: "done", response: stopResponse("phase-ok") };
+  };
+
+  let agentId!: AgentId;
+  let firstStore: SqliteStore | undefined;
+  let firstRuntime: AgentRuntime | undefined;
+  try {
+    firstStore = new SqliteStore(filename);
+    firstRuntime = await AgentRuntime.init({
+      store: firstStore,
+      concurrency: 1,
+      resolveModelStream: () => ({
+        kind: "available",
+        model: { provider: "test", id: "model" },
+        stream,
+      }),
+    });
+    await firstRuntime.load({ kind: "phase", sourceId: "custom-phases", values: [makePhase()] });
+    const snapshot = firstRuntime.resolveConfiguration({
+      identity: "cold-restart-phase-v1",
+      prompt: "Use custom phase.",
+      phases: { entryPhaseId: "custom_phase", phaseIds: ["custom_phase"] },
+      resourceView: { phases: ["custom-phases"] },
+      model: { provider: "test", id: "model" },
+    });
+    agentId = await firstRuntime.createAgent(snapshot, { idempotencyKey: "cold-restart-phase-agent" });
+  } finally {
+    await firstRuntime?.close();
+    firstStore?.close();
+  }
+
+  let secondStore: SqliteStore | undefined;
+  let secondRuntime: AgentRuntime | undefined;
+  try {
+    secondStore = new SqliteStore(filename);
+    secondRuntime = await AgentRuntime.init({
+      store: secondStore,
+      concurrency: 1,
+      resolveModelStream: () => ({
+        kind: "available",
+        model: { provider: "test", id: "model" },
+        stream,
+      }),
+    });
+    await secondRuntime.load({ kind: "phase", sourceId: "custom-phases", values: [makePhase()] });
+
+    const run = await secondRuntime.run(agentId, "run custom phase", { idempotencyKey: "cold-restart-phase-run-1" });
+    const boundary = await run.wait();
+    expect(boundary).toMatchObject({ type: "completed" });
+    expect(executedPhases).toEqual(["custom_phase"]);
+  } finally {
+    await secondRuntime?.close();
+    secondStore?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 async function verifyRunSnapshotDeduplication(
   store: InMemoryStore | SqliteStore,

@@ -674,7 +674,7 @@ export async function startEphemeralRun(
   }
 
   const normalizedInput = normalizeUserInput(input);
-  const snapshot = isConfigurationSnapshot(config) ? config : resolveConfigurationSnapshot(host.resources, config);
+  const snapshot = resolveConfigurationSnapshot(host.resources, config);
   const agentId = options.agentId ?? (createId("agent") as AgentId);
   const runId = createId("run") as RunId;
   const executionId = createId("exec") as ExecutionId;
