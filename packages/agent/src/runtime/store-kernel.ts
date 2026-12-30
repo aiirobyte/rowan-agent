@@ -168,7 +168,7 @@ export function isLeaseActive(lease: Pick<OwnerLease, "expiresAt"> | undefined |
   return Boolean(lease && Date.parse(lease.expiresAt) > now);
 }
 
-export function ownershipLost(
+function ownershipLost(
   expected: OwnerLease,
   actual: OwnerLease | undefined,
   reason: "expired" | "released" | "epoch_advanced" = "epoch_advanced",
@@ -263,13 +263,11 @@ export function assertRunRevision(run: Pick<RunRecord, "id" | "revision" | "stat
   }
 }
 
-export function assertExecutionToken(
-  run: StoredRun,
+export function assertRunExecution(
+  run: Pick<StoredRun, "id" | "state" | "execution">,
   execution: ExecutionToken,
-  expectedRevision: number,
   actualEpoch: number,
 ): void {
-  assertRunRevision(run, expectedRevision);
   if (
     (run.state !== "running" && run.state !== "input_required")
     || !run.execution
@@ -282,6 +280,16 @@ export function assertExecutionToken(
       actualEpoch,
     });
   }
+}
+
+export function assertExecutionToken(
+  run: StoredRun,
+  execution: ExecutionToken,
+  expectedRevision: number,
+  actualEpoch: number,
+): void {
+  assertRunRevision(run, expectedRevision);
+  assertRunExecution(run, execution, actualEpoch);
 }
 
 function assertNoOpenTools(
@@ -329,11 +337,22 @@ export function createIdempotencyReceipt(payload: string, result: unknown): Idem
   return { payload, result: clone(result) };
 }
 
-function isOperationReceiptForRun(key: string, runId: RunId): boolean {
-  return key.includes(`:${runId}:`)
+export function isOperationReceiptForRun(key: string, runId: RunId, result?: unknown): boolean {
+  if (
+    key.includes(`:${runId}:`)
     || key.endsWith(`:${runId}`)
     || key.startsWith(`phase_output:${runId}`)
-    || key.startsWith(`tool_reserve_batch:${runId}`);
+    || key.startsWith(`tool_reserve_batch:${runId}`)
+  ) {
+    return true;
+  }
+  return typeof result === "object"
+    && result !== null
+    && "replacementRun" in result
+    && typeof result.replacementRun === "object"
+    && result.replacementRun !== null
+    && "id" in result.replacementRun
+    && result.replacementRun.id === runId;
 }
 
 export function dropClaimReceipt(
@@ -354,8 +373,8 @@ export function dropRunOperationReceipts(
   onDelete: (key: string) => void,
 ): void {
   const keys = new Set(indexedKeys.get(runId));
-  for (const key of receipts.keys()) {
-    if (isOperationReceiptForRun(key, runId)) keys.add(key);
+  for (const [key, receipt] of receipts) {
+    if (isOperationReceiptForRun(key, runId, receipt.result)) keys.add(key);
   }
   for (const key of keys) {
     receipts.delete(key);

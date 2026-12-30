@@ -59,6 +59,7 @@ import {
   assertContextCompactionRecord,
   assertContextWindow,
   assertExecutionToken,
+  assertRunExecution,
   assertLeaseDuration,
   assertOwner as kernelAssertOwner,
   assertOwnerId,
@@ -125,7 +126,6 @@ import {
 } from "./store-kernel";
 import type {
   IdempotencyReceipt,
-  Mutable,
   StoredAgent,
   StoredOwner,
   StoredRun,
@@ -174,27 +174,6 @@ export {
   estimateMessageTokens,
 };
 
-export type StoreMutationRecorder = {
-  onAgentUpsert(agent: StoredAgent): void;
-  onAgentDelete(agentId: AgentId): void;
-  onRunUpsert(run: StoredRun): void;
-  onRunDelete(runId: RunId): void;
-  onMessageInsert(message: Message): void;
-  onMessageDelete(messageId: MessageId): void;
-  onToolCallUpsert(toolCall: StoredToolCall): void;
-  onToolCallDelete(toolCallId: ToolCallId): void;
-  onEventAppend(event: DurableRunEvent): void;
-  onEventsTruncate(deletedEventIds: string[]): void;
-  onIdempotencyUpsert(scope: string, receipt: IdempotencyReceipt): void;
-  onIdempotencyDelete(scope: string): void;
-  onOperationReceiptUpsert(key: string, receipt: IdempotencyReceipt): void;
-  onOperationReceiptDelete(key: string): void;
-  onConsumerCheckpointUpsert(consumerId: string, cursor: EventCursor): void;
-  onConsumerCheckpointDelete(consumerId: string): void;
-  onContextCompactionUpsert(agentId: AgentId, record: ContextCompactionRecord): void;
-  onRetentionFloorChange(floor: number): void;
-};
-
 export type InMemoryStoreState = Readonly<{
   incarnation: string;
   agents: readonly AgentRecord[];
@@ -229,45 +208,20 @@ export class InMemoryStore implements DurableStore {
   private eventSequence = 0;
   private retentionFloor = 1;
   private readonly contextCompactions = new Map<AgentId, ContextCompactionRecord>();
-  private recorder?: StoreMutationRecorder;
   private readonly runReceiptKeys = new Map<RunId, Set<string>>();
 
   constructor(options: { incarnation?: string } = {}) {
     this.incarnation = options.incarnation ?? createId("store");
   }
 
-  setChangeRecorder(recorder?: StoreMutationRecorder): void {
-    this.recorder = recorder;
-  }
-
-  private touchAgent(agent: StoredAgent): void {
-    this.recorder?.onAgentUpsert(agent);
-  }
-
-  private touchRun(run: StoredRun): void {
-    this.recorder?.onRunUpsert(run);
-  }
-
-  private storeMessage(message: Message): void {
-    this.messages.set(message.id, message);
-    this.recorder?.onMessageInsert(message);
-  }
-
-  private storeToolCall(toolCall: StoredToolCall): void {
-    this.toolCalls.set(toolCall.id, toolCall);
-    this.recorder?.onToolCallUpsert(toolCall);
-  }
-
   private applyTransition(result: TransitionResult): void {
     const runs = [...(result.runs ?? []), ...(result.run ? [result.run] : [])];
     for (const run of runs) {
       this.runs.set(run.id, run);
-      this.touchRun(run);
     }
 
     for (const messageId of result.deletedMessageIds ?? []) {
       this.messages.delete(messageId);
-      this.recorder?.onMessageDelete(messageId);
     }
 
     const messages = new Map<MessageId, Message>();
@@ -281,8 +235,8 @@ export class InMemoryStore implements DurableStore {
         toolCalls.set(event.toolCall.id, event.toolCall);
       }
     }
-    for (const message of messages.values()) this.storeMessage(message);
-    for (const toolCall of toolCalls.values()) this.storeToolCall(toolCall);
+    for (const message of messages.values()) this.messages.set(message.id, message);
+    for (const toolCall of toolCalls.values()) this.toolCalls.set(toolCall.id, toolCall);
     for (const event of result.events) {
       const run = this.runs.get(event.runId) ?? runs.find((candidate) => candidate.id === event.runId);
       if (!run) throw new RuntimeError("run_not_found", { runId: event.runId });
@@ -292,7 +246,6 @@ export class InMemoryStore implements DurableStore {
 
   private appendEvent(event: DurableRunEvent): void {
     this.events.push(event);
-    this.recorder?.onEventAppend(event);
   }
 
   inferRunIdForReceipt(key: string, payload: string): RunId | undefined {
@@ -304,7 +257,7 @@ export class InMemoryStore implements DurableStore {
       runId,
       this.operationReceipts,
       this.runReceiptKeys,
-      (key) => this.recorder?.onOperationReceiptDelete(key),
+      () => {},
     );
   }
 
@@ -314,7 +267,7 @@ export class InMemoryStore implements DurableStore {
       this.runs,
       this.runReceiptKeys,
       (runId) => this.runs.has(runId),
-      (key) => this.recorder?.onOperationReceiptDelete(key),
+      () => {},
     );
   }
 
@@ -397,16 +350,6 @@ export class InMemoryStore implements DurableStore {
     });
   }
 
-  exportMetadata(): Record<string, unknown> {
-    return {
-      incarnation: this.incarnation,
-      eventSequence: this.eventSequence,
-      nextAgentSequence: [...this.nextAgentSequence.entries()],
-      historySeeds: [...this.historySeeds.entries()],
-      contextCompactions: [...this.contextCompactions.entries()],
-    };
-  }
-
   attachOwner(lease: OwnerLease): void {
     this.owner = clone(lease);
     this.ownerEpoch = Math.max(this.ownerEpoch, lease.epoch);
@@ -483,7 +426,7 @@ export class InMemoryStore implements DurableStore {
   }
 
   releaseOwner(lease: OwnerLease): void {
-    this.assertOwner(lease);
+    this.assertOwner(lease, false);
     this.owner = undefined;
   }
 
@@ -505,7 +448,6 @@ export class InMemoryStore implements DurableStore {
       parentAgentId: input.parentAgentId,
     });
     this.agents.set(agent.id, agent);
-    this.touchAgent(agent);
     if (input.historySeed && input.historySeed.length > 0) this.historySeeds.set(agent.id, materializeHistorySeed(agent.id, input.historySeed));
     this.nextAgentSequence.set(agent.id, 0);
     this.writeReceipt(scope, payload, agent);
@@ -517,7 +459,6 @@ export class InMemoryStore implements DurableStore {
     const agent = this.requireAgent(agentId);
     const activated = activateAgentRecord(agent, { configToken, configIdentity });
     this.agents.set(agentId, activated);
-    this.touchAgent(activated);
     return clone(activated);
   }
 
@@ -530,7 +471,6 @@ export class InMemoryStore implements DurableStore {
     if (replay) return clone(replay as AgentRecord);
     const updated = updateAgentConfigTokenRecord(agent, input);
     this.agents.set(agent.id, updated);
-    this.touchAgent(updated);
     this.writeReceipt(scope, payload, updated);
     return clone(updated);
   }
@@ -543,46 +483,36 @@ export class InMemoryStore implements DurableStore {
     assertAgentDeletionRuns(input, runs);
     const runIds = new Set(runs.map((run) => run.id));
     this.agents.delete(agent.id);
-    this.recorder?.onAgentDelete(agent.id);
     this.nextAgentSequence.delete(agent.id);
     this.historySeeds.delete(agent.id);
+    this.contextCompactions.delete(agent.id);
     for (const run of runs) {
       this.runs.delete(run.id);
       this.runReceiptKeys.delete(run.id);
-      this.recorder?.onRunDelete(run.id);
     }
     for (const [messageId, message] of this.messages) {
       if (runIds.has(message.runId)) {
         this.messages.delete(messageId);
-        this.recorder?.onMessageDelete(messageId);
       }
     }
     for (const [toolCallId, toolCall] of this.toolCalls) {
       if (runIds.has(toolCall.runId)) {
         this.toolCalls.delete(toolCallId);
-        this.recorder?.onToolCallDelete(toolCallId);
       }
     }
-    const deletedEventIds: string[] = [];
     for (let index = this.events.length - 1; index >= 0; index -= 1) {
       if (this.events[index]!.agentId === agent.id) {
-        deletedEventIds.push(this.events[index]!.id);
         this.events.splice(index, 1);
       }
-    }
-    if (deletedEventIds.length > 0) {
-      this.recorder?.onEventsTruncate(deletedEventIds);
     }
     for (const [key] of this.idempotency) {
       if (key.includes(String(agent.id)) || [...runIds].some((runId) => key.includes(String(runId)))) {
         this.idempotency.delete(key);
-        this.recorder?.onIdempotencyDelete(key);
       }
     }
     for (const [key] of this.operationReceipts) {
       if (key.includes(String(agent.id)) || [...runIds].some((runId) => key.includes(String(runId)))) {
         this.operationReceipts.delete(key);
-        this.recorder?.onOperationReceiptDelete(key);
       }
     }
   }
@@ -1120,7 +1050,6 @@ export class InMemoryStore implements DurableStore {
     this.dropClaimReceipt(priorExecution);
     if (transition.deletedMessageId) {
       this.messages.delete(transition.deletedMessageId);
-      this.recorder?.onMessageDelete(transition.deletedMessageId);
     }
     this.applyTransition(transition);
     this.dropRunOperationReceipts(run.id);
@@ -1168,20 +1097,7 @@ export class InMemoryStore implements DurableStore {
   ): DurableRunEvent {
     this.assertOwner(lease);
     const run = this.requireRun(input.runId);
-    if (input.execution) {
-      if (
-        (run.state !== "running" && run.state !== "input_required")
-        || !run.execution
-        || run.execution.executionId !== input.execution.executionId
-        || run.execution.ownerEpoch !== input.execution.ownerEpoch
-      ) {
-        throw new RuntimeError("runtime_ownership_lost", {
-          reason: "epoch_advanced",
-          expectedEpoch: input.execution.ownerEpoch,
-          actualEpoch: this.ownerEpoch,
-        });
-      }
-    }
+    if (input.execution) assertRunExecution(run, input.execution, this.ownerEpoch);
     const transition = recordToolCallTransition({
       run,
       existing: this.toolCalls.get(input.update.toolCallId as ToolCallId),
@@ -1249,7 +1165,6 @@ export class InMemoryStore implements DurableStore {
     const previous = this.consumerCheckpoints.get(input.consumerId);
     if (previous !== undefined && next <= this.parseCursor(previous)) return;
     this.consumerCheckpoints.set(input.consumerId, input.cursor);
-    this.recorder?.onConsumerCheckpointUpsert(input.consumerId, input.cursor);
   }
 
   compact(lease: OwnerLease, input: { now?: string; retentionMs?: number } = {}): RetentionResult {
@@ -1275,25 +1190,19 @@ export class InMemoryStore implements DurableStore {
     if (plan.retentionFloor !== this.retentionFloor) {
       this.events.splice(0, this.events.length, ...plan.retainedEvents);
       this.retentionFloor = plan.retentionFloor;
-      this.recorder?.onRetentionFloorChange(this.retentionFloor);
-      this.recorder?.onEventsTruncate([...plan.deletedEventIds]);
       for (const consumerId of plan.expiredConsumerIds) {
         this.consumerCheckpoints.delete(consumerId);
-        this.recorder?.onConsumerCheckpointDelete(consumerId);
       }
     }
     for (const runId of plan.deletedRunIds) {
       this.runs.delete(runId);
       this.runReceiptKeys.delete(runId);
-      this.recorder?.onRunDelete(runId);
     }
     for (const messageId of plan.deletedMessageIds) {
       this.messages.delete(messageId);
-      this.recorder?.onMessageDelete(messageId);
     }
     for (const toolCallId of plan.deletedToolCallIds) {
       this.toolCalls.delete(toolCallId);
-      this.recorder?.onToolCallDelete(toolCallId);
     }
     return {
       deletedRunIds: [...plan.deletedRunIds],
@@ -1315,7 +1224,6 @@ export class InMemoryStore implements DurableStore {
     const key = encodeIdempotencyScope(this.incarnation, scope as never);
     const receipt = createIdempotencyReceipt(payload, result);
     this.idempotency.set(key, receipt);
-    this.recorder?.onIdempotencyUpsert(key, receipt);
   }
 
   private replayOperation(key: string, payload: string): unknown | undefined {
@@ -1334,7 +1242,6 @@ export class InMemoryStore implements DurableStore {
       }
       keys.add(key);
     }
-    this.recorder?.onOperationReceiptUpsert(key, receipt);
   }
 
   /**
@@ -1343,7 +1250,7 @@ export class InMemoryStore implements DurableStore {
    * one history snapshot per Agent instead of one per Attempt.
    */
   private dropClaimReceipt(execution: ExecutionToken | undefined): void {
-    kernelDropClaimReceipt(execution, this.operationReceipts, (key) => this.recorder?.onOperationReceiptDelete(key));
+    kernelDropClaimReceipt(execution, this.operationReceipts, () => {});
   }
 
   /**
@@ -1356,7 +1263,7 @@ export class InMemoryStore implements DurableStore {
     kernelDropSettledClaimReceipts(
       this.runs.values(),
       this.operationReceipts,
-      (key) => this.recorder?.onOperationReceiptDelete(key),
+      () => {},
     );
   }
 
@@ -1447,7 +1354,6 @@ export class InMemoryStore implements DurableStore {
     if (existing?.id === record.id) return clone(existing);
     const next = clone(record);
     this.contextCompactions.set(record.agentId, next);
-    this.recorder?.onContextCompactionUpsert(record.agentId, next);
     return clone(next);
   }
 
