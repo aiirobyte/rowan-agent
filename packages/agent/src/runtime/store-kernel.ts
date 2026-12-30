@@ -830,7 +830,7 @@ export function createAgentRecord(input: {
   };
 }
 
-export function activateAgentRecord(
+export function configureAgentRecord(
   agent: AgentRecord,
   input: { configToken?: ConfigToken; configIdentity?: string; now?: string } = {},
 ): StoredAgent {

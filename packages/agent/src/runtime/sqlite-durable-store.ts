@@ -50,9 +50,11 @@ import type {
   OwnedStore,
 } from "./contracts";
 import { isAssistantMessage, normalizeUserInput } from "./contracts";
+import { SqliteConfigRepository } from "./sqlite-config-repository";
+import { configurationSnapshotDigest } from "./configuration-snapshot";
 import type { InMemoryStoreState } from "./durable-store";
 import {
-  activateAgentRecord,
+  configureAgentRecord,
   answerInteractionTransition,
   applyClaimRun,
   assertAgentDeletionConfirmation,
@@ -336,6 +338,7 @@ function unsupportedStoreVersion(found: string | null): RuntimeError<"unsupporte
 
 export class SqliteStore implements DurableStore {
   private readonly database: Database;
+  private readonly configRepository: SqliteConfigRepository;
   private readonly archiveRoot: string;
   private readonly runReceiptKeys = new Map<RunId, Set<string>>();
   private pendingSessionArchiveEntries: SessionArchiveEntry[] | undefined;
@@ -346,9 +349,14 @@ export class SqliteStore implements DurableStore {
     // Opening the SQLite handle is the only constructor side effect.
     // Schema inspection, PRAGMAs, and all writes happen in openOwner().
     this.database = new Database(filename, { create: true, readwrite: true, strict: true });
+    this.configRepository = new SqliteConfigRepository(this.database);
     this.archiveRoot = filename === ":memory:"
       ? join(tmpdir(), `rowan-context-archives-${crypto.randomUUID()}`)
       : join(dirname(resolve(filename)), "context-archives");
+  }
+
+  defaultConfigProvider(): SqliteConfigRepository {
+    return this.configRepository;
   }
 
   close(): void {
@@ -535,49 +543,72 @@ export class SqliteStore implements DurableStore {
     });
   }
 
-  reserveAgent(
+  createAgentWithConfiguration(
     lease: OwnerLease,
     input: {
       idempotencyKey: string;
+      agentId?: AgentId;
       metadata?: JsonObject;
       parentAgentId?: AgentId;
+      configuration?: import("./configuration-snapshot").AgentConfiguration | import("./configuration-snapshot").ConfigurationSnapshot;
+      configToken?: ConfigToken;
       configIdentity?: string;
+      configOperationId?: string;
       historySeed?: readonly Message[];
     },
   ): AgentRecord {
-    return this.withWrite(lease, ({ incarnation }) => {
+    const created = this.withWrite(lease, ({ incarnation }) => {
       const scope = createIdempotencyScope("create_agent", input.idempotencyKey);
+      const configIdentity = input.configIdentity ?? input.configuration?.identity;
+      const configDigest = input.configuration === undefined
+        ? undefined
+        : configurationSnapshotDigest(input.configuration);
       const payload = canonicalJson({
+        ...(input.agentId === undefined ? {} : { agentId: input.agentId }),
         ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
         ...(input.parentAgentId === undefined ? {} : { parentAgentId: input.parentAgentId }),
-        ...(input.configIdentity === undefined ? {} : { configIdentity: input.configIdentity }),
+        ...(configIdentity === undefined ? {} : { configIdentity }),
+        ...(configDigest === undefined ? {} : { configDigest }),
+        ...(input.configToken === undefined ? {} : { configToken: input.configToken }),
         ...(input.historySeed === undefined ? {} : { historySeed: input.historySeed }),
       } as never);
       const replay = this.replayIdempotency(incarnation, scope, payload);
       if (replay !== undefined) return replay as AgentRecord;
       if (input.parentAgentId !== undefined) this.requireAgentRow(input.parentAgentId);
       const agent = createAgentRecord({
+        ...(input.agentId === undefined ? {} : { id: input.agentId }),
         metadata: input.metadata,
         parentAgentId: input.parentAgentId,
       });
-      this.upsertAgent(agent, 0);
-      if (input.historySeed && input.historySeed.length > 0) {
-        this.replaceHistorySeed(agent.id, materializeHistorySeed(agent.id, input.historySeed));
+      if (this.get<AgentRow>("SELECT * FROM agents WHERE id = ?", agent.id)) {
+        throw new RuntimeError("idempotency_conflict", { scope: "create_agent", idempotencyKey: input.idempotencyKey });
       }
-      this.writeIdempotency(incarnation, scope, payload, agent);
-      this.ensureAgentArchive(agent.id);
-      return agent;
+      let configToken = input.configToken;
+      if (input.configuration !== undefined && configToken === undefined) {
+        if (!input.configOperationId) throw new TypeError("configOperationId is required for an internal configuration snapshot.");
+        const result = this.configRepository.putWithinTransaction({
+          agentId: agent.id,
+          config: input.configuration,
+          operationId: input.configOperationId,
+        });
+        if (result.kind !== "stored") {
+          throw new RuntimeError("idempotency_conflict", { scope: "create_agent", idempotencyKey: input.idempotencyKey });
+        }
+        configToken = result.token as ConfigToken;
+      }
+      const configured = configureAgentRecord(agent, { configToken, configIdentity });
+      this.upsertAgent(configured, 0);
+      if (input.historySeed && input.historySeed.length > 0) {
+        this.replaceHistorySeed(configured.id, materializeHistorySeed(configured.id, input.historySeed));
+      }
+      this.writeIdempotency(incarnation, scope, payload, configured);
+      this.ensureAgentArchive(configured.id);
+      return configured;
     });
-  }
-
-  activateAgent(lease: OwnerLease, agentId: AgentId, configToken?: ConfigToken, configIdentity?: string): AgentRecord {
-    return this.withWrite(lease, () => {
-      const row = this.requireAgentRow(agentId);
-      const activated = activateAgentRecord(agentRecordFromRow(row), { configToken, configIdentity });
-      this.upsertAgent(activated, row.agent_sequence);
-      this.ensureAgentArchive(agentId);
-      return activated;
-    });
+    if (input.configuration !== undefined && input.configToken === undefined && created.currentConfigToken) {
+      this.configRepository.remember(created.currentConfigToken, created.id, input.configuration);
+    }
+    return created;
   }
 
   updateAgentConfigToken(
@@ -606,6 +637,7 @@ export class SqliteStore implements DurableStore {
       assertAgentDeletionRuns(input, runs);
       const runIds = new Set(runs.map((run) => run.id));
       const runIdList = [...runIds];
+      this.configRepository.deleteAgentWithinTransaction(input.agentId);
       this.run("DELETE FROM agents WHERE id = ?", input.agentId);
       this.run("DELETE FROM history_seeds WHERE agent_id = ?", input.agentId);
       this.run("DELETE FROM context_compactions WHERE agent_id = ?", input.agentId);
@@ -639,6 +671,7 @@ export class SqliteStore implements DurableStore {
       }
       rmSync(this.contextArchiveDir(input.agentId), { recursive: true, force: true });
     });
+    this.configRepository.forgetAgent(input.agentId);
   }
 
   reviseMessage(
@@ -2396,22 +2429,18 @@ class SqliteOwnedStore implements OwnedStore {
     return this.store.contextArchiveDir(agentId);
   }
 
-  async reserveAgent(input: {
+  async createAgentWithConfiguration(input: {
     idempotencyKey: string;
+    agentId?: AgentId;
     metadata?: JsonObject;
     parentAgentId?: AgentId;
+    configuration?: import("./configuration-snapshot").AgentConfiguration | import("./configuration-snapshot").ConfigurationSnapshot;
+    configToken?: ConfigToken;
     configIdentity?: string;
+    configOperationId?: string;
     historySeed?: readonly Message[];
   }): Promise<AgentRecord> {
-    return this.store.reserveAgent(this.lease, input);
-  }
-
-  async activateAgent(
-    agentId: AgentId,
-    configToken?: ConfigToken,
-    configIdentity?: string,
-  ): Promise<AgentRecord> {
-    return this.store.activateAgent(this.lease, agentId, configToken, configIdentity);
+    return this.store.createAgentWithConfiguration(this.lease, input);
   }
 
   async updateAgentConfigToken(input: {

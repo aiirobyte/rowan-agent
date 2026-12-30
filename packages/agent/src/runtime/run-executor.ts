@@ -27,6 +27,7 @@ import {
   thinkingLevelFromUserInput,
   type AgentRecord,
   type AgentRun,
+  type AgentRuntimeOptions,
   type ContextCompactionRecord,
   type ExecutionToken,
   type OwnedStore,
@@ -96,6 +97,8 @@ export type DurableRunExecutorHost = Readonly<{
   isClosed(): boolean;
   requireAgent(agentId: AgentId): Promise<AgentRecord>;
   resolveConfig(config: AgentConfiguration | ConfigurationSnapshot): ConfigurationSnapshot;
+  resolveModelStream?: AgentRuntimeOptions["resolveModelStream"];
+  registerPreparationController(runId: RunId, controller: AbortController): () => void;
   configurationAssemblyFor(
     agent: AgentRecord,
     token: ConfigToken,
@@ -125,6 +128,7 @@ export type DurableRunExecutorHost = Readonly<{
 
 export type RunOnceHost = Readonly<{
   resources: RuntimeBootstrapRegistry;
+  resolveModelStream?: AgentRuntimeOptions["resolveModelStream"];
   assertOpen(): void;
   isClosed(): boolean;
   registerController(controller: AbortController): () => void;
@@ -477,6 +481,7 @@ export async function runOnceExecution(
   let started = false;
   let endOutcome: unknown;
   let archiveDir: string | undefined;
+  let resolvedModelStream: Readonly<{ model: ModelRef; stream: StreamFn }> | undefined;
   try {
     if (options.signal != null) {
       options.signal.addEventListener("abort", onCallerAbort, { once: true });
@@ -493,6 +498,35 @@ export async function runOnceExecution(
     }
     if (host.isClosed()) throw new RuntimeError("runtime_closed", null);
     archiveDir = ephemeralArchiveDir(runId);
+    if (!snapshot.stream && host.resolveModelStream) {
+      const modelResolution = await host.resolveModelStream({
+        agentId,
+        ...(options.metadata === undefined ? {} : { agentMetadata: options.metadata }),
+        runId,
+        snapshot,
+        ephemeral: true,
+        signal: controller.signal,
+      });
+      if (modelResolution?.kind === "unavailable") {
+        throw new RuntimeError("configuration_unavailable", {
+          agentId,
+          runId,
+          retryable: false,
+          reason: modelResolution.reason,
+        });
+      }
+      if (modelResolution?.kind === "deferred") {
+        throw new RuntimeError("configuration_unavailable", {
+          agentId,
+          runId,
+          retryable: true,
+          reason: `Model stream resolution deferred${modelResolution.retryAfterMs === undefined ? "" : ` for ${modelResolution.retryAfterMs}ms`}.`,
+        });
+      }
+      if (modelResolution?.kind === "available") {
+        resolvedModelStream = { model: modelResolution.model, stream: modelResolution.stream };
+      }
+    }
     const { assembly, phaseRegistry } = assembleExecution(snapshot, host.resources.extensionRunner, {
       toolArchiveDir: archiveDir,
       ...(options.scope === undefined ? {} : { scope: options.scope }),
@@ -525,7 +559,7 @@ export async function runOnceExecution(
       agentId,
       runId,
     });
-    const { model, stream } = await resolveSnapshotStream(snapshot);
+    const { model, stream } = resolvedModelStream ?? await resolveSnapshotStream(snapshot);
     if (controller.signal.aborted) throw controller.signal.reason ?? abortReason();
     if (host.isClosed()) throw new RuntimeError("runtime_closed", null);
 
@@ -691,6 +725,18 @@ export function isCompactControlRun(run: RunRecord): boolean {
   return controlRunPhase(run) === COMPACT_PHASE_ID;
 }
 
+async function cancelQueuedBeforeClaim(host: DurableRunExecutorHost, run: RunRecord): Promise<void> {
+  await host.owned.cancelRun({
+    runId: run.id,
+    expectedRevision: run.revision,
+    reason: host.cancellationReasons.get(run.id) ?? "Agent run stopped.",
+  }).catch((error) => {
+    if (!(error instanceof RuntimeError) || !["run_state_conflict", "runtime_ownership_lost", "run_not_found"].includes(error.code)) {
+      throw error;
+    }
+  });
+}
+
 function promptMessage(run: RunRecord, prompt: string, sequence: number): AssistantMessage {
   return { id: createId("msg") as MessageId, agentId: run.agentId, runId: run.id, role: "assistant", content: prompt, sequenceWithinRun: sequence, createdAt: new Date().toISOString() };
 }
@@ -745,7 +791,7 @@ export async function executeDurableRun(
     if (!isConfigurationSnapshot(resolvedConfig)) {
       try {
         const snapshot = host.resolveConfig(resolvedConfig);
-        token = await host.commands.storeSnapshot({
+        token = await host.commands.ensureSnapshotForDigest({
           agent,
           config: snapshot,
           operationId: `run-snapshot:${run.id}`,
@@ -757,12 +803,61 @@ export async function executeDurableRun(
       }
     }
     const config = host.resolveConfig(resolvedConfig);
+    let resolvedModelStream: Readonly<{ model: ModelRef; stream: StreamFn }> | undefined;
+    let resolvedContextWindow: number | undefined;
+    if (!config.stream && host.resolveModelStream) {
+      const preparationController = new AbortController();
+      const unregisterPreparation = host.registerPreparationController(run.id, preparationController);
+      if (host.isClosed() || host.cancellationRequested.has(run.id)) {
+        preparationController.abort();
+      }
+      try {
+        const modelResolution = await host.resolveModelStream({
+          agentId: agent.id,
+          ...(agent.metadata === undefined ? {} : { agentMetadata: agent.metadata }),
+          runId: run.id,
+          snapshot: config,
+          ephemeral: false,
+          signal: preparationController.signal,
+        });
+        if (host.isClosed() || host.cancellationRequested.has(run.id)) {
+          if (host.cancellationRequested.has(run.id) && !host.isClosed()) {
+            await cancelQueuedBeforeClaim(host, run);
+          }
+          return;
+        }
+        if (modelResolution?.kind === "unavailable") {
+          await host.failQueued(run, modelResolution.reason);
+          return;
+        }
+        if (modelResolution?.kind === "deferred") {
+          const retryAfterMs = Math.min(2_147_483_647, Math.max(0, modelResolution.retryAfterMs ?? DEFAULT_POLL_MS));
+          setTimeout(() => void host.pump(), retryAfterMs);
+          return;
+        }
+        if (modelResolution?.kind === "available") {
+          resolvedModelStream = { model: modelResolution.model, stream: modelResolution.stream };
+          resolvedContextWindow = modelResolution.contextWindow;
+        }
+      } catch (error) {
+        if (host.isClosed() || host.cancellationRequested.has(run.id)) {
+          if (host.cancellationRequested.has(run.id) && !host.isClosed()) {
+            await cancelQueuedBeforeClaim(host, run);
+          }
+          return;
+        }
+        await host.failQueued(run, error instanceof Error ? error.message : "Model stream resolution failed.");
+        return;
+      } finally {
+        unregisterPreparation();
+      }
+    }
     const controlPhase = controlRunPhase(run);
     const controlPayload = controlRunPayload(run);
     if (!controlPhase
       && config.resources.phases?.phases.has(COMPACT_PHASE_ID)
       && !host.autoCompactionRuns.has(run.id)) {
-      const contextWindow = await resolveContextWindowForConfig(config);
+      const contextWindow = resolvedContextWindow ?? await resolveContextWindowForConfig(config);
       const status = await host.owned.contextStatus(run.agentId, contextWindow);
       const inputTokens = estimateRunInputTokens(run.input);
       if (status.thresholdTokens > 0 && status.tokens + inputTokens >= status.thresholdTokens) {
@@ -838,7 +933,7 @@ export async function executeDurableRun(
       });
     }
     toolQueue = Promise.resolve();
-    const { model, stream } = await resolveSnapshotStream(config);
+    const { model, stream } = resolvedModelStream ?? await resolveSnapshotStream(config);
     const phaseRegistry = normalizePhaseRegistry(assembly.context.phases);
     if (controlPhase && !phaseRegistry.phases.has(controlPhase)) {
       const failure: RunFailure = {

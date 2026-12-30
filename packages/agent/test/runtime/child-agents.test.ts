@@ -505,8 +505,7 @@ test("owner loss during a held child Tool Call reports the failure to its parent
   let recovered: AgentRuntime | undefined;
   try {
     const owned = (fixture.runtime as unknown as { owned: OwnedStore }).owned;
-    const child = await owned.reserveAgent({ idempotencyKey: "held-child", parentAgentId: fixture.parentId });
-    await owned.activateAgent(child.id);
+    const child = await owned.createAgentWithConfiguration({ idempotencyKey: "held-child", parentAgentId: fixture.parentId });
     const childRun = await owned.createRun({ agentId: child.id, input: "write it", idempotencyKey: "held-child-run" });
     const claimed = await owned.claimRun({ runId: childRun.id, expectedRevision: childRun.revision });
     const reserved = await owned.reserveToolCall({
@@ -582,18 +581,16 @@ test("a child's parentAgentId persists in both durable stores", async () => {
   try {
     for (const store of [new InMemoryStore(), new SqliteStore(join(directory, "runtime.sqlite"))]) {
       const first = await store.openOwner({ ownerId: "owner-1", leaseMs: 10_000 });
-      const parent = await first.reserveAgent({ idempotencyKey: "parent" });
-      const child = await first.reserveAgent({ idempotencyKey: "child", parentAgentId: parent.id });
+      const parent = await first.createAgentWithConfiguration({ idempotencyKey: "parent" });
+      const child = await first.createAgentWithConfiguration({ idempotencyKey: "child", parentAgentId: parent.id });
       expect(child.parentAgentId).toBe(parent.id);
-      await first.activateAgent(child.id);
       await first.sealAndReleaseOwner();
 
       const second = await store.openOwner({ ownerId: "owner-2", leaseMs: 10_000 });
       const agents = await second.listAgents();
       expect(agents.find(({ id }) => id === child.id)?.parentAgentId).toBe(parent.id);
       expect(agents.find(({ id }) => id === parent.id)?.parentAgentId).toBeUndefined();
-      // Replaying the reservation returns the same linked Agent.
-      await expect(second.reserveAgent({ idempotencyKey: "child", parentAgentId: parent.id })).resolves.toMatchObject({ id: child.id, parentAgentId: parent.id });
+      await expect(second.createAgentWithConfiguration({ idempotencyKey: "child", parentAgentId: parent.id })).resolves.toMatchObject({ id: child.id, parentAgentId: parent.id });
       await second.sealAndReleaseOwner();
       if (store instanceof SqliteStore) store.close();
     }

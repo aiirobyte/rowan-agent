@@ -1,5 +1,7 @@
 import {
+  configurationSnapshotDigest,
   normalizeAgentConfiguration,
+  sha256Hex,
   type AgentConfiguration,
   type ConfigurationSnapshot,
 } from "./configuration-snapshot";
@@ -16,37 +18,50 @@ export class ConfigCommandService {
     private readonly store: OwnedStore,
     private readonly configs: ConfigProvider,
     private readonly storeIncarnation: string,
+    private readonly storeOwnsConfigRepository = false,
   ) {}
 
   async createAgent(input: { config: AgentConfiguration | ConfigurationSnapshot; metadata?: JsonObject; parentAgentId?: AgentId; historySeed?: HistorySeed; idempotencyKey: string; signal?: AbortSignal }): Promise<AgentId> {
     const config = normalizeAgentConfiguration(input.config);
-    const reserved = await this.store.reserveAgent({
-      idempotencyKey: input.idempotencyKey,
-      ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
-      ...(input.parentAgentId === undefined ? {} : { parentAgentId: input.parentAgentId }),
-      ...(input.historySeed === undefined ? {} : { historySeed: input.historySeed }),
-      configIdentity: config.identity,
-    });
-    if (reserved.activatedAt && reserved.currentConfigToken) return reserved.id;
+    const operationId = this.operationId("create_agent", input.idempotencyKey);
+    if (this.storeOwnsConfigRepository) {
+      const created = await this.store.createAgentWithConfiguration({
+        idempotencyKey: input.idempotencyKey,
+        configuration: config,
+        configOperationId: operationId,
+        ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
+        ...(input.parentAgentId === undefined ? {} : { parentAgentId: input.parentAgentId }),
+        ...(input.historySeed === undefined ? {} : { historySeed: input.historySeed }),
+      });
+      return created.id;
+    }
 
-    const operationId = this.operationId("create_agent", reserved.id, input.idempotencyKey);
+    const agentId = deterministicAgentId(this.storeIncarnation, input.idempotencyKey);
     const result = await this.put({
-      agentId: reserved.id,
-      agentMetadata: reserved.metadata,
+      agentId,
+      agentMetadata: input.metadata,
       config,
       operationId,
       signal: input.signal,
     });
     if (result.kind === "identity_conflict") throw idempotencyConflict("create_agent", input.idempotencyKey);
-    const token = brandConfigToken(result.token);
-    await this.store.activateAgent(reserved.id, token, config.identity);
-    return reserved.id;
+    const created = await this.store.createAgentWithConfiguration({
+      idempotencyKey: input.idempotencyKey,
+      agentId,
+      configuration: config,
+      configToken: brandConfigToken(result.token),
+      configIdentity: config.identity,
+      ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
+      ...(input.parentAgentId === undefined ? {} : { parentAgentId: input.parentAgentId }),
+      ...(input.historySeed === undefined ? {} : { historySeed: input.historySeed }),
+    });
+    return created.id;
   }
 
   async updateAgentConfig(input: { agentId: AgentId; config: AgentConfiguration | ConfigurationSnapshot; idempotencyKey: string; signal?: AbortSignal }): Promise<void> {
     const config = normalizeAgentConfiguration(input.config);
     const agent = await this.findAgent(input.agentId);
-    const operationId = this.operationId("update_agent_config", input.agentId, input.idempotencyKey);
+    const operationId = this.operationId("update_agent_config", `${input.agentId}:${input.idempotencyKey}`);
     const result = await this.put({
       agentId: input.agentId,
       agentMetadata: agent.metadata,
@@ -65,6 +80,7 @@ export class ConfigCommandService {
 
   /** Release Config Provider state after durable Agent deletion; best-effort. */
   async deleteAgentConfig(input: { agentId: AgentId; signal?: AbortSignal }): Promise<void> {
+    this.invalidateAgent(input.agentId);
     const deleteConfig = this.configs.delete;
     if (!deleteConfig) return;
     try {
@@ -89,13 +105,32 @@ export class ConfigCommandService {
   /** Persist one resolved Configuration Snapshot under a Run-specific token.
    * The durable Run pins this token at claim time, so later Source replacement
    * cannot mutate an active or input-waiting Run. */
-  async storeSnapshot(input: {
+  async ensureSnapshotForDigest(input: {
     agent: AgentRecord;
     config: ConfigurationSnapshot;
     operationId: string;
     signal?: AbortSignal;
   }): Promise<ConfigToken> {
     assertAgentConfiguration(input.config);
+    const digest = configurationSnapshotDigest(input.config);
+    const digestKey = configurationDigestKey(input.agent.id, input.config.identity, digest);
+    const cached = this.snapshotTokens.get(digestKey);
+    if (cached) {
+      if (await this.matchesDigest(input.agent, cached, input.config.identity, digest, input.signal)) {
+        return cached;
+      }
+      this.snapshotTokens.delete(digestKey);
+    }
+    if (
+      input.agent.currentConfigToken
+      && input.agent.currentConfigToken !== cached
+      && input.agent.currentConfigIdentity === input.config.identity
+    ) {
+      if (await this.matchesDigest(input.agent, input.agent.currentConfigToken, input.config.identity, digest, input.signal)) {
+        this.snapshotTokens.set(digestKey, input.agent.currentConfigToken);
+        return input.agent.currentConfigToken;
+      }
+    }
     const result = await this.put({
       agentId: input.agent.id,
       agentMetadata: input.agent.metadata,
@@ -106,7 +141,9 @@ export class ConfigCommandService {
     if (result.kind === "identity_conflict") {
       throw idempotencyConflict("update_agent_config", input.operationId);
     }
-    return brandConfigToken(result.token);
+    const token = brandConfigToken(result.token);
+    this.snapshotTokens.set(digestKey, token);
+    return token;
   }
 
   private async findAgent(agentId: AgentId): Promise<AgentRecord> {
@@ -164,9 +201,39 @@ export class ConfigCommandService {
     }
   }
 
-  private operationId(kind: string, agentId: AgentId, key: string): string {
-    return `${this.storeIncarnation}:${kind}:${agentId}:${key}`;
+  private readonly snapshotTokens = new Map<string, ConfigToken>();
+
+  private invalidateAgent(agentId: AgentId): void {
+    const prefix = `${agentId}\u0000`;
+    for (const key of this.snapshotTokens.keys()) {
+      if (key.startsWith(prefix)) this.snapshotTokens.delete(key);
+    }
   }
+
+  private async matchesDigest(
+    agent: AgentRecord,
+    token: ConfigToken,
+    identity: string,
+    digest: string,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const resolution = await this.resolve({ agent, token, signal });
+    return resolution.kind === "available"
+      && resolution.config.identity === identity
+      && configurationSnapshotDigest(resolution.config) === digest;
+  }
+
+  private operationId(kind: string, key: string): string {
+    return `${this.storeIncarnation}:${kind}:${key}`;
+  }
+}
+
+function configurationDigestKey(agentId: AgentId, identity: string, digest: string): string {
+  return `${agentId}\u0000${identity}\u0000${digest}`;
+}
+
+function deterministicAgentId(storeIncarnation: string, idempotencyKey: string): AgentId {
+  return `agt_${sha256Hex(`${storeIncarnation}\u0000${idempotencyKey}`)}` as AgentId;
 }
 
 function idempotencyConflict(scope: "create_agent" | "update_agent_config", idempotencyKey: string): RuntimeError<"idempotency_conflict"> {

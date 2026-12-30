@@ -45,11 +45,13 @@ import type {
 } from "./contracts";
 import type { DurableStore, OwnedStore } from "./contracts";
 import type { JsonValue } from "../runtime-events";
+import { InMemoryConfigProvider, InMemoryConfigRepository } from "./config-provider";
+import { configurationSnapshotDigest } from "./configuration-snapshot";
 import {
   isAssistantMessage,
 } from "./contracts";
 import {
-  activateAgentRecord,
+  configureAgentRecord,
   answerInteractionTransition,
   applyClaimRun,
   assertIdempotencyMatch,
@@ -193,6 +195,7 @@ export type InMemoryStoreState = Readonly<{
 
 export class InMemoryStore implements DurableStore {
   private readonly incarnation: string;
+  readonly configRepository = new InMemoryConfigRepository();
   private readonly agents = new Map<AgentId, StoredAgent>();
   private readonly runs = new Map<RunId, StoredRun>();
   private readonly messages = new Map<MessageId, Message>();
@@ -212,6 +215,10 @@ export class InMemoryStore implements DurableStore {
 
   constructor(options: { incarnation?: string } = {}) {
     this.incarnation = options.incarnation ?? createId("store");
+  }
+
+  defaultConfigProvider(): InMemoryConfigProvider {
+    return new InMemoryConfigProvider(this.configRepository);
   }
 
   private applyTransition(result: TransitionResult): void {
@@ -430,13 +437,30 @@ export class InMemoryStore implements DurableStore {
     this.owner = undefined;
   }
 
-  reserveAgent(lease: OwnerLease, input: { idempotencyKey: string; metadata?: JsonObject; parentAgentId?: AgentId; configIdentity?: string; historySeed?: HistorySeed }): AgentRecord {
+  createAgentWithConfiguration(lease: OwnerLease, input: {
+    idempotencyKey: string;
+    agentId?: AgentId;
+    metadata?: JsonObject;
+    parentAgentId?: AgentId;
+    configuration?: import("./configuration-snapshot").AgentConfiguration | import("./configuration-snapshot").ConfigurationSnapshot;
+    configToken?: ConfigToken;
+    configIdentity?: string;
+    configOperationId?: string;
+    historySeed?: HistorySeed;
+  }): AgentRecord {
     this.assertOwner(lease);
     const scope = createIdempotencyScope("create_agent", input.idempotencyKey);
+    const configIdentity = input.configIdentity ?? input.configuration?.identity;
+    const configDigest = input.configuration === undefined
+      ? undefined
+      : configurationSnapshotDigest(input.configuration);
     const payload = canonicalJson({
+      ...(input.agentId === undefined ? {} : { agentId: input.agentId }),
       ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
       ...(input.parentAgentId === undefined ? {} : { parentAgentId: input.parentAgentId }),
-      ...(input.configIdentity === undefined ? {} : { configIdentity: input.configIdentity }),
+      ...(configIdentity === undefined ? {} : { configIdentity }),
+      ...(configDigest === undefined ? {} : { configDigest }),
+      ...(input.configToken === undefined ? {} : { configToken: input.configToken }),
       ...(input.historySeed === undefined ? {} : { historySeed: input.historySeed }),
     } as never);
     const replay = this.replay(scope, payload);
@@ -444,22 +468,48 @@ export class InMemoryStore implements DurableStore {
 
     if (input.parentAgentId !== undefined) this.requireAgent(input.parentAgentId);
     const agent = createAgentRecord({
+      ...(input.agentId === undefined ? {} : { id: input.agentId }),
       metadata: input.metadata,
       parentAgentId: input.parentAgentId,
     });
-    this.agents.set(agent.id, agent);
-    if (input.historySeed && input.historySeed.length > 0) this.historySeeds.set(agent.id, materializeHistorySeed(agent.id, input.historySeed));
-    this.nextAgentSequence.set(agent.id, 0);
-    this.writeReceipt(scope, payload, agent);
-    return clone(agent);
-  }
-
-  activateAgent(lease: OwnerLease, agentId: AgentId, configToken?: ConfigToken, configIdentity?: string): AgentRecord {
-    this.assertOwner(lease);
-    const agent = this.requireAgent(agentId);
-    const activated = activateAgentRecord(agent, { configToken, configIdentity });
-    this.agents.set(agentId, activated);
-    return clone(activated);
+    if (this.agents.has(agent.id)) {
+      throw new RuntimeError("idempotency_conflict", { scope: "create_agent", idempotencyKey: input.idempotencyKey });
+    }
+    configureAgentRecord(agent, { configIdentity });
+    const historySeed = input.historySeed && input.historySeed.length > 0
+      ? materializeHistorySeed(agent.id, input.historySeed)
+      : undefined;
+    let configToken = input.configToken;
+    let storedInternalConfig = false;
+    if (input.configuration !== undefined && configToken === undefined) {
+      if (!input.configOperationId) throw new TypeError("configOperationId is required for an internal configuration snapshot.");
+      const result = this.configRepository.put({
+        agentId: agent.id,
+        config: input.configuration,
+        operationId: input.configOperationId,
+      });
+      if (result.kind !== "stored") {
+        throw new RuntimeError("idempotency_conflict", { scope: "create_agent", idempotencyKey: input.idempotencyKey });
+      }
+      configToken = result.token as ConfigToken;
+      storedInternalConfig = true;
+    }
+    try {
+      const configured = configureAgentRecord(agent, { configToken, configIdentity });
+      this.agents.set(configured.id, configured);
+      if (historySeed) this.historySeeds.set(configured.id, historySeed);
+      this.nextAgentSequence.set(configured.id, 0);
+      this.writeReceipt(scope, payload, configured);
+      return clone(configured);
+    } catch (error) {
+      this.agents.delete(agent.id);
+      this.historySeeds.delete(agent.id);
+      this.nextAgentSequence.delete(agent.id);
+      if (storedInternalConfig) {
+        this.configRepository.deleteAgent(agent.id);
+      }
+      throw error;
+    }
   }
 
   updateAgentConfigToken(lease: OwnerLease, input: { agentId: AgentId; token: ConfigToken; configIdentity?: string; idempotencyKey: string }): AgentRecord {
@@ -483,6 +533,7 @@ export class InMemoryStore implements DurableStore {
     assertAgentDeletionRuns(input, runs);
     const runIds = new Set(runs.map((run) => run.id));
     this.agents.delete(agent.id);
+    this.configRepository.deleteAgent(agent.id);
     this.nextAgentSequence.delete(agent.id);
     this.historySeeds.delete(agent.id);
     this.contextCompactions.delete(agent.id);
@@ -1390,8 +1441,17 @@ export class InMemoryStore implements DurableStore {
 class MemoryOwnedStore implements OwnedStore {
   constructor(private readonly store: InMemoryStore, public lease: OwnerLease) {}
 
-  async reserveAgent(input: { idempotencyKey: string; metadata?: JsonObject; parentAgentId?: AgentId; configIdentity?: string; historySeed?: HistorySeed }): Promise<AgentRecord> { return this.store.reserveAgent(this.lease, input); }
-  async activateAgent(agentId: AgentId, configToken?: ConfigToken, configIdentity?: string): Promise<AgentRecord> { return this.store.activateAgent(this.lease, agentId, configToken, configIdentity); }
+  async createAgentWithConfiguration(input: {
+    idempotencyKey: string;
+    agentId?: AgentId;
+    metadata?: JsonObject;
+    parentAgentId?: AgentId;
+    configuration?: import("./configuration-snapshot").AgentConfiguration | import("./configuration-snapshot").ConfigurationSnapshot;
+    configToken?: ConfigToken;
+    configIdentity?: string;
+    configOperationId?: string;
+    historySeed?: HistorySeed;
+  }): Promise<AgentRecord> { return this.store.createAgentWithConfiguration(this.lease, input); }
   async updateAgentConfigToken(input: { agentId: AgentId; token: ConfigToken; configIdentity?: string; idempotencyKey: string }): Promise<AgentRecord> { return this.store.updateAgentConfigToken(this.lease, input); }
   async deleteAgent(input: AgentDeletionRequest): Promise<void> { this.store.deleteAgent(this.lease, input); }
   async reviseMessage(input: {

@@ -83,8 +83,7 @@ async function running(
   name: string,
   options: { phase?: string; control?: boolean } = {},
 ): Promise<Readonly<{ agentId: AgentId; runId: RunId; execution: ExecutionToken; revision: number }>> {
-  const agent = await owner.reserveAgent({ idempotencyKey: `${name}-agent` });
-  await owner.activateAgent(agent.id);
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: `${name}-agent` });
   const run = await owner.createRun({
     agentId: agent.id,
     input: "hello",

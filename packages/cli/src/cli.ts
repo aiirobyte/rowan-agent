@@ -41,7 +41,6 @@ import {
 } from "./output";
 import { formatCliError } from "./errors";
 import { collectPages } from "./pagination";
-import { CliConfigProvider } from "./config-provider";
 import {
   loadConfigFile,
   registerConfigModels,
@@ -574,9 +573,6 @@ async function createConfiguredAgent(
 
   await mkdir(workspaceRunsDir(workspace), { recursive: true });
   const store = new SqliteStore(join(workspace.rowanDir, "runtime.sqlite"));
-  const configs = new CliConfigProvider(join(workspace.rowanDir, "config-manifest.json"));
-  await configs.load();
-  if (args.agentId) configs.bind(args.agentId, config);
   let runtime: AgentRuntime | undefined;
   try {
     const extensionsDir = join(workspace.rowanDir, "extensions");
@@ -585,7 +581,6 @@ async function createConfiguredAgent(
       : { extensions: [] };
     runtime = await AgentRuntime.init({
       store,
-      configs,
       bootstrap: async (registry: any) => {
         await registry.loadExtensions(extensions);
         await registry.load({ kind: "agent", sourceId: CLI_SOURCE, values: [definition] });
@@ -599,8 +594,6 @@ async function createConfiguredAgent(
       ? (await runtime.listAgents()).items.find((agent: any) => agent.id === args.agentId)
       : undefined;
     const agentId = args.agentId ?? await runtime.createAgent(config);
-    configs.bind(agentId, config);
-    await configs.flush();
     if (existing && existing.currentConfigIdentity !== identity) {
       await runtime.updateAgentConfig(agentId, config, { idempotencyKey: `config:${identity}` });
     }

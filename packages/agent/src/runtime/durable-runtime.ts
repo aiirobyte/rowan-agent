@@ -125,6 +125,7 @@ export class AgentRuntime implements AgentRuntimeContract {
   private readonly delegation: DelegationCoordinator;
   private readonly tools: DurableToolExecutor;
   private readonly ephemeralControllers = new Set<AbortController>();
+  private readonly preparationControllers = new Map<RunId, AbortController>();
   private readonly runOnceHost: RunOnceHost;
   private readonly durableExecutorHost: DurableRunExecutorHost;
   private heartbeat?: ReturnType<typeof setInterval>;
@@ -133,13 +134,18 @@ export class AgentRuntime implements AgentRuntimeContract {
   private readonly retryDelayMs?: number;
 
   private constructor(
-    options: AgentRuntimeOptions & { configs: ConfigProvider; host: ExtensionHost },
+    options: AgentRuntimeOptions & { configs: ConfigProvider; host: ExtensionHost; storeOwnsConfigRepository: boolean },
     owned: OwnedStore,
     resources: RuntimeBootstrapRegistry,
   ) {
     this.host = options.host;
     this.owned = owned;
-    this.commands = new ConfigCommandService(owned, options.configs, String(owned.lease.token).split(":")[0]!);
+    this.commands = new ConfigCommandService(
+      owned,
+      options.configs,
+      String(owned.lease.token).split(":")[0]!,
+      options.storeOwnsConfigRepository,
+    );
     this.storeIncarnation = String(owned.lease.token).split(":")[0]!;
     this.concurrency = options.concurrency ?? DEFAULT_CONCURRENCY;
     this.resources = resources;
@@ -166,6 +172,7 @@ export class AgentRuntime implements AgentRuntimeContract {
     });
     this.runOnceHost = {
       resources: this.resources,
+      ...(options.resolveModelStream === undefined ? {} : { resolveModelStream: options.resolveModelStream }),
       assertOpen: () => this.assertOpen(),
       isClosed: () => this.closed,
       registerController: (controller) => {
@@ -189,6 +196,15 @@ export class AgentRuntime implements AgentRuntimeContract {
       isClosed: () => this.closed,
       requireAgent: (agentId) => this.requireAgent(agentId),
       resolveConfig: (config) => this.resolveConfiguration(config),
+      ...(options.resolveModelStream === undefined ? {} : { resolveModelStream: options.resolveModelStream }),
+      registerPreparationController: (runId, controller) => {
+        this.preparationControllers.set(runId, controller);
+        return () => {
+          if (this.preparationControllers.get(runId) === controller) {
+            this.preparationControllers.delete(runId);
+          }
+        };
+      },
       configurationAssemblyFor: (agent, token, scope) => this.configurationAssemblyFor(agent, token, scope),
       archiveDirFor: (agentId) => this.archiveDirFor(agentId),
       cancelLiveInteractions: (runId, reason) => this.cancelLiveInteractions(runId, reason),
@@ -205,13 +221,19 @@ export class AgentRuntime implements AgentRuntimeContract {
 
   static async init(options: AgentRuntimeOptions): Promise<AgentRuntime> {
     if (!options.store) throw new TypeError("AgentRuntime requires a DurableStore");
-    const configs = options.configs ?? new InMemoryConfigProvider();
+    const defaultConfigs = options.store.defaultConfigProvider?.();
+    const configs = options.configs ?? defaultConfigs ?? new InMemoryConfigProvider();
+    const storeOwnsConfigRepository = options.configs === undefined && defaultConfigs !== undefined;
     const host = options.host ?? new InMemoryExtensionHost();
     const concurrency = options.concurrency ?? DEFAULT_CONCURRENCY;
     if (!Number.isInteger(concurrency) || concurrency <= 0) throw new TypeError("concurrency must be a positive integer");
     const owned = await options.store.openOwner({ ownerId: createId("owner"), leaseMs: OWNER_LEASE_MS });
     const extensions = new RuntimeExtensionLifetime({ host });
-    const runtime = new AgentRuntime({ ...options, configs, concurrency, host }, owned, new RuntimeBootstrapRegistry(extensions));
+    const runtime = new AgentRuntime(
+      { ...options, configs, concurrency, host, storeOwnsConfigRepository },
+      owned,
+      new RuntimeBootstrapRegistry(extensions),
+    );
     try {
       const extensionAgentsRuntimeDelegate: ExtensionAgentsRuntimeDelegate = {
         listAgents: (input) => runtime.listAgents(input),
@@ -436,7 +458,7 @@ export class AgentRuntime implements AgentRuntimeContract {
       const entryPhaseId = normalizePhaseRegistry(assembly.context.phases).entryPhaseId;
       const phase = entryPhaseId ? assembly.context.phases?.phases.get(entryPhaseId) : undefined;
       phasePayload = preparePhasePayload(phase?.input, options.phasePayload);
-      pinnedConfigToken = await this.commands.storeSnapshot({
+      pinnedConfigToken = await this.commands.ensureSnapshotForDigest({
         agent,
         config,
         operationId: `start-run-snapshot:${agentId}:${options.idempotencyKey}`,
@@ -458,7 +480,7 @@ export class AgentRuntime implements AgentRuntimeContract {
           }
         }
         if (latestSnapshot !== undefined) {
-          pinnedConfigToken = await this.commands.storeSnapshot({
+          pinnedConfigToken = await this.commands.ensureSnapshotForDigest({
             agent,
             config: latestSnapshot,
             operationId: `start-run-snapshot:${agentId}:${options.idempotencyKey}`,
@@ -559,6 +581,10 @@ export class AgentRuntime implements AgentRuntimeContract {
       controller.abort(new RuntimeError("runtime_closed", null));
     }
     this.ephemeralControllers.clear();
+    for (const controller of this.preparationControllers.values()) {
+      controller.abort(new RuntimeError("runtime_closed", null));
+    }
+    this.preparationControllers.clear();
     for (const execution of this.executions.values()) execution.controller.abort();
     this.executions.clear();
     for (const runId of this.liveInteractions.runIds()) {
@@ -606,7 +632,7 @@ export class AgentRuntime implements AgentRuntimeContract {
             const resolution = await this.commands.resolve({ agent, token: agent.currentConfigToken });
             if (resolution.kind === "available") {
               const latest = this.resolveConfiguration(resolution.config);
-              pinnedConfigToken = await this.commands.storeSnapshot({
+              pinnedConfigToken = await this.commands.ensureSnapshotForDigest({
                 agent,
                 config: latest,
                 operationId: `interaction-snapshot:${runId}:${input.interactionId}`,
@@ -656,6 +682,7 @@ export class AgentRuntime implements AgentRuntimeContract {
       this.cancellationRequested.add(runId);
       this.cancellationReasons.set(runId, reason ?? "Agent run stopped.");
       this.executions.get(runId)?.controller.abort();
+      this.preparationControllers.get(runId)?.abort();
       await done;
       return boundaryFromSnapshot(await this.owned.snapshotRun(runId));
     }

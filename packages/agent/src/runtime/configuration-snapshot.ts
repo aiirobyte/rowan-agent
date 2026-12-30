@@ -250,12 +250,75 @@ export function isNormalizedAgentConfiguration(
   return normalizedConfigurations.has(config);
 }
 
+export function sha256Hex(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+export function configurationSnapshotDigest(
+  config: AgentConfiguration | ConfigurationSnapshot,
+): string {
+  const { identity: _identity, stream: _stream, ...snapshot } = config;
+  const serialized = serializeSnapshotValue(snapshot, new Set());
+  return sha256Hex(canonicalJson(serialized as JsonValue));
+}
+
+export function serializeConfigurationSnapshot(
+  config: AgentConfiguration | ConfigurationSnapshot,
+): string {
+  const serialized = serializeSnapshotValue(config, new Set());
+  return canonicalJson(serialized as JsonValue);
+}
+
+export function deserializeConfigurationSnapshot(
+  serialized: string,
+): AgentConfiguration | ConfigurationSnapshot {
+  const parsed = JSON.parse(serialized) as Record<string, unknown>;
+  const resources = parsed.resources;
+  if (isRecord(resources) && isRecord(resources.phases)) {
+    const phases = resources.phases;
+    if (isRecord(phases.phases)) {
+      phases.phases = new Map(Object.entries(phases.phases));
+    }
+  }
+  return parsed as AgentConfiguration | ConfigurationSnapshot;
+}
+
+function serializeSnapshotValue(value: unknown, seen: Set<object>): JsonValue {
+  if (value === null || typeof value === "boolean" || typeof value === "string") return value;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new TypeError("configuration contains a non-finite number");
+    return value;
+  }
+  if (typeof value === "function" || value === undefined) return null;
+  if (typeof value !== "object") throw new TypeError("configuration contains a non-serializable value");
+  if (seen.has(value)) throw new TypeError("configuration contains a cycle");
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => serializeSnapshotValue(item, seen));
+    }
+    if (value instanceof Map) {
+      const result: Record<string, JsonValue> = {};
+      for (const [key, item] of [...value.entries()].sort(([left], [right]) =>
+        String(left).localeCompare(String(right)))) {
+        result[String(key)] = serializeSnapshotValue(item, seen);
+      }
+      return result;
+    }
+    const result: Record<string, JsonValue> = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (item === undefined || typeof item === "function") continue;
+      result[key] = serializeSnapshotValue(item, seen);
+    }
+    return result;
+  } finally {
+    seen.delete(value);
+  }
+}
+
 function autoConfigurationIdentity(input: AgentConfiguration): string {
   const { stream: _stream, identity: _identity, ...serializable } = input;
-  const digest = createHash("sha256")
-    .update(canonicalJson(serializeConfiguration(serializable)))
-    .digest("hex")
-    .slice(0, 32);
+  const digest = sha256Hex(canonicalJson(serializeConfiguration(serializable))).slice(0, 32);
   return `auto:${digest}`;
 }
 

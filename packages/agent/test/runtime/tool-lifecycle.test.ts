@@ -5,7 +5,7 @@ import type { ExecutionId, MessageId, ToolCallId } from "../../src/runtime-event
 test("DurableStore persists Tool pending → running → terminal lifecycle", async () => {
   const store = new InMemoryStore();
   const owner = await store.openOwner({ ownerId: "owner-tools", leaseMs: 10_000 });
-  const agent = await owner.reserveAgent({ idempotencyKey: "agent-tools" });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-tools" });
   const run = await owner.createRun({ agentId: agent.id, input: "hello", idempotencyKey: "run-tools" });
   const claim = await owner.claimRun({
     runId: run.id,
@@ -67,7 +67,7 @@ test("DurableStore persists Tool pending → running → terminal lifecycle", as
 
 test("DurableStore records policy rejection as a failed pending ToolCall", async () => {
   const owner = await new InMemoryStore().openOwner({ ownerId: "owner-tools", leaseMs: 10_000 });
-  const agent = await owner.reserveAgent({ idempotencyKey: "agent-policy" });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-policy" });
   const run = await owner.createRun({ agentId: agent.id, input: "hello", idempotencyKey: "run-policy" });
   const claim = await owner.claimRun({ runId: run.id, expectedRevision: run.revision, executionId: "exec-policy" as ExecutionId });
   const reserved = await owner.reserveToolCall({
@@ -97,7 +97,7 @@ test("DurableStore records policy rejection as a failed pending ToolCall", async
 test("DurableStore marks running Tools indeterminate when an owner is interrupted", async () => {
   const store = new InMemoryStore();
   const owner = await store.openOwner({ ownerId: "owner-tools", leaseMs: 10_000 });
-  const agent = await owner.reserveAgent({ idempotencyKey: "agent-interrupt" });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-interrupt" });
   const run = await owner.createRun({ agentId: agent.id, input: "hello", idempotencyKey: "run-interrupt" });
   const claim = await owner.claimRun({ runId: run.id, expectedRevision: run.revision, executionId: "exec-interrupt" as ExecutionId });
   const reserved = await owner.reserveToolCall({
@@ -121,7 +121,7 @@ test("DurableStore marks running Tools indeterminate when an owner is interrupte
 test("DurableStore turns cancellation with a running Tool into tool_indeterminate", async () => {
   const store = new InMemoryStore();
   const owner = await store.openOwner({ ownerId: "owner-tools", leaseMs: 10_000 });
-  const agent = await owner.reserveAgent({ idempotencyKey: "agent-cancel" });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-cancel" });
   const run = await owner.createRun({ agentId: agent.id, input: "hello", idempotencyKey: "run-cancel" });
   const claim = await owner.claimRun({ runId: run.id, expectedRevision: run.revision, executionId: "exec-cancel" as ExecutionId });
   const reserved = await owner.reserveToolCall({

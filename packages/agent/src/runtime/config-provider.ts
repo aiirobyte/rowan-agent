@@ -3,6 +3,7 @@ import type { ConfigProvider, ConfigPutResult, ConfigResolution } from "./contra
 import {
   isConfigurationSnapshot,
   isNormalizedAgentConfiguration,
+  configurationSnapshotDigest,
   normalizeAgentConfiguration,
   snapshotGenerationOptions,
   type AgentConfiguration,
@@ -22,19 +23,78 @@ import type { Phase, PhaseRegistry } from "../harness/phases/types";
 type ConfigEntry = Readonly<{
   agentId: AgentId;
   identity: string;
+  digest: string;
   config: AgentConfiguration | ConfigurationSnapshot;
 }>;
 
 type ConfigOperation = Readonly<{
   agentId: AgentId;
   identity: string;
+  digest: string;
   token: ConfigToken;
 }>;
 
-/** A deterministic provider for tests and embedded hosts without a separate registry. */
-export class InMemoryConfigProvider implements ConfigProvider {
+export class InMemoryConfigRepository {
   private readonly entries = new Map<ConfigToken, ConfigEntry>();
   private readonly operations = new Map<string, ConfigOperation>();
+  private readonly digests = new Map<string, ConfigToken>();
+
+  put(input: {
+    agentId: AgentId;
+    config: AgentConfiguration | ConfigurationSnapshot;
+    operationId: string;
+  }): ConfigPutResult {
+    const config = isConfigurationSnapshot(input.config)
+      ? input.config
+      : isNormalizedAgentConfiguration(input.config)
+        ? input.config
+        : normalizeAgentConfiguration(input.config);
+    assertConfigIdentity(config.identity);
+    assertOperationId(input.operationId);
+    const digest = configurationSnapshotDigest(config);
+    const previous = this.operations.get(input.operationId);
+    if (previous) {
+      return previous.agentId === input.agentId
+        && previous.identity === config.identity
+        && previous.digest === digest
+        ? { kind: "stored", token: previous.token }
+        : { kind: "identity_conflict" };
+    }
+
+    const digestKey = configDigestKey(input.agentId, config.identity, digest);
+    const existingToken = this.digests.get(digestKey);
+    if (existingToken) return { kind: "stored", token: existingToken };
+
+    const token = createId("cfg") as ConfigToken;
+    const snapshot = snapshotConfig(config);
+    this.entries.set(token, { agentId: input.agentId, identity: snapshot.identity, digest, config: snapshot });
+    this.operations.set(input.operationId, { agentId: input.agentId, identity: snapshot.identity, digest, token });
+    this.digests.set(digestKey, token);
+    return { kind: "stored", token };
+  }
+
+  resolve(agentId: AgentId, token: ConfigToken): ConfigResolution {
+    const entry = this.entries.get(token);
+    if (!entry) return { kind: "unavailable", reason: "Config Token is not retained." };
+    if (entry.agentId !== agentId) return { kind: "unavailable", reason: "Config Token belongs to another Agent." };
+    return { kind: "available", config: entry.config };
+  }
+
+  deleteAgent(agentId: AgentId): void {
+    for (const [token, entry] of this.entries) {
+      if (entry.agentId !== agentId) continue;
+      this.entries.delete(token);
+      this.digests.delete(configDigestKey(entry.agentId, entry.identity, entry.digest));
+    }
+    for (const [operationId, operation] of this.operations) {
+      if (operation.agentId === agentId) this.operations.delete(operationId);
+    }
+  }
+}
+
+/** A deterministic provider for tests and embedded hosts without a separate registry. */
+export class InMemoryConfigProvider implements ConfigProvider {
+  constructor(readonly repository = new InMemoryConfigRepository()) {}
 
   async put(input: {
     agentId: AgentId;
@@ -44,25 +104,7 @@ export class InMemoryConfigProvider implements ConfigProvider {
     signal: AbortSignal;
   }): Promise<ConfigPutResult> {
     throwIfAborted(input.signal);
-    const config = isConfigurationSnapshot(input.config)
-      ? input.config
-      : isNormalizedAgentConfiguration(input.config)
-        ? input.config
-        : normalizeAgentConfiguration(input.config);
-    assertConfigIdentity(config.identity);
-    assertOperationId(input.operationId);
-    const previous = this.operations.get(input.operationId);
-    if (previous) {
-      return previous.agentId === input.agentId && previous.identity === config.identity
-        ? { kind: "stored", token: previous.token }
-        : { kind: "identity_conflict" };
-    }
-
-    const token = createId("cfg") as ConfigToken;
-    const snapshot = snapshotConfig(config);
-    this.entries.set(token, { agentId: input.agentId, identity: snapshot.identity, config: snapshot });
-    this.operations.set(input.operationId, { agentId: input.agentId, identity: snapshot.identity, token });
-    return { kind: "stored", token };
+    return this.repository.put(input);
   }
 
   async resolve(input: {
@@ -72,21 +114,17 @@ export class InMemoryConfigProvider implements ConfigProvider {
     signal: AbortSignal;
   }): Promise<ConfigResolution> {
     throwIfAborted(input.signal);
-    const entry = this.entries.get(input.token);
-    if (!entry) return { kind: "unavailable", reason: "Config Token is not retained." };
-    if (entry.agentId !== input.agentId) return { kind: "unavailable", reason: "Config Token belongs to another Agent." };
-    return { kind: "available", config: entry.config };
+    return this.repository.resolve(input.agentId, input.token);
   }
 
   async delete(input: { agentId: AgentId; signal: AbortSignal }): Promise<void> {
     throwIfAborted(input.signal);
-    for (const [token, entry] of this.entries) {
-      if (entry.agentId === input.agentId) this.entries.delete(token);
-    }
-    for (const [operationId, operation] of this.operations) {
-      if (operation.agentId === input.agentId) this.operations.delete(operationId);
-    }
+    this.repository.deleteAgent(input.agentId);
   }
+}
+
+function configDigestKey(agentId: AgentId, identity: string, digest: string): string {
+  return `${agentId}\u0000${identity}\u0000${digest}`;
 }
 
 export function brandConfigToken(raw: unknown): ConfigToken {

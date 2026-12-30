@@ -16,6 +16,7 @@ import type {
   ResourceLinkBlock,
   ScopeRef,
   StreamBlock,
+  StreamFn,
   TextBlock,
   ThinkingBlock,
   ThinkingLevel,
@@ -395,6 +396,22 @@ export type ConfigResolution = Readonly<
   | { kind: "deferred"; retryAfterMs?: number }
   | { kind: "unavailable"; reason: string }
 >;
+export type ModelStreamResolution = Readonly<
+  | { kind: "available"; model: ModelRef; stream: StreamFn; contextWindow?: number }
+  | { kind: "deferred"; retryAfterMs?: number }
+  | { kind: "unavailable"; reason: string }
+>;
+export type ModelStreamResolveInput = Readonly<{
+  agentId: AgentId;
+  agentMetadata?: JsonObject;
+  runId: RunId;
+  snapshot: ConfigurationSnapshot;
+  ephemeral: boolean;
+  signal: AbortSignal;
+}>;
+export type ModelStreamResolver = (
+  input: ModelStreamResolveInput,
+) => ModelStreamResolution | undefined | Promise<ModelStreamResolution | undefined>;
 export type ConfigPutResult = Readonly<{ kind: "stored"; token: string } | { kind: "identity_conflict" }>;
 export interface ConfigProvider {
   put(input: { agentId: AgentId; agentMetadata?: JsonObject; config: AgentConfiguration | ConfigurationSnapshot; operationId: string; signal: AbortSignal }): Promise<ConfigPutResult>;
@@ -403,8 +420,17 @@ export interface ConfigProvider {
 }
 export interface OwnedStore {
   readonly lease: OwnerLease;
-  reserveAgent(input: { idempotencyKey: string; metadata?: JsonObject; parentAgentId?: AgentId; configIdentity?: string; historySeed?: HistorySeed }): Promise<AgentRecord>;
-  activateAgent(agentId: AgentId, configToken?: ConfigToken, configIdentity?: string): Promise<AgentRecord>;
+  createAgentWithConfiguration(input: {
+    idempotencyKey: string;
+    agentId?: AgentId;
+    metadata?: JsonObject;
+    parentAgentId?: AgentId;
+    configuration?: AgentConfiguration | ConfigurationSnapshot;
+    configToken?: ConfigToken;
+    configIdentity?: string;
+    configOperationId?: string;
+    historySeed?: HistorySeed;
+  }): Promise<AgentRecord>;
   updateAgentConfigToken(input: { agentId: AgentId; token: ConfigToken; configIdentity?: string; idempotencyKey: string }): Promise<AgentRecord>;
   deleteAgent(input: AgentDeletionRequest): Promise<void>;
   reviseMessage(input: {
@@ -537,10 +563,14 @@ export interface OwnedStore {
   renewOwner(leaseMs: number): Promise<OwnerLease>;
   sealAndReleaseOwner(): Promise<void>;
 }
-export interface DurableStore { openOwner(input: { ownerId: string; leaseMs: number }): Promise<OwnedStore> }
+export interface DurableStore {
+  openOwner(input: { ownerId: string; leaseMs: number }): Promise<OwnedStore>;
+  defaultConfigProvider?(): ConfigProvider;
+}
 export type AgentRuntimeOptions = Readonly<{
   store: DurableStore;
   configs?: ConfigProvider;
+  resolveModelStream?: ModelStreamResolver;
   concurrency?: number;
   bootstrap?: (registry: RuntimeBootstrapRegistry) => void | Promise<void>;
   host?: import("../extensions").ExtensionHost;

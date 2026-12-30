@@ -360,13 +360,16 @@ test("at-least-once safety skips existing entries on restart and handles message
       operationId: "op-1",
     });
 
-    lines = await waitForLines(expectedFile, 5);
-    expect(lines.length).toBe(5);
-    const revisedEntry = JSON.parse(lines[4]);
-    const originalEntry = JSON.parse(lines[1]);
+    lines = await waitForLines(expectedFile, 6);
+    expect(lines).toHaveLength(6);
+    const entries = lines.map((line) => JSON.parse(line));
+    const originalEntry = entries[1];
+    const revisedEntry = entries.find((entry) => entry.id === `${userEntryId(originalEntry.id)}@1`);
+    expect(revisedEntry).toBeDefined();
     expect(revisedEntry.id).toBe(`${userEntryId(originalEntry.id)}@1`);
-    expect(revisedEntry.parentId).toBe(originalEntry.parentId); // branches from original parent
+    expect(revisedEntry.parentId).toBe(originalEntry.parentId);
     expect(revisedEntry.message.content).toBe("revised message");
+    expect(entries[5].message.role).toBe("assistant");
   } finally {
     await runtime.close();
     await rm(tempDir, { recursive: true, force: true });

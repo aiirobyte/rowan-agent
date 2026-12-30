@@ -1,6 +1,6 @@
 export { InMemoryStore } from "./durable-store";
 export { SqliteStore } from "./sqlite-durable-store";
-export { InMemoryConfigProvider, brandConfigToken, validateConfigResolution } from "./config-provider";
+export { InMemoryConfigProvider, InMemoryConfigRepository, brandConfigToken, validateConfigResolution } from "./config-provider";
 export { ConfigCommandService, CONFIG_PROVIDER_DEADLINE_MS } from "./config-commands";
 export { pageAgents, pageRuns } from "./read-models";
 export { AgentRuntime } from "./durable-runtime";
@@ -37,6 +37,9 @@ export type {
   ToolCallDelta,
   ModelRetry,
   MessageRevised,
+  ModelStreamResolution,
+  ModelStreamResolveInput,
+  ModelStreamResolver,
   RunSummary,
   RetentionResult,
   OwnerLease,
