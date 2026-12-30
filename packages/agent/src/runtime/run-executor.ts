@@ -2,8 +2,7 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { addTokenUsage } from "@rowan-agent/models";
-import type { LlmTokenUsage, ModelRef, ScopeRef, StreamFn, ToolResult } from "@rowan-agent/models";
-import type { AgentMessage } from "../protocol/agent";
+import type { LlmTokenUsage, ModelRef, ScopeRef, StreamFn } from "@rowan-agent/models";
 import type {
   AgentId,
   AssistantMessage,
@@ -19,8 +18,6 @@ import type {
   RunFailure,
   RunId,
   ToolCallId,
-  ToolMessage,
-  ToolResultBlock,
 } from "../runtime-events";
 import {
   assertMetadata,
@@ -32,6 +29,7 @@ import {
   type AgentRun,
   type AgentRuntimeOptions,
   type ContextCompactionRecord,
+  type EntryPhaseSpec,
   type EphemeralRunOptions,
   type ExecutionToken,
   type OwnedStore,
@@ -60,8 +58,8 @@ import {
 import { assembleRegisteredExtensions, type ExtensionAssembly } from "./extensions";
 import type { RuntimeBootstrapRegistry } from "./extension-lifetime";
 import type { ConfigCommandService } from "./config-commands";
-import { executeOnce, type OneShotExecutionInput, type OneShotExecutionResult } from "./execution";
-import { PARALLEL_PHASE_METADATA_KEY, projectAssistantMessage, projectModelContext } from "./model-context";
+import { executeOnce, resolveExecutionMode, type OneShotExecutionInput, type OneShotExecutionResult } from "./execution";
+import { interruptAssistantMessage, isParallelPhaseOutput, PARALLEL_PHASE_METADATA_KEY } from "./model-context";
 import { COMPACT_PHASE_ID } from "../harness/phases/core-phases";
 import { preparePhasePayload } from "../harness/phases/input";
 import type { PhaseRegistry } from "../harness/phases/types";
@@ -139,9 +137,19 @@ export type EphemeralRunHost = Readonly<{
   registerTask(task: Promise<void>): () => void;
 }>;
 
-type ExecutionAssembly = Readonly<{
+type ExecutionMode = "single" | "phase";
+
+type ResolvedTurnPlan = Readonly<{
+  snapshot: ConfigurationSnapshot;
+  mode: ExecutionMode;
   assembly: ExtensionAssembly;
-  phaseRegistry: PhaseRegistry;
+  phaseRegistry?: PhaseRegistry;
+  model: ModelRef;
+  stream: StreamFn;
+  contextWindow?: number;
+  generation?: AgentGenerationOptions;
+  initialPhasePayload?: JsonValue;
+  entryPhases?: readonly EntryPhaseSpec[];
 }>;
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
@@ -208,16 +216,51 @@ function removedTool(tool: DurableTool): DurableTool {
   };
 }
 
-function assembleExecution(
-  snapshot: ConfigurationSnapshot,
-  extensionRunner: RuntimeBootstrapRegistry["extensionRunner"],
-  options: Readonly<{ toolArchiveDir?: string; scope?: ScopeRef }> = {},
-): ExecutionAssembly {
-  const assembly = assembleRegisteredExtensions(snapshot, extensionRunner, {
-    ...(options.toolArchiveDir === undefined ? {} : { toolArchiveDir: options.toolArchiveDir }),
-    ...(options.scope === undefined ? {} : { scope: options.scope }),
+async function prepareTurn(input: Readonly<{
+  snapshot: ConfigurationSnapshot;
+  extensionRunner: RuntimeBootstrapRegistry["extensionRunner"];
+  userInput: UserInput;
+  toolArchiveDir?: string;
+  scope?: ScopeRef;
+  assembly?: ExtensionAssembly;
+  resolvedModelStream?: Readonly<{ model: ModelRef; stream: StreamFn; contextWindow?: number }>;
+  controlPhase?: string;
+  phaseId?: string;
+  initialPhasePayload?: JsonValue;
+  entryPhases?: readonly EntryPhaseSpec[];
+}>): Promise<ResolvedTurnPlan> {
+  const assembly = input.assembly ?? assembleRegisteredExtensions(input.snapshot, input.extensionRunner, {
+    ...(input.toolArchiveDir === undefined ? {} : { toolArchiveDir: input.toolArchiveDir }),
+    ...(input.scope === undefined ? {} : { scope: input.scope }),
   });
-  return { assembly, phaseRegistry: normalizePhaseRegistry(assembly.context.phases) };
+  const mode = resolveExecutionMode({
+    phases: assembly.context.phases,
+    controlPhase: input.controlPhase,
+    phaseId: input.phaseId,
+    entryPhases: input.entryPhases,
+  });
+  // Direct single loop skips constructing or normalizing a PhaseRegistry.
+  const phaseRegistry = mode === "phase" ? normalizePhaseRegistry(assembly.context.phases) : undefined;
+  let initialPhasePayload = input.initialPhasePayload;
+  if (initialPhasePayload !== undefined && phaseRegistry) {
+    const entryPhaseId = input.phaseId ?? input.controlPhase ?? phaseRegistry.entryPhaseId;
+    const phase = entryPhaseId ? assembly.context.phases?.phases.get(entryPhaseId) : undefined;
+    initialPhasePayload = preparePhasePayload(phase?.input, initialPhasePayload);
+  }
+  const resolved = input.resolvedModelStream ?? await resolveSnapshotStream(input.snapshot);
+  const generation = resolveTurnGeneration(input.snapshot.generation, input.userInput);
+  return {
+    snapshot: input.snapshot,
+    mode,
+    assembly,
+    ...(phaseRegistry === undefined ? {} : { phaseRegistry }),
+    model: resolved.model,
+    stream: resolved.stream,
+    ...(input.resolvedModelStream?.contextWindow === undefined ? {} : { contextWindow: input.resolvedModelStream.contextWindow }),
+    ...(generation === undefined ? {} : { generation }),
+    ...(initialPhasePayload === undefined ? {} : { initialPhasePayload }),
+    ...(input.entryPhases === undefined ? {} : { entryPhases: input.entryPhases }),
+  };
 }
 
 function resolveTurnGeneration(
@@ -238,10 +281,9 @@ function resolveTurnGeneration(
 
 function buildExecutionModelContext(input: {
   assembly: ExtensionAssembly;
-  phaseRegistry: PhaseRegistry;
+  mode: ExecutionMode;
+  phaseRegistry?: PhaseRegistry;
   messages: readonly Message[];
-  agentId: AgentId;
-  runId: RunId;
   prefix?: ResolvedAgentContext;
   controlPhase?: string;
   phaseId?: string;
@@ -250,74 +292,60 @@ function buildExecutionModelContext(input: {
   const combinedTools = input.prefix
     ? combineTurnTools(prefixContext.tools, input.assembly.context.tools)
     : [...input.assembly.context.tools];
-  const executionContext = projectModelContext({
-    context: {
-      ...input.assembly.context,
-      systemPrompt: prefixContext.systemPrompt,
-      tools: combinedTools,
-      phases: input.phaseRegistry,
-    },
-    messages: input.messages,
-    agentId: input.agentId,
-    runId: input.runId,
-  });
+  const executionContext: AgentContext = {
+    systemPrompt: prefixContext.systemPrompt,
+    messages: input.messages.filter((message) => !isParallelPhaseOutput(message)),
+    tools: combinedTools,
+    skills: [...input.assembly.context.skills],
+  };
+  if (input.mode === "phase" && input.phaseRegistry) {
+    const targetPhase = input.phaseId ?? input.controlPhase;
+    executionContext.phases = targetPhase !== undefined
+      ? { ...input.phaseRegistry, entryPhaseId: targetPhase }
+      : input.phaseRegistry;
+  }
   if (input.prefix) {
     executionContext.prefix = {
       systemPrompt: prefixContext.systemPrompt,
       tools: [...prefixContext.tools],
       skills: [...prefixContext.skills],
-      phases: normalizePhaseRegistry(prefixContext.phases),
-    };
-  }
-  const targetPhase = input.phaseId ?? input.controlPhase;
-  if (targetPhase !== undefined) {
-    executionContext.phases = {
-      ...executionContext.phases!,
-      entryPhaseId: targetPhase,
+      ...(input.prefix.phases ? { phases: normalizePhaseRegistry(input.prefix.phases) } : {}),
     };
   }
   return { context: executionContext, tools: combinedTools };
 }
 
-type ExecuteConfiguredOnceInput = Omit<
+type ExecuteTurnLifecycle = Omit<
   OneShotExecutionInput,
-  "canonicalMessages" | "context" | "model" | "generation" | "stream" | "beforeToolCall" | "afterToolCall" | "beforePhase" | "afterPhase" | "beforePrompt"
+  "mode" | "canonicalMessages" | "context" | "model" | "generation" | "stream" | "beforeToolCall" | "afterToolCall" | "beforePhase" | "afterPhase" | "beforePrompt" | "initialPhasePayload" | "entryPhases"
 > & Readonly<{
-  snapshot: ConfigurationSnapshot;
-  assembly: ExtensionAssembly;
   context: AgentContext;
-  model: ModelRef;
-  stream: StreamFn;
-  input: UserInput;
   afterPhase?: OneShotExecutionInput["afterPhase"];
 }>;
 
-async function executeConfiguredOnce(input: ExecuteConfiguredOnceInput): Promise<OneShotExecutionResult> {
-  const {
-    snapshot,
-    assembly,
-    input: userInput,
-    model,
-    stream,
-    afterPhase,
-    ...executionInput
-  } = input;
-  const generation = resolveTurnGeneration(snapshot.generation, userInput);
-  const resolvedAfterPhase = afterPhase ?? assembly.afterPhase;
-  const { messages: canonicalMessages, ...context } = input.context;
+async function executeTurn(
+  plan: ResolvedTurnPlan,
+  lifecycle: ExecuteTurnLifecycle,
+): Promise<OneShotExecutionResult> {
+  const { context: fullContext, afterPhase, ...executionInput } = lifecycle;
+  const resolvedAfterPhase = afterPhase ?? plan.assembly.afterPhase;
+  const { messages: canonicalMessages, ...context } = fullContext;
   return executeOnce({
     ...executionInput,
+    mode: plan.mode,
     canonicalMessages,
     context,
-    onContext: assembly.setContext,
-    model,
-    stream,
-    ...(generation === undefined ? {} : { generation }),
-    ...(assembly.beforeToolCall === undefined ? {} : { beforeToolCall: assembly.beforeToolCall }),
-    ...(assembly.afterToolCall === undefined ? {} : { afterToolCall: assembly.afterToolCall }),
-    ...(assembly.beforePhase === undefined ? {} : { beforePhase: assembly.beforePhase }),
+    onContext: plan.assembly.setContext,
+    model: plan.model,
+    stream: plan.stream,
+    ...(plan.generation === undefined ? {} : { generation: plan.generation }),
+    ...(plan.initialPhasePayload === undefined ? {} : { initialPhasePayload: plan.initialPhasePayload }),
+    ...(plan.entryPhases === undefined ? {} : { entryPhases: plan.entryPhases }),
+    ...(plan.assembly.beforeToolCall === undefined ? {} : { beforeToolCall: plan.assembly.beforeToolCall }),
+    ...(plan.assembly.afterToolCall === undefined ? {} : { afterToolCall: plan.assembly.afterToolCall }),
+    ...(plan.assembly.beforePhase === undefined ? {} : { beforePhase: plan.assembly.beforePhase }),
     ...(resolvedAfterPhase === undefined ? {} : { afterPhase: resolvedAfterPhase }),
-    ...(assembly.beforePrompt === undefined ? {} : { beforePrompt: assembly.beforePrompt }),
+    ...(plan.assembly.beforePrompt === undefined ? {} : { beforePrompt: plan.assembly.beforePrompt }),
   });
 }
 
@@ -327,104 +355,6 @@ function abortReason(signal?: AbortSignal): unknown {
 
 function failureOutcome(message: string, status: "failed" | "cancelled"): Readonly<Record<string, unknown>> {
   return { id: createId("out"), status, message };
-}
-
-function projectEphemeralToolMessage(
-  message: AgentMessage,
-  agentId: AgentId,
-  runId: RunId,
-  sequenceWithinRun: number,
-): ToolMessage {
-  const blocks = Array.isArray(message.content) ? message.content : [];
-  const content: ToolResultBlock[] = [];
-  for (const part of blocks) {
-    if (part.type !== "tool_result") continue;
-    const providerToolCallId = typeof part.toolUseId === "string" ? part.toolUseId : "";
-    const text = typeof part.content === "string" ? part.content : JSON.stringify(part.content) ?? "null";
-    let result: ToolResult = part.isError
-      ? { ok: false, content: text, error: text }
-      : { ok: true, content: text };
-    try {
-      const parsed = JSON.parse(text) as {
-        ok?: unknown;
-        content?: unknown;
-        error?: unknown;
-        toolCallId?: unknown;
-        toolName?: unknown;
-      };
-      if (
-        parsed
-        && typeof parsed === "object"
-        && !Array.isArray(parsed)
-        && parsed.toolCallId === providerToolCallId
-        && typeof parsed.toolName === "string"
-        && typeof parsed.ok === "boolean"
-        && parsed.ok === !part.isError
-        && "content" in parsed
-      ) {
-        result = parsed.ok
-          ? { ok: true, content: parsed.content as JsonValue }
-          : {
-              ok: false,
-              content: parsed.content as JsonValue,
-              error: typeof parsed.error === "string" ? parsed.error : text,
-            };
-      }
-    } catch {
-      // Tool content is not required to be JSON.
-    }
-    content.push({
-      type: "tool_result",
-      toolCallId: providerToolCallId as ToolCallId,
-      ...(providerToolCallId ? { providerToolCallId } : {}),
-      result,
-    });
-  }
-  if (content.length === 0) {
-    content.push({
-      type: "tool_result",
-      toolCallId: "" as ToolCallId,
-      result: { ok: false, content: null, error: "Missing tool result." },
-    });
-  }
-  const [first, ...rest] = content;
-  return {
-    id: message.id as MessageId,
-    agentId,
-    runId,
-    role: "tool",
-    content: [first!, ...rest],
-    ...(message.metadata ? { metadata: message.metadata as never } : {}),
-    sequenceWithinRun,
-    createdAt: message.createdAt,
-  };
-}
-
-function projectEphemeralMessage(
-  message: AgentMessage,
-  agentId: AgentId,
-  runId: RunId,
-  sequenceWithinRun: number,
-): Message | undefined {
-  if (message.role === "assistant") {
-    return projectAssistantMessage(message, agentId, runId, sequenceWithinRun);
-  }
-  if (message.role === "tool") {
-    return projectEphemeralToolMessage(message, agentId, runId, sequenceWithinRun);
-  }
-  if (message.role === "user") {
-    return {
-      id: message.id as MessageId,
-      agentId,
-      runId,
-      role: "user",
-      content: message.content as never,
-      ...(message.metadata ? { metadata: message.metadata as never } : {}),
-      sequenceWithinRun,
-      createdAt: message.createdAt,
-    };
-  }
-  return undefined;
 }
 
 export function computeRunUsage(messages: readonly Message[]): LlmTokenUsage | undefined {
@@ -649,24 +579,22 @@ export async function startEphemeralRun(
           resolvedModelStream = { model: modelResolution.model, stream: modelResolution.stream };
         }
       }
-      const { assembly, phaseRegistry } = assembleExecution(snapshot, host.resources.extensionRunner, {
+      const plan = await prepareTurn({
+        snapshot,
+        extensionRunner: host.resources.extensionRunner,
+        userInput: normalizedInput,
         toolArchiveDir: archiveDir,
         ...(options.scope === undefined ? {} : { scope: options.scope }),
+        ...(resolvedModelStream === undefined ? {} : { resolvedModelStream }),
+        ...(options.phasePayload === undefined ? {} : { initialPhasePayload: options.phasePayload }),
+        ...(options.entryPhases === undefined ? {} : { entryPhases: options.entryPhases }),
       });
-      let initialPhasePayload = options.phasePayload;
-      if (initialPhasePayload !== undefined) {
-        const entryPhaseId = phaseRegistry.entryPhaseId;
-        const phase = entryPhaseId ? assembly.context.phases?.phases.get(entryPhaseId) : undefined;
-        initialPhasePayload = preparePhasePayload(phase?.input, initialPhasePayload);
-      }
       const { context } = buildExecutionModelContext({
-        assembly,
-        phaseRegistry,
+        assembly: plan.assembly,
+        mode: plan.mode,
+        ...(plan.phaseRegistry === undefined ? {} : { phaseRegistry: plan.phaseRegistry }),
         messages: initialHistory,
-        agentId,
-        runId,
       });
-      const { model, stream } = resolvedModelStream ?? await resolveSnapshotStream(snapshot);
       if (controller.signal.aborted) throw controller.signal.reason ?? abortReason();
       if (host.isClosed()) throw new RuntimeError("runtime_closed", null);
 
@@ -681,11 +609,7 @@ export async function startEphemeralRun(
       });
       started = true;
 
-      const executionPromise = executeConfiguredOnce({
-        snapshot,
-        assembly,
-        model,
-        stream,
+      const executionPromise = executeTurn(plan, {
         context,
         execution: {
           agentId,
@@ -696,14 +620,10 @@ export async function startEphemeralRun(
           ...(options.scope === undefined ? {} : { scope: options.scope }),
           ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
         },
-        input: normalizedInput,
         ...(snapshot.maxAttempts === undefined ? {} : { maxAttempts: snapshot.maxAttempts }),
-        ...(initialPhasePayload === undefined ? {} : { initialPhasePayload }),
-        ...(options.entryPhases === undefined ? {} : { entryPhases: options.entryPhases }),
         signal: controller.signal,
         onMessage: async (message) => {
-          const projected = projectEphemeralMessage(message, agentId, runId, messages.length);
-          if (projected) commitMessage(projected);
+          commitMessage(message);
         },
         onMessageDelta: (event) => {
           if (controller.signal.aborted) return;
@@ -800,8 +720,7 @@ export async function startEphemeralRun(
         return;
       }
       for (const message of result.messages.slice(initialHistory.length)) {
-        const projected = projectEphemeralMessage(message, agentId, runId, messages.length);
-        if (projected) commitMessage(projected);
+        commitMessage(message);
       }
       const usage = computeRunUsage(messages);
       endOutcome = result.outcome;
@@ -1066,14 +985,15 @@ function promptMessage(run: RunRecord, prompt: string, sequence: number): Assist
 }
 
 function latestAssistant(
-  run: RunRecord,
-  messages: readonly AgentMessage[],
+  messages: readonly Message[],
   historyLength: number,
   interrupted = false,
 ): AssistantMessage | undefined {
-  const message = [...messages.slice(historyLength)].reverse().find((candidate) => candidate.role === "assistant");
+  const message = [...messages.slice(historyLength)].reverse().find(
+    (candidate): candidate is AssistantMessage => candidate.role === "assistant",
+  );
   if (!message) return undefined;
-  return projectAssistantMessage(message, run.agentId, run.id, historyLength, { interrupted });
+  return interrupted ? interruptAssistantMessage(message) : message;
 }
 
 function hasVisibleAssistantText(message: AssistantMessage): boolean {
@@ -1257,9 +1177,27 @@ export async function executeDurableRun(
       });
     }
     toolQueue = Promise.resolve();
-    const { model, stream } = resolvedModelStream ?? await resolveSnapshotStream(config);
-    const phaseRegistry = normalizePhaseRegistry(assembly.context.phases);
-    if (controlPhase && !phaseRegistry.phases.has(controlPhase)) {
+    const plan = await prepareTurn({
+      snapshot: config,
+      extensionRunner: host.resources.extensionRunner,
+      userInput: run.input,
+      assembly,
+      ...(resolvedModelStream === undefined
+        ? {}
+        : {
+            resolvedModelStream: {
+              ...resolvedModelStream,
+              ...(resolvedContextWindow === undefined ? {} : { contextWindow: resolvedContextWindow }),
+            },
+          }),
+      ...(controlPhase === undefined ? {} : { controlPhase }),
+      ...(claim!.run.phasePayload !== undefined || controlPayload !== undefined
+        ? { initialPhasePayload: claim!.run.phasePayload ?? controlPayload }
+        : {}),
+      ...(claim!.run.entryPhases === undefined ? {} : { entryPhases: claim!.run.entryPhases }),
+    });
+    const { model, stream, phaseRegistry } = plan;
+    if (controlPhase && !phaseRegistry?.phases.has(controlPhase)) {
       const failure: RunFailure = {
         code: "execution_failed",
         message: `Phase "${controlPhase}" not found in Configuration Snapshot.`,
@@ -1295,10 +1233,9 @@ export async function executeDurableRun(
       });
       const built = buildExecutionModelContext({
         assembly,
-        phaseRegistry,
+        mode: plan.mode,
+        ...(phaseRegistry === undefined ? {} : { phaseRegistry }),
         messages,
-        agentId: run.agentId,
-        runId: run.id,
         ...(prefix?.context === undefined ? {} : { prefix: prefix.context }),
         ...(controlPhase === undefined ? {} : { controlPhase }),
         ...(phaseId === undefined ? {} : { phaseId }),
@@ -1313,11 +1250,7 @@ export async function executeDurableRun(
     let executionContext = await buildExecutionContext(modelMessages);
     let phaseVisit = (await host.owned.listEvents())
       .filter((event) => event.runId === run.id && event.kind === "phase_entered").length;
-    const executeModel = (context: Awaited<ReturnType<typeof buildExecutionContext>>) => executeConfiguredOnce({
-      snapshot: config,
-      assembly,
-      model,
-      stream,
+    const executeModel = (context: Awaited<ReturnType<typeof buildExecutionContext>>) => executeTurn(plan, {
       context,
       execution: {
         agentId: run.agentId,
@@ -1329,13 +1262,8 @@ export async function executeDurableRun(
         ...(run.scope === undefined ? {} : { scope: run.scope }),
         ...(run.cwd === undefined ? {} : { cwd: run.cwd }),
       },
-      input: run.input,
       maxAttempts: config.maxAttempts,
       checkpoint: claim!.run.checkpoint,
-      ...(claim!.run.phasePayload !== undefined || controlPayload !== undefined
-        ? { initialPhasePayload: claim!.run.phasePayload ?? controlPayload }
-        : {}),
-      ...(claim!.run.entryPhases === undefined ? {} : { entryPhases: claim!.run.entryPhases }),
       interactionAnswers: claim!.run.interactionAnswers,
       signal: controller.signal,
       afterPhase: async (phaseId, output) => {
@@ -1405,15 +1333,14 @@ export async function executeDurableRun(
             || controller.signal.aborted
             || active?.executionId !== claim!.execution.executionId
           ) return;
-          const projected = projectAssistantMessage(message, run.agentId, run.id, 0);
           const committed = await host.owned.commitPhaseOutput({
             runId: run.id,
             execution: claim!.execution,
             expectedRevision: executionRevision,
             message: {
-              ...projected,
+              ...(message as AssistantMessage),
               metadata: {
-                ...projected.metadata,
+                ...message.metadata,
                 [PARALLEL_PHASE_METADATA_KEY]: {
                   groupId: invocation.groupId,
                   instanceId: invocation.instanceId,
@@ -1727,7 +1654,7 @@ export async function executeDurableRun(
     }
     await toolQueue;
     if (host.cancellationRequested.has(run.id) || controller.signal.aborted) {
-      const output = latestAssistant(run, result.messages, executionContext.messages.length, true);
+      const output = latestAssistant(result.messages, executionContext.messages.length, true);
       const reason = host.cancellationReasons.get(run.id) ?? "Agent run stopped.";
       await host.owned.cancelRun({
         runId: run.id,
@@ -1744,17 +1671,12 @@ export async function executeDurableRun(
       return;
     }
     if (result.type === "input_required") {
-      const resultData = result.checkpoint.data && typeof result.checkpoint.data === "object" && !Array.isArray(result.checkpoint.data)
-        ? result.checkpoint.data as Record<string, JsonValue>
+      const interactionCheckpoint = result.checkpoint.state.interactions?.checkpoint;
+      const interactionCheckpointObj = interactionCheckpoint && typeof interactionCheckpoint === "object" && !Array.isArray(interactionCheckpoint)
+        ? interactionCheckpoint as Record<string, JsonValue>
         : undefined;
-      const interactionData = resultData?.runInteractions && typeof resultData.runInteractions === "object" && !Array.isArray(resultData.runInteractions)
-        ? resultData.runInteractions as Record<string, JsonValue>
-        : undefined;
-      const interactionCheckpoint = interactionData?.checkpoint && typeof interactionData.checkpoint === "object" && !Array.isArray(interactionData.checkpoint)
-        ? interactionData.checkpoint as Record<string, JsonValue>
-        : undefined;
-      let pendingToolCallIds = Array.isArray(interactionCheckpoint?.toolCallIds)
-        ? interactionCheckpoint.toolCallIds as ToolCallId[]
+      let pendingToolCallIds = Array.isArray(interactionCheckpointObj?.toolCallIds)
+        ? interactionCheckpointObj.toolCallIds as ToolCallId[]
         : [];
       if (pendingToolCallIds.length === 0 && result.interactions.length > 0 && result.interactions.every(({ toolCallId }) => toolCallId !== undefined)) {
         pendingToolCallIds = result.interactions.map(({ toolCallId }) => toolCallId as ToolCallId);
@@ -1763,7 +1685,6 @@ export async function executeDurableRun(
       const output = isToolCallInteraction
         ? undefined
         : latestAssistant(
-            run,
             result.messages,
             executionContext.messages.length,
           );
@@ -1785,13 +1706,13 @@ export async function executeDurableRun(
       return;
     }
     if (result.type === "completed") {
-      const output = latestAssistant(run, result.messages, executionContext.messages.length);
+      const output = latestAssistant(result.messages, executionContext.messages.length);
       await host.owned.commitOutcome({ runId: run.id, execution: claim.execution, expectedRevision: executionRevision, outcome: result.outcome, ...(output ? { output } : {}) });
       host.transientEvents.clear(run.id, claim.execution.executionId, true);
       await host.handleRunEnd(run.id, run.agentId, result.outcome);
       return;
     }
-    const output = latestAssistant(run, result.messages, executionContext.messages.length);
+    const output = latestAssistant(result.messages, executionContext.messages.length);
     const failure: RunFailure = { code: "execution_failed", message: result.error instanceof Error ? result.error.message : "Execution failed." };
     const committed = await host.owned.commitOutcome({
       runId: run.id,

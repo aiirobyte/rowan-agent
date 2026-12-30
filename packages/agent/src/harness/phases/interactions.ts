@@ -63,7 +63,7 @@ export function createRunInteractionDriver(
   phase: string,
   signal?: AbortSignal,
 ): RunInteractionDriver {
-  const stored = state.runInteractions ?? (state as any).phaseInteractions;
+  const stored = state.runInteractions;
   const requests = new Map<string, RunInteraction>(
     stored?.requests.map((request: RunInteraction) => [request.id, { ...request }]) ?? [],
   );

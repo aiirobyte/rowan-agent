@@ -219,7 +219,16 @@ test("Memory DurableStore commits input boundaries and terminal outcomes atomica
     createdAt: "2026-07-23T00:00:00.000Z",
     status: "pending",
   };
-  const checkpoint: ExecutionCheckpoint = { codec: "rowan.agent.execution", version: 1, data: { phase: "plan" } };
+  const checkpoint: ExecutionCheckpoint = {
+    codec: "rowan.agent.execution",
+    version: 1,
+    mode: "phase",
+    state: {
+      currentPhase: "plan",
+      attempt: 1,
+      metrics: { iterations: 1, phaseTransitions: [], compactionCount: 0, retryCount: 0, startedAt: "2026-07-23T00:00:00.000Z", startedAtMs: 0 },
+    },
+  };
   const inputRequired = {
     runId: run.id,
     execution: claimed.execution,
@@ -288,7 +297,16 @@ test("Memory DurableStore drops a Claim receipt when its Execution Attempt ends"
       sequenceWithinRun: 1,
       createdAt: "2026-07-23T00:00:00.000Z",
     },
-    checkpoint: { codec: "rowan.agent.execution", version: 1, data: { phase: "plan" } },
+    checkpoint: {
+      codec: "rowan.agent.execution",
+      version: 1,
+      mode: "phase",
+      state: {
+        currentPhase: "plan",
+        attempt: 1,
+        metrics: { iterations: 1, phaseTransitions: [], compactionCount: 0, retryCount: 0, startedAt: "2026-07-23T00:00:00.000Z", startedAtMs: 0 },
+      },
+    },
     interactions: [interactionClaim],
   });
   expect(claimReceiptKeys()).toEqual([]);

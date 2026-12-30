@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
-import Type from "typebox";
-import { projectModelContext } from "../../src/runtime/model-context";
+import { conversationMessages } from "../../src/harness/context/prompt-builder";
 import type { AgentId, Message, RunId } from "../../src/runtime-events";
 
 const agentId = "agent-1" as AgentId;
@@ -27,17 +26,8 @@ test("projects durable Tool messages to provider correlation fields", () => {
       createdAt: "2026-07-23T00:00:01.000Z",
     },
   ];
-  const context = projectModelContext({
-    context: {
-      systemPrompt: "Test",
-      tools: [{ name: "lookup", description: "Look up", parameters: Type.Object({}), execute: async () => ({ ok: true, content: null }) }],
-      skills: [],
-    },
-    messages,
-    agentId,
-    runId,
-  });
+  const projected = conversationMessages(messages);
 
-  expect(context.messages[0]?.content).toEqual([{ type: "tool_use", id: "tool-1", name: "lookup", input: { query: "rowan" } }]);
-  expect(context.messages[1]?.content).toEqual([{ type: "tool_result", toolUseId: "tool-1", content: JSON.stringify({ value: 42 }) }]);
+  expect(projected[0]?.content).toEqual([{ type: "tool_use", id: "tool-1", name: "lookup", input: { query: "rowan" } }]);
+  expect(projected[1]?.content).toEqual([{ type: "tool_result", toolUseId: "tool-1", content: JSON.stringify({ value: 42 }) }]);
 });

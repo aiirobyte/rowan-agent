@@ -1,5 +1,5 @@
 import type { ToolCallPhase, Tool, BeforeToolCall, AfterToolCall, EntryPhaseSpec } from "../runtime/contracts";
-import type { AgentMessage, Skill } from "../protocol/agent";
+import type { Skill } from "../protocol/agent";
 import type { AgentGenerationOptions } from "../runtime/configuration-snapshot";
 import type {
   ModelRef,
@@ -13,7 +13,7 @@ import type { PhaseContext, PhaseExecutionIdentity, PhaseInvocation, PhaseOutput
 import type { RunInteractionDriver, RunInteractionState } from "../harness/phases/interactions";
 import type { ModelTranscript } from "../protocol/turn";
 import type { BeforePhaseResult, AfterPhaseResult } from "../extensions/hooks";
-import type { JsonValue, Outcome, ToolResultRecord } from "../runtime-events";
+import type { JsonValue, Message, Outcome, ToolResultRecord } from "../runtime-events";
 import type { DelegateOptions, DelegateResult } from "./execution";
 
 export const DEFAULT_MAX_ATTEMPTS = 16;
@@ -90,7 +90,6 @@ export type ExecutionState = {
   entryPhases?: readonly EntryPhaseSpec[];
   continuation?: ExecutionContinuationState;
   runInteractions?: RunInteractionState;
-  phaseInteractions?: RunInteractionState;
 };
 
 export type ExecutionContinuationState = {
@@ -105,7 +104,7 @@ export type AgentContext = {
   /** System prompt included with the request. */
   systemPrompt: string;
   /** Transcript visible to the model. */
-  messages: AgentMessage[];
+  messages: Message[];
   /** Tools available for this run. */
   tools: Tool[];
   /** Skills available for this run. */
@@ -141,13 +140,13 @@ export type AgentConfig = {
   onModelTranscript?: (transcript: ModelTranscript, meta: { phase: string; model: ModelRef }) => Promise<void>;
   onPhaseEntered?: (phaseId: string) => void | Promise<void>;
   onPhaseStatus?: (phaseId: string, status: PhaseStatus) => void | Promise<void>;
-  onMessage?: (message: AgentMessage) => Promise<void>;
+  onMessage?: (message: Message) => Promise<void>;
   /**
    * A parallel Phase finished with a user-visible reply. Its messages live in a
    * forked context, so the host commits the reply here or it is lost.
    */
   onParallelPhaseOutput?: (
-    message: AgentMessage,
+    message: Message,
     invocation: Extract<PhaseInvocation, { mode: "parallel" }>,
   ) => Promise<void>;
   onMessageDelta?: (event: MessageDeltaNotification) => void;
@@ -161,7 +160,7 @@ export type AgentConfig = {
   retryDelayMs?: number;
   onOutcome?: (outcome: Outcome) => Promise<void>;
   /** Internal: await next user messages before retrying the same phase. */
-  waitForInput?: (state?: ExecutionState, inputRequest?: InputRequestPrompt) => Promise<AgentMessage[]>;
+  waitForInput?: (state?: ExecutionState, inputRequest?: InputRequestPrompt) => Promise<Message[]>;
 };
 
 

@@ -289,7 +289,41 @@ export type AgentDeletionRequest = Readonly<{
   confirmation: "agent-delete-v1";
 }>;
 export type ExecutionToken = Readonly<{ runId: RunId; ownerEpoch: number; executionId: ExecutionId }>;
-export type ExecutionCheckpoint = Readonly<{ codec: string; version: number; data: JsonValue }>;
+export type ExecutionCheckpointMetrics = Readonly<{
+  iterations: number;
+  phaseTransitions: readonly Readonly<{ from: string; to: string; ts: string }>[];
+  compactionCount: number;
+  retryCount: number;
+  startedAt: string;
+  startedAtMs: number;
+  endedAt?: string;
+  durationMs?: number;
+}>;
+
+export type ExecutionCheckpointContinuation = Readonly<{
+  isContinuing: boolean;
+  previousPayload?: JsonValue;
+  previousResults: readonly Readonly<{ name: string; output?: JsonValue }>[];
+  pendingInstruction?: string;
+  previousPhaseMessageId?: string;
+}>;
+
+export type ExecutionCheckpointState = Readonly<{
+  currentPhase?: string;
+  attempt: number;
+  metrics: ExecutionCheckpointMetrics;
+  initialPhasePayload?: JsonValue;
+  entryPhases?: readonly EntryPhaseSpec[];
+  continuation?: ExecutionCheckpointContinuation;
+  interactions?: import("../harness/phases/interactions").RunInteractionState;
+}>;
+
+export type ExecutionCheckpoint = Readonly<{
+  codec: "rowan.agent.execution";
+  version: 1;
+  mode: "single" | "phase";
+  state: ExecutionCheckpointState;
+}>;
 export type OwnerLease = Readonly<{ ownerId: string; token: OwnerToken; epoch: number; expiresAt: string }>;
 export type RunClaim = Readonly<{ run: RunRecord; execution: ExecutionToken; history: readonly Message[] }>;
 export type ToolCallReservation = Readonly<{

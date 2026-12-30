@@ -538,7 +538,16 @@ test("SQLite DurableStore assigns terminal message sequence after durable Tool m
         sequenceWithinRun: 1,
         createdAt: new Date().toISOString(),
       },
-      checkpoint: { codec: "test", version: 1, data: {} },
+      checkpoint: {
+        codec: "rowan.agent.execution",
+        version: 1,
+        mode: "phase",
+        state: {
+          currentPhase: "plan",
+          attempt: 1,
+          metrics: { iterations: 1, phaseTransitions: [], compactionCount: 0, retryCount: 0, startedAt: new Date().toISOString(), startedAtMs: 0 },
+        },
+      },
     });
     const promptMessage = (await owner.contextMessages(agent.id)).find((m) => m.id === "assistant-input-required");
     expect(promptMessage?.sequenceWithinRun).toBe(3);

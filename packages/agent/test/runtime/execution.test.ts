@@ -48,7 +48,7 @@ test("execution checkpoint codec is explicit and rejects incompatible versions",
   expect(checkpoint.codec).toBe(EXECUTION_CHECKPOINT_CODEC);
   expect(checkpoint.version).toBe(EXECUTION_CHECKPOINT_VERSION);
   expect(decodeExecutionCheckpoint(checkpoint)).toMatchObject({ currentPhase: "plan", status: "suspended" });
-  expect(() => decodeExecutionCheckpoint({ ...checkpoint, version: 2 })).toThrow(ExecutionCheckpointError);
+  expect(() => decodeExecutionCheckpoint({ ...checkpoint, version: 2 } as never)).toThrow(ExecutionCheckpointError);
 });
 
 test("one-shot execution returns input_required without retaining a continuation", async () => {

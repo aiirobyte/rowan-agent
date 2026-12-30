@@ -4,14 +4,14 @@ import {
   buildModelRequest,
   latestUserInput,
 } from "../../../src/harness/context/prompt-builder";
-import type { AgentMessage } from "../../../src/protocol/agent";
+import type { Message, ToolCallId } from "../../../src/runtime-events";
 import { createMessage } from "../../../src/loop/messages";
 import type { Tool } from "../../../src/runtime/contracts";
 import type { Skill } from "../../../src/protocol";
 
 type TestInput = {
   systemPrompt: string;
-  messages: AgentMessage[];
+  messages: Message[];
   tools: Array<{ name: string; description: string; parameters: unknown }>;
   skills: Skill[];
 };
@@ -159,7 +159,12 @@ test("prompt builder includes tool and routing messages in conversation", () => 
       kind: "routing_decision",
       phase: "chat",
     }),
-    createMessage("tool", "{\"ok\":true,\"content\":\"tool evidence\"}", {
+    createMessage("tool", [{
+      type: "tool_result",
+      toolCallId: "call_evidence" as ToolCallId,
+      providerToolCallId: "call_evidence",
+      result: { ok: true, content: "tool evidence" },
+    }], {
       toolName: "echo",
     }),
   ];
@@ -186,13 +191,21 @@ test("prompt builder includes tool and routing messages in conversation", () => 
 });
 
 test("prompt builder includes tool messages as native tool_result", () => {
-  const messages = [
+  const messages: Message[] = [
     createMessage("user", "Use echo."),
-    createMessage("assistant", "", {
-      toolCalls: [{ id: "call_1", name: "echo", args: { message: "hello" } }],
-    }),
-    createMessage("tool", "hello", {
-      toolCallId: "call_1",
+    createMessage("assistant", [{
+      type: "tool_use",
+      toolCallId: "call_1" as ToolCallId,
+      providerToolCallId: "call_1",
+      name: "echo",
+      input: { message: "hello" },
+    }]),
+    createMessage("tool", [{
+      type: "tool_result",
+      toolCallId: "call_1" as ToolCallId,
+      providerToolCallId: "call_1",
+      result: { ok: true, content: "hello" },
+    }], {
       toolName: "echo",
     }),
   ];

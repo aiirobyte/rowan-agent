@@ -1,14 +1,12 @@
 import type { AgentContext } from "./types";
-import type { AgentMessage } from "../protocol/agent";
 import type {
-  LlmContentBlock,
   LlmToolCall,
   LlmTokenUsage,
   ModelRef,
   StreamBlock,
   ToolResult,
 } from "@rowan-agent/models";
-import type { ToolResultRecord } from "../runtime-events";
+import type { AssistantContent, Message, ToolMessageContent, ToolResultRecord } from "../runtime-events";
 import type { PhaseOutput, PhaseContext, PhaseStatus } from "../harness/phases/types";
 import type { RunInteractionDriver } from "../harness/phases/interactions";
 import type { AgentConfiguration } from "../runtime/configuration-snapshot";
@@ -61,15 +59,15 @@ export type PhaseExecution = {
 /** Message lifecycle manager for streaming updates */
 export type PhaseMessageManager = {
   /** Get all visible messages in the transcript */
-  visible(): AgentMessage[];
+  visible(): Message[];
   /** Reserve the eventual message identity before stream deltas arrive. */
   reserve(role: "assistant" | "tool", metadata?: Record<string, unknown>): string;
   /** Start a new message stream, returns message id */
-  start(role: "assistant" | "tool", content: AgentMessage["content"], metadata?: Record<string, unknown>): string;
+  start(role: "assistant" | "tool", content: AssistantContent | ToolMessageContent, metadata?: Record<string, unknown>): string;
   /** Stream a text delta */
   update(messageId: string, delta: string): Promise<void>;
-  /** Replace the active message content with model-native content parts */
-  replaceContent(messageId: string, content: string | LlmContentBlock[]): void;
+  /** Replace the active message content with canonical assistant content parts */
+  replaceContent(messageId: string, content: AssistantContent): void;
   /** End the message stream, appends to transcript */
   end(messageId: string, meta?: { model?: ModelRef; usage?: LlmTokenUsage }): Promise<void>;
   /** Drop an unstarted stream that produced no content. */

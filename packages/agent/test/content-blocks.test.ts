@@ -17,7 +17,8 @@ test("streamed tool calls keep their provider signature for replay", () => {
   ])).toEqual([
     {
       type: "tool_use",
-      id: "call_1",
+      toolCallId: "call_1" as never,
+      providerToolCallId: "call_1",
       name: "read",
       input: { path: "a.txt" },
       signature: "sig-1",

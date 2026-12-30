@@ -1,6 +1,6 @@
 import type { ModelRef } from "@rowan-agent/models";
-import type { AgentMessage, Skill } from "../../protocol";
-import type { JsonValue, UserContent } from "../../runtime-events";
+import type { Skill } from "../../protocol";
+import type { JsonValue, Message, UserContent } from "../../runtime-events";
 import type { Tool } from "../../runtime/contracts";
 import type { PhaseExecution } from "../../loop/execution";
 import type { ExtensionAPI } from "../../extensions/api";
@@ -75,7 +75,7 @@ export type PhaseExecutionIdentity = Readonly<{
 /** Everything a phase needs to execute */
 export interface PhaseContext {
   systemPrompt: string;
-  messages: AgentMessage[];
+  messages: Message[];
   /** Phase-filtered tools */
   tools: Tool[];
   /** Phase-filtered skills */

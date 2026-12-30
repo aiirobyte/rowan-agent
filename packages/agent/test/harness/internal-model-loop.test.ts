@@ -1,8 +1,7 @@
 import { expect, test } from "bun:test";
 import type { LlmRequest, LlmToolCall, ProviderCallContext, StreamFn } from "@rowan-agent/models";
 import type { Tool } from "../../src/runtime/contracts";
-import type { ToolResultRecord } from "../../src/runtime-events";
-import type { AgentMessage } from "../../src/protocol/agent";
+import type { Message, ToolResultRecord } from "../../src/runtime-events";
 import { createMessage } from "../../src/loop/messages";
 import type { PhaseContext } from "../../src/harness/phases/types";
 import type { InternalModelLoopOptions, ModelInvokeOutput, PhaseExecution } from "../../src/loop/execution";
@@ -23,7 +22,7 @@ function createDummyTool(name: string): Tool {
   };
 }
 
-function createTestContext(options?: { tools?: Tool[]; messages?: AgentMessage[] }): PhaseContext {
+function createTestContext(options?: { tools?: Tool[]; messages?: Message[] }): PhaseContext {
   return {
     systemPrompt: "You are a test agent.",
     messages: options?.messages ?? [createMessage("user", "Hello")],
@@ -63,7 +62,7 @@ const calls = (...toolCalls: Array<{ id: string; name: string; args?: unknown; a
 test("works on a copy: context.messages is unchanged and only the prompt is appended", async () => {
   const initialMessages = [createMessage("user", "Initial request"), createMessage("assistant", "Initial response")];
   const context = createTestContext({ tools: [createDummyTool("read")], messages: initialMessages });
-  const seen: AgentMessage[][] = [];
+  const seen: Message[][] = [];
   let invokeCount = 0;
   const { loop } = createMockExecution({
     invokeModel: async (working, opts) => {
@@ -104,7 +103,7 @@ test("keeps the Tool definitions, System Prompt, and skills of the conversation"
 test("refuses calls to Tools outside tools, and route, with error results", async () => {
   const context = createTestContext({ tools: [createDummyTool("read"), createDummyTool("write"), createDummyTool("route")] });
   let invokeCount = 0;
-  let lastWorking: AgentMessage[] = [];
+  let lastWorking: Message[] = [];
   const { loop, executeToolsCalls } = createMockExecution({
     invokeModel: async (ctx) => {
       invokeCount += 1;
@@ -124,8 +123,8 @@ test("refuses calls to Tools outside tools, and route, with error results", asyn
   expect(result.text).toBe("Finished.");
   expect(executeToolsCalls.map((batch) => batch.map((c) => c.name))).toEqual([["read"]]);
   const results = lastWorking
-    .filter((m) => m.role === "tool")
-    .map((m) => JSON.parse((m.content as Array<{ content: string }>)[0]!.content) as ToolResultRecord);
+    .filter((m): m is Extract<Message, { role: "tool" }> => m.role === "tool")
+    .map((m) => JSON.parse(String(m.content[0].result.content)) as ToolResultRecord);
   expect(results.map((r) => [r.toolName, r.ok])).toEqual([["read", true], ["write", false], ["route", false]]);
   expect(results[1]).toMatchObject({ error: "Tool write is not available in Phase audit" });
 });

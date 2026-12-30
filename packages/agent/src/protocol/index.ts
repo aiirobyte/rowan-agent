@@ -1,5 +1,4 @@
 export type {
-  AgentMessage,
   Skill,
 } from "./agent";
 export type {

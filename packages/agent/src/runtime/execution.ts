@@ -3,14 +3,15 @@ import type {
   BeforeToolCall,
   EntryPhaseSpec,
   ExecutionCheckpoint,
+  ExecutionCheckpointMetrics,
+  ExecutionCheckpointState,
 } from "./contracts";
-import type { Outcome } from "../runtime-events";
-import type { AgentMessage } from "../protocol/agent";
+import type { Message, Outcome } from "../runtime-events";
 import type { AgentContext } from "../loop/types";
 import type { ModelRef, StreamFn } from "@rowan-agent/models";
 import type { AgentGenerationOptions } from "./configuration-snapshot";
 import { snapshotMessages } from "../loop/state";
-import { startPhaseLoop } from "../loop/runners";
+import { startPhaseLoop, startSingleLoop } from "../loop/runners";
 import type {
   AfterPhaseHook,
   AgentConfig,
@@ -23,11 +24,11 @@ import type {
   ThinkingDeltaNotification,
   ToolCallDeltaNotification,
 } from "../loop/types";
+import { hasRouteCatalog } from "../harness/phases/core-phases";
 import { RunInteractionBoundary, type RunInteraction, type RunInteractionState } from "../harness/phases/interactions";
 import type { PhaseExecutionIdentity, PhaseRegistry, PhaseStatus } from "../harness/phases/types";
 import type { ModelTranscript } from "../protocol/turn";
 import type { JsonValue } from "../runtime-events";
-import type { JsonObject, ThinkingLevel } from "@rowan-agent/models";
 import { assertJsonValue, canonicalJson, isJsonValue } from "./json";
 import { createId } from "../utils";
 
@@ -49,8 +50,10 @@ export type ExecutionModelContext = Readonly<{
 }>;
 
 export type OneShotExecutionInput = Readonly<{
+  /** Execution mode: direct single loop (no PhaseRegistry) vs phase machine. */
+  mode?: "single" | "phase";
   /** Immutable messages supplied by the durable Run projection. */
-  canonicalMessages: readonly AgentMessage[];
+  canonicalMessages: readonly Message[];
   /** Initial host payload, applied to the entry Phase only on the first attempt. */
   initialPhasePayload?: JsonValue;
   entryPhases?: readonly EntryPhaseSpec[];
@@ -70,7 +73,7 @@ export type OneShotExecutionInput = Readonly<{
   beforePhase?: BeforePhaseHook;
   afterPhase?: AfterPhaseHook;
   beforePrompt?: BeforePromptHook;
-  onMessage?: (message: AgentMessage) => Promise<void>;
+  onMessage?: (message: Message) => Promise<void>;
   onParallelPhaseOutput?: AgentConfig["onParallelPhaseOutput"];
   onToolReport?: AgentConfig["onToolReport"];
   onMessageDelta?: (event: MessageDeltaNotification) => void;
@@ -91,49 +94,19 @@ export type OneShotExecutionResult =
       type: "input_required";
       interactions: readonly RunInteraction[];
       checkpoint: ExecutionCheckpoint;
-      messages: readonly AgentMessage[];
+      messages: readonly Message[];
     }>
   | Readonly<{
       type: "completed";
       outcome: Outcome;
-      messages: readonly AgentMessage[];
+      messages: readonly Message[];
     }>
   | Readonly<{
       type: "failed";
       error: unknown;
-      messages: readonly AgentMessage[];
+      messages: readonly Message[];
       checkpoint?: ExecutionCheckpoint;
     }>;
-
-type CheckpointMetrics = Readonly<{
-  iterations: number;
-  phaseTransitions: readonly Readonly<{ from: string; to: string; ts: string }>[];
-  compactionCount: number;
-  retryCount: number;
-  startedAt: string;
-  startedAtMs: number;
-  endedAt?: string;
-  durationMs?: number;
-}>;
-
-type CheckpointContinuation = Readonly<{
-  isContinuing: boolean;
-  previousPayload?: JsonValue;
-  previousResults: readonly Readonly<{ name: string; output?: JsonValue }>[];
-  pendingInstruction?: string;
-  previousPhaseMessageId?: string;
-}>;
-
-type CheckpointData = Readonly<{
-  currentPhase: string;
-  attempt: number;
-  metrics: CheckpointMetrics;
-  initialPhasePayload?: JsonValue;
-  entryPhases?: readonly EntryPhaseSpec[];
-  continuation?: CheckpointContinuation;
-  runInteractions?: RunInteractionState;
-  phaseInteractions?: RunInteractionState;
-}>;
 
 export class ExecutionCheckpointError extends Error {
   readonly code = "checkpoint_incompatible" as const;
@@ -154,7 +127,10 @@ class InputRequiredBoundary extends Error {
   }
 }
 
-export function encodeExecutionCheckpoint(state: ExecutionState): ExecutionCheckpoint {
+export function encodeExecutionCheckpoint(
+  state: ExecutionState,
+  mode: "single" | "phase" = "phase",
+): ExecutionCheckpoint {
   if (state.status !== "suspended") {
     throw new ExecutionCheckpointError("Only a suspended execution can be checkpointed.");
   }
@@ -180,48 +156,52 @@ export function encodeExecutionCheckpoint(state: ExecutionState): ExecutionCheck
         ...(state.continuation.previousPhaseMessageId !== undefined ? { previousPhaseMessageId: state.continuation.previousPhaseMessageId } : {}),
       }
     : undefined;
-  const runInteractions = state.runInteractions ?? state.phaseInteractions;
-  const data = {
-    currentPhase: state.currentPhase,
+  const checkpointState = {
+    ...(state.currentPhase ? { currentPhase: state.currentPhase } : {}),
     attempt: state.attempt,
     metrics,
     ...(continuation ? { continuation } : {}),
-    ...(runInteractions === undefined ? {} : { runInteractions }),
+    ...(state.runInteractions === undefined ? {} : { interactions: state.runInteractions }),
     ...(state.initialPhasePayload === undefined ? {} : { initialPhasePayload: state.initialPhasePayload }),
     ...(state.entryPhases === undefined ? {} : { entryPhases: state.entryPhases }),
-  } as unknown as CheckpointData;
-  assertJsonValue(data, "execution checkpoint");
+  } as unknown as ExecutionCheckpointState;
+  assertJsonValue(checkpointState, "execution checkpoint");
   return {
     codec: EXECUTION_CHECKPOINT_CODEC,
     version: EXECUTION_CHECKPOINT_VERSION,
-    data: JSON.parse(canonicalJson(data)) as JsonValue,
+    mode,
+    state: JSON.parse(canonicalJson(checkpointState)) as ExecutionCheckpointState,
   };
 }
 
 export function decodeExecutionCheckpoint(checkpoint: ExecutionCheckpoint): ExecutionState {
-  if (checkpoint.codec !== EXECUTION_CHECKPOINT_CODEC || checkpoint.version !== EXECUTION_CHECKPOINT_VERSION) {
+  if (
+    checkpoint.codec !== EXECUTION_CHECKPOINT_CODEC
+    || checkpoint.version !== EXECUTION_CHECKPOINT_VERSION
+    || (checkpoint.mode !== "single" && checkpoint.mode !== "phase")
+  ) {
     throw new ExecutionCheckpointError(
-      `Unsupported execution checkpoint ${checkpoint.codec}@${checkpoint.version}.`,
+      `Unsupported execution checkpoint ${String((checkpoint as { codec?: unknown }).codec)}@${String((checkpoint as { version?: unknown }).version)}.`,
     );
   }
-  if (!isCheckpointData(checkpoint.data)) {
-    throw new ExecutionCheckpointError("Execution checkpoint payload is invalid.");
+  if (!isCheckpointState(checkpoint.state)) {
+    throw new ExecutionCheckpointError("Execution checkpoint state is invalid.");
   }
-  const restoredInteractions = checkpoint.data.runInteractions ?? checkpoint.data.phaseInteractions;
+  const restoredInteractions = checkpoint.state.interactions;
   return {
-    currentPhase: checkpoint.data.currentPhase,
-    attempt: checkpoint.data.attempt,
+    currentPhase: checkpoint.state.currentPhase ?? "",
+    attempt: checkpoint.state.attempt,
     metrics: {
-      ...checkpoint.data.metrics,
-      phaseTransitions: checkpoint.data.metrics.phaseTransitions.map((transition) => ({ ...transition })),
+      ...checkpoint.state.metrics,
+      phaseTransitions: checkpoint.state.metrics.phaseTransitions.map((transition) => ({ ...transition })),
     },
     status: "suspended",
-    ...(checkpoint.data.initialPhasePayload === undefined ? {} : { initialPhasePayload: checkpoint.data.initialPhasePayload }),
-    ...(checkpoint.data.entryPhases === undefined ? {} : { entryPhases: checkpoint.data.entryPhases }),
-    ...(checkpoint.data.continuation ? {
+    ...(checkpoint.state.initialPhasePayload === undefined ? {} : { initialPhasePayload: checkpoint.state.initialPhasePayload }),
+    ...(checkpoint.state.entryPhases === undefined ? {} : { entryPhases: checkpoint.state.entryPhases }),
+    ...(checkpoint.state.continuation ? {
       continuation: {
-        ...checkpoint.data.continuation,
-        previousResults: checkpoint.data.continuation.previousResults.map((result) => ({ ...result })),
+        ...checkpoint.state.continuation,
+        previousResults: checkpoint.state.continuation.previousResults.map((result) => ({ ...result })),
       },
     } : {}),
     ...(restoredInteractions ? {
@@ -234,6 +214,22 @@ export function decodeExecutionCheckpoint(checkpoint: ExecutionCheckpoint): Exec
       },
     } : {}),
   };
+}
+
+export function resolveExecutionMode(input: Readonly<{
+  phases?: PhaseRegistry;
+  controlPhase?: string;
+  phaseId?: string;
+  entryPhases?: readonly EntryPhaseSpec[];
+}>): "single" | "phase" {
+  if (input.controlPhase !== undefined || input.phaseId !== undefined) return "phase";
+  if (input.entryPhases && input.entryPhases.length > 0) return "phase";
+  if (input.phases) {
+    const entryPhaseId = input.phases.entryPhaseId;
+    if (entryPhaseId && input.phases.phases.has(entryPhaseId)) return "phase";
+    if (hasRouteCatalog(input.phases.phases.values())) return "phase";
+  }
+  return "single";
 }
 
 export async function executeOnce(input: OneShotExecutionInput): Promise<OneShotExecutionResult> {
@@ -263,7 +259,7 @@ export async function executeOnce(input: OneShotExecutionInput): Promise<OneShot
     ...(input.entryPhases === undefined ? {} : { entryPhases: input.entryPhases }),
   };
   if (input.interactionAnswers) {
-    const existing = state.runInteractions ?? state.phaseInteractions;
+    const existing = state.runInteractions;
     state.runInteractions = {
       requests: existing?.requests ?? [],
       answers: {
@@ -275,6 +271,10 @@ export async function executeOnce(input: OneShotExecutionInput): Promise<OneShot
         : { checkpoint: existing.checkpoint }),
     };
   }
+  const mode = input.mode ?? resolveExecutionMode({
+    ...(input.context.phases ? { phases: input.context.phases } : {}),
+    ...(input.entryPhases ? { entryPhases: input.entryPhases } : {}),
+  });
   const config = {
     context,
     execution: input.execution,
@@ -308,7 +308,9 @@ export async function executeOnce(input: OneShotExecutionInput): Promise<OneShot
   };
 
   try {
-    const result = await startPhaseLoop(config, state);
+    const result = mode === "single"
+      ? await startSingleLoop(config, state)
+      : await startPhaseLoop(config, state);
     return {
       type: "completed",
       outcome: result.outcome,
@@ -328,7 +330,7 @@ export async function executeOnce(input: OneShotExecutionInput): Promise<OneShot
       return {
         type: "input_required",
         interactions: [interaction],
-        checkpoint: encodeExecutionCheckpoint(error.state),
+        checkpoint: encodeExecutionCheckpoint(error.state, mode),
         messages: snapshotMessages(context.messages),
       };
     }
@@ -336,7 +338,7 @@ export async function executeOnce(input: OneShotExecutionInput): Promise<OneShot
       return {
         type: "input_required",
         interactions: error.interactions,
-        checkpoint: encodeExecutionCheckpoint(error.state),
+        checkpoint: encodeExecutionCheckpoint(error.state, mode),
         messages: snapshotMessages(context.messages),
       };
     }
@@ -364,14 +366,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
 }
 
-function isCheckpointData(value: JsonValue): value is CheckpointData {
-  if (!isRecord(value) || typeof value.currentPhase !== "string" || !Number.isInteger(value.attempt)) return false;
+function isCheckpointState(value: unknown): value is ExecutionCheckpointState {
+  if (!isRecord(value) || !Number.isInteger(value.attempt)) return false;
+  if (value.currentPhase !== undefined && typeof value.currentPhase !== "string") return false;
   if (!isMetrics(value.metrics)) return false;
   if (value.initialPhasePayload !== undefined && !isJsonValue(value.initialPhasePayload)) return false;
   if (value.entryPhases !== undefined && !isEntryPhases(value.entryPhases)) return false;
   if (value.continuation !== undefined && !isContinuation(value.continuation)) return false;
-  if (value.runInteractions !== undefined && !isRunInteractionState(value.runInteractions)) return false;
-  if (value.phaseInteractions !== undefined && !isRunInteractionState(value.phaseInteractions)) return false;
+  if (value.interactions !== undefined && !isRunInteractionState(value.interactions)) return false;
   return true;
 }
 
@@ -401,7 +403,7 @@ function isRunInteractionState(value: unknown): value is RunInteractionState {
     && (request.answerMetadata === undefined || isRecord(request.answerMetadata)));
 }
 
-function isMetrics(value: unknown): value is CheckpointMetrics {
+function isMetrics(value: unknown): value is ExecutionCheckpointMetrics {
   if (!isRecord(value)) return false;
   return Number.isInteger(value.iterations)
     && Array.isArray(value.phaseTransitions)

@@ -1,6 +1,4 @@
-import type { JsonValue } from "@rowan-agent/models";
-import type { Outcome, OutcomeId, ToolCallId, ToolResultRecord } from "../runtime-events";
-import type { AgentMessage } from "../protocol/agent";
+import type { Message, Outcome, OutcomeId, ToolCallId, ToolResultRecord } from "../runtime-events";
 import type { PhaseOutput } from "../harness/phases/types";
 import { createId } from "../utils";
 
@@ -19,7 +17,7 @@ function parseToolResult(content: string): ExtractedToolResult | undefined {
       const base = {
         toolCallId: parsed.toolCallId as ToolCallId,
         toolName: parsed.toolName,
-        content: (parsed.content as JsonValue) ?? null,
+        content: parsed.content ?? null,
       };
       if (parsed.ok) {
         return { ...base, ok: true };
@@ -27,7 +25,9 @@ function parseToolResult(content: string): ExtractedToolResult | undefined {
       return {
         ...base,
         ok: false,
-        error: typeof (parsed as any).error === "string" ? (parsed as any).error : "Tool execution failed.",
+        error: typeof (parsed as { error?: unknown }).error === "string"
+          ? (parsed as { error: string }).error
+          : "Tool execution failed.",
       };
     }
   } catch {
@@ -36,22 +36,14 @@ function parseToolResult(content: string): ExtractedToolResult | undefined {
   return undefined;
 }
 
-function extractToolResults(transcript: AgentMessage[]): NonNullable<Outcome["toolResults"]> {
+function extractToolResults(transcript: readonly Message[]): NonNullable<Outcome["toolResults"]> {
   const results: ExtractedToolResult[] = [];
   for (const msg of transcript) {
     if (msg.role !== "tool") continue;
-    if (typeof msg.content === "string") {
-      const result = parseToolResult(msg.content);
-      if (result) {
-        results.push(result);
-      }
-      continue;
-    }
-
     for (const part of msg.content) {
       if (part.type !== "tool_result") continue;
-      if (typeof part.content === "string") {
-        const result = parseToolResult(part.content);
+      if (typeof part.result.content === "string") {
+        const result = parseToolResult(part.result.content);
         if (result) {
           results.push(result);
         }
@@ -70,7 +62,7 @@ export const createOutcome = {
     };
   },
 
-  default(output: PhaseOutput, transcript?: AgentMessage[]): LoopOutcome {
+  default(output: PhaseOutput, transcript?: readonly Message[]): LoopOutcome {
     const toolResults = transcript ? extractToolResults(transcript) : [];
     const message = output.message || output.routeReason || `${output.phase ?? "Unknown"} phase completed.`;
     return {
@@ -81,7 +73,7 @@ export const createOutcome = {
     };
   },
 
-  phase(output: PhaseOutput, transcript?: AgentMessage[]): LoopOutcome {
+  phase(output: PhaseOutput, transcript?: readonly Message[]): LoopOutcome {
     return {
       ...this.default(output, transcript),
       display: true,

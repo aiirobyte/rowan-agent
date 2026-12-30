@@ -126,7 +126,7 @@ test("two entry phases run concurrently and join to entry phase with both output
     run: async (context) => {
       executionOrder.push("join-phase");
       joinInjectedContent = context.messages
-        .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)))
+        .map((m) => (m.role === "interaction" ? m.prompt : typeof m.content === "string" ? m.content : JSON.stringify(m.content)))
         .join("\n");
       return { message: "all joined", route: "stop" };
     },

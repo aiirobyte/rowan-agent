@@ -957,6 +957,24 @@ function buildInteractionRecord(
   };
 }
 
+function mapCheckpointInteractions(
+  run: StoredRun,
+  updater: (request: RunInteraction) => RunInteraction,
+): void {
+  const stored = run.checkpoint?.state.interactions;
+  if (!stored?.requests || !Array.isArray(stored.requests)) return;
+  run.checkpoint = {
+    ...run.checkpoint!,
+    state: {
+      ...run.checkpoint!.state,
+      interactions: {
+        ...stored,
+        requests: stored.requests.map(updater),
+      },
+    },
+  };
+}
+
 export function replyToWaitingRun(input: {
   run: StoredRun;
   normalizedInput: UserInput;
@@ -989,16 +1007,12 @@ export function replyToWaitingRun(input: {
     ...(run.interactionAnswers ?? {}),
     ...Object.fromEntries(openInteractions.map(({ id }) => [id, { status: "replied", reply: replyText }])),
   };
-  if (run.checkpoint?.data && typeof run.checkpoint.data === "object") {
-    const stored = (run.checkpoint.data as any).runInteractions ?? (run.checkpoint.data as any).phaseInteractions;
-    if (stored?.requests && Array.isArray(stored.requests)) {
-      for (const request of stored.requests) {
-        request.status = "replied";
-        request.reply = replyText;
-        if (replyMetadata) request.answerMetadata = clone(replyMetadata);
-      }
-    }
-  }
+  mapCheckpointInteractions(run, (request) => ({
+    ...request,
+    status: "replied" as const,
+    reply: replyText,
+    ...(replyMetadata ? { answerMetadata: clone(replyMetadata) } : {}),
+  }));
   const now = input.now ?? createTimestamp();
   if (atTurnBoundary && input.pinnedConfigToken !== undefined) {
     run.pinnedConfigToken = input.pinnedConfigToken;
@@ -1321,17 +1335,16 @@ export function answerInteractionTransition(input: {
     runRevision: run.revision,
     message: record,
   }];
-  if (run.checkpoint?.data && typeof run.checkpoint.data === "object") {
-    const stored = (run.checkpoint.data as any).runInteractions ?? (run.checkpoint.data as any).phaseInteractions;
-    if (stored?.requests && Array.isArray(stored.requests)) {
-      const request = stored.requests.find((candidate: any) => candidate.id === input.interactionId);
-      if (request) {
-        request.status = status;
-        if (input.metadata) request.answerMetadata = clone(input.metadata);
-        if (!isCancel && input.interactionInput !== undefined) request.answer = clone(input.interactionInput);
-      }
-    }
-  }
+  mapCheckpointInteractions(run, (candidate) =>
+    candidate.id === input.interactionId
+      ? {
+          ...candidate,
+          status,
+          ...(input.metadata ? { answerMetadata: clone(input.metadata) } : {}),
+          ...(!isCancel && input.interactionInput !== undefined ? { answer: clone(input.interactionInput) } : {}),
+        }
+      : candidate,
+  );
   run.openInteractions = openInteractions.filter((interaction) => interaction.id !== input.interactionId);
   if (!isCancel && input.interactionInput !== undefined) {
     run.interactionAnswers = {
@@ -1886,15 +1899,10 @@ function cancelOpenInteractionsTransition(input: {
     messages.push(record);
     events.push({ kind: "message_committed", runId: run.id, runRevision: run.revision, message: record });
   }
-  if (run.checkpoint?.data && typeof run.checkpoint.data === "object") {
-    const stored = (run.checkpoint.data as any).runInteractions ?? (run.checkpoint.data as any).phaseInteractions;
-    if (stored?.requests && Array.isArray(stored.requests)) {
-      const cancelled = new Set(openInteractions.map(({ id }) => id));
-      for (const request of stored.requests) {
-        if (cancelled.has(request.id)) request.status = "cancelled";
-      }
-    }
-  }
+  const cancelled = new Set(openInteractions.map(({ id }) => id));
+  mapCheckpointInteractions(run, (request) =>
+    cancelled.has(request.id) ? { ...request, status: "cancelled" as const } : request,
+  );
   delete run.openInteractions;
   delete run.interactionAnswers;
   return { run, messages, events };
@@ -1939,12 +1947,9 @@ export function cancelRunTransition(input: {
       && toolCall.executionId === run.execution?.executionId
       && (toolCall.status === "pending" || toolCall.status === "in_progress"
         || toolCall.state === "pending" || toolCall.state === "in_progress"))
-    : run.state === "input_required" && run.checkpoint?.data && typeof run.checkpoint.data === "object" && !Array.isArray(run.checkpoint.data)
+    : run.state === "input_required" && run.checkpoint?.state.interactions
       ? (() => {
-          const interactionState = (run.checkpoint!.data as Record<string, JsonValue>).runInteractions;
-          const interactionCheckpoint = interactionState && typeof interactionState === "object" && !Array.isArray(interactionState)
-            ? (interactionState as Record<string, JsonValue>).checkpoint
-            : undefined;
+          const interactionCheckpoint = run.checkpoint!.state.interactions!.checkpoint;
           const ids = interactionCheckpoint && typeof interactionCheckpoint === "object" && !Array.isArray(interactionCheckpoint)
             ? (interactionCheckpoint as Record<string, JsonValue>).toolCallIds
             : undefined;

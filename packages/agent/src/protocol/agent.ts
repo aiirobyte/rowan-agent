@@ -1,20 +1,3 @@
-import type { JsonObject, LlmContentBlock, LlmMessage, LlmTokenUsage, ModelRef } from "@rowan-agent/models";
-import type { ContextCandidate, ContextConfiguration } from "../runtime-events";
-
-export type AgentMessage = Omit<LlmMessage, "role" | "content"> & {
-  id: string;
-  role: "system" | LlmMessage["role"];
-  content: string | LlmContentBlock[];
-  createdAt: string;
-  metadata?: JsonObject & {
-    phase?: string;
-  };
-  contexts?: readonly ContextCandidate[];
-  configuration?: ContextConfiguration;
-  model?: ModelRef;
-  usage?: LlmTokenUsage;
-};
-
 export type Skill = {
   name: string;
   description: string;

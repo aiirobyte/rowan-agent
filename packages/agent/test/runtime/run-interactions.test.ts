@@ -8,7 +8,8 @@ import {
 import type { Phase } from "../../src/harness/phases/types";
 import type { ExecutionState } from "../../src/loop/types";
 import type { Message } from "../../src/runtime-events";
-import { projectModelContext, renderInteractionText } from "../../src/runtime/model-context";
+import { renderInteractionText } from "../../src/runtime/model-context";
+import { conversationMessages } from "../../src/harness/context/prompt-builder";
 import { createPhaseAgent } from "../fixtures/configuration";
 
 function agent(
@@ -396,17 +397,13 @@ test("projectModelContext folds interaction record with toolCallId into tool res
     },
   ];
 
-  const projected = projectModelContext({
-    context: { systemPrompt: "test", tools: [], skills: [] },
-    messages,
-    agentId: "agt_1" as any,
-    runId: "run_1" as any,
-  });
+  const projected = conversationMessages(messages);
 
   // msg_record should not appear as a separate user message
-  expect(projected.messages.some((m) => m.id === "msg_record")).toBe(false);
+  expect(projected.filter((m) => m.role === "user")).toHaveLength(1);
+  expect(projected.some((m) => m.role === "user" && String(m.content).includes("Allow tool?"))).toBe(false);
   // Tool result should contain folded interaction text
-  const toolMsg = projected.messages.find((m) => m.role === "tool");
+  const toolMsg = projected.find((m) => m.role === "tool");
   expect(toolMsg).toBeDefined();
   const toolResultContent = (toolMsg?.content as any[])[0];
   expect(toolResultContent.content).toContain("The user granted permission: Allow tool?");

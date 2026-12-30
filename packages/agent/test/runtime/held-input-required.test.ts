@@ -371,7 +371,16 @@ test("a suspended input_required Run survives owner loss and answering it queues
         sequenceWithinRun: 1,
         createdAt: new Date().toISOString(),
       },
-      checkpoint: { codec: "rowan.agent.execution", version: 1, data: { phase: "work" } },
+      checkpoint: {
+        codec: "rowan.agent.execution",
+        version: 1,
+        mode: "phase",
+        state: {
+          currentPhase: "work",
+          attempt: 1,
+          metrics: { iterations: 1, phaseTransitions: [], compactionCount: 0, retryCount: 0, startedAt: new Date().toISOString(), startedAtMs: 0 },
+        },
+      },
       interactions: [interaction("approval", "Continue?")],
     });
     expect(waiting.state).toBe("input_required");

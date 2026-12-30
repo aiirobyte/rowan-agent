@@ -1,16 +1,26 @@
 import type { ToolCallPhase, Tool, ToolInvocationContext } from "../runtime/contracts";
 import type {
-  LlmContentBlock,
   LlmToolCall,
-  LlmTokenUsage,
-  ModelRef,
   RunInteractionRequest,
   StreamBlock,
   ToolCallOptions,
   ToolResult,
 } from "@rowan-agent/models";
-import type { AgentId, JsonObject, JsonValue, Outcome, RunId, ToolCallId, ToolResultRecord } from "../runtime-events";
-import type { AgentMessage, Skill } from "../protocol/agent";
+import type {
+  AgentId,
+  AssistantContent,
+  AssistantMessage,
+  JsonObject,
+  JsonValue,
+  Message,
+  Outcome,
+  RunId,
+  ToolCallId,
+  ToolMessage,
+  ToolMessageContent,
+  ToolResultRecord,
+} from "../runtime-events";
+import type { Skill } from "../protocol/agent";
 import type { AgentContext } from "./types";
 import { createMessage } from "./messages";
 import { createId, createTimestamp, combineSignals } from "../utils";
@@ -48,6 +58,7 @@ import { buildPhaseDirectiveMessage } from "../harness/context/resource-formatte
 import {
   runInternalModelLoop,
   STOP_PHASE_ID,
+  hasRouteCatalog,
   isAutoInvocablePhase,
 } from "../harness/phases/core-phases";
 
@@ -63,13 +74,13 @@ function resolvePhaseOutput(result: PhaseOutput | void): PhaseOutput {
 }
 
 /** Remove a phase's context message from the conversation by id. */
-function removePhaseMessage(messages: AgentMessage[], msgId: string | undefined): void {
+function removePhaseMessage(messages: Message[], msgId: string | undefined): void {
   if (!msgId) return;
   const idx = messages.findIndex(m => m.id === msgId);
   if (idx !== -1) messages.splice(idx, 1);
 }
 
-function findLatestUserInputMessage(messages: AgentMessage[]): AgentMessage | undefined {
+function findLatestUserInputMessage(messages: Message[]): Extract<Message, { role: "user" }> | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     const kind = message.metadata?.kind;
@@ -83,7 +94,7 @@ function findLatestUserInputMessage(messages: AgentMessage[]): AgentMessage | un
   return undefined;
 }
 
-function moveMessageBefore(messages: AgentMessage[], messageId: string, targetId: string): void {
+function moveMessageBefore(messages: Message[], messageId: string, targetId: string): void {
   const messageIndex = messages.findIndex((message) => message.id === messageId);
   const targetIndex = messages.findIndex((message) => message.id === targetId);
   if (messageIndex === -1 || targetIndex === -1 || messageIndex < targetIndex) return;
@@ -196,8 +207,8 @@ function resolvePhaseTarget(target: string, state: ExecutionState): string {
 function injectPhaseContent(
   phase: Phase,
   output: { instruction?: string; payload?: unknown; results: Array<{ name: string; output?: unknown }> },
-  messages: AgentMessage[],
-  mirror?: AgentMessage[],
+  messages: Message[],
+  mirror?: Message[],
 ): string | undefined {
   try {
     const phaseContent = phase.filePath
@@ -245,7 +256,7 @@ function buildInstanceIds(phases: string[]): string[] {
 // ============================================================================
 
 type LoopResult = {
-  messages: AgentMessage[];
+  messages: Message[];
   outcome: Outcome;
   metrics: import("./types").LoopMetrics;
 };
@@ -272,7 +283,7 @@ async function completeRun(
   outcome: LoopOutcome,
 ): Promise<LoopResult> {
   if (outcome.display) {
-    const messages = createMessageManager(config.context, config.onMessage, config.onMessageDelta);
+    const messages = createMessageManager(config.context, config.execution, config.onMessage, config.onMessageDelta);
     const messageId = messages.start("assistant", outcome.message, { outcomeId: outcome.id });
     await messages.end(messageId);
   }
@@ -297,7 +308,7 @@ function createTerminalOutcome(
   config: AgentConfig,
   phase: Phase,
   output: PhaseOutput,
-  transcript: AgentMessage[],
+  transcript: readonly Message[],
 ): LoopOutcome {
   const outcome = phase.run
     ? createOutcome.phase(output, transcript)
@@ -337,37 +348,43 @@ function buildToolsWithRouting(
   return tools;
 }
 
-function hasRouteCatalog(phases: readonly Pick<Phase, "disableAutoInvocation">[]): boolean {
-  return phases.filter(isAutoInvocablePhase).length >= 2;
-}
-
 function createMessageManager(
   context: AgentContext,
-  onMessage?: (message: AgentMessage) => Promise<void>,
+  identity?: { agentId: string; runId: string },
+  onMessage?: (message: Message) => Promise<void>,
   onMessageDelta?: (event: MessageDeltaNotification) => void,
 ): PhaseMessageManager {
-  const activeMessages = new Map<string, { message: AgentMessage; emitted: boolean }>();
-  const emitStart = (active: { message: AgentMessage; emitted: boolean }) => {
+  const activeMessages = new Map<string, { message: AssistantMessage | ToolMessage; emitted: boolean }>();
+  const agentId = (identity?.agentId ?? "") as AgentId;
+  const runId = (identity?.runId ?? "") as RunId;
+  let nextSequence = context.messages.reduce(
+    (max, message) => Math.max(max, message.sequenceWithinRun + 1),
+    context.messages.length,
+  );
+  const emitStart = (active: { message: AssistantMessage | ToolMessage; emitted: boolean }) => {
     if (active.emitted) return;
     active.emitted = true;
   };
   return {
     visible: () => [...context.messages],
     reserve(role, metadata) {
-      const msg = createMessage(role, role === "assistant" ? "" : [], metadata);
+      const msgIdentity = { agentId, runId, sequenceWithinRun: nextSequence };
+      const msg = role === "assistant"
+        ? createMessage("assistant", "", metadata, msgIdentity)
+        : createMessage("tool", [{ type: "tool_result", toolCallId: "" as ToolCallId, result: { ok: true, content: null } }], metadata, msgIdentity);
       activeMessages.set(msg.id, { message: msg, emitted: false });
       return msg.id;
     },
     start(role, content, metadata) {
       const messageId = this.reserve(role, metadata);
       const active = activeMessages.get(messageId)!;
-      active.message.content = content;
+      (active.message as { content: AssistantContent | ToolMessageContent }).content = content;
       emitStart(active);
       return messageId;
     },
     async update(messageId, delta) {
       const active = activeMessages.get(messageId);
-      if (!active) return;
+      if (!active || active.message.role !== "assistant") return;
       emitStart(active);
       const offset = typeof active.message.content === "string"
         ? active.message.content.length
@@ -375,33 +392,39 @@ function createMessageManager(
           (length, part) => length + (part.type === "text" ? part.text.length : 0),
           0,
         );
-      active.message.content = typeof active.message.content === "string"
-        ? active.message.content + delta
-        : [...active.message.content, { type: "text", text: delta }];
+      active.message = {
+        ...active.message,
+        content: typeof active.message.content === "string"
+          ? active.message.content + delta
+          : [...active.message.content, { type: "text" as const, text: delta }],
+      };
       onMessageDelta?.({ messageId, offset, text: delta });
     },
     replaceContent(messageId, content) {
       const active = activeMessages.get(messageId);
-      if (!active) return;
-      active.message.content = content;
+      if (!active || active.message.role !== "assistant") return;
+      active.message = { ...active.message, content };
     },
     async end(messageId, meta?: { model?: import("@rowan-agent/models").ModelRef; usage?: import("@rowan-agent/models").LlmTokenUsage }) {
       const active = activeMessages.get(messageId);
       if (!active) return;
-      if (meta?.model) {
-        active.message.model = meta.model;
+      let finalized = active.message;
+      if (finalized.role === "assistant" && (meta?.model || meta?.usage)) {
+        finalized = {
+          ...finalized,
+          ...(meta?.model ? { model: meta.model } : {}),
+          ...(meta?.usage ? { usage: meta.usage } : {}),
+        };
       }
-      if (meta?.usage) {
-        active.message.usage = meta.usage;
-      }
-      if (!active.emitted && (active.message.content === "" || active.message.content.length === 0)) {
+      if (!active.emitted && (finalized.content === "" || finalized.content.length === 0)) {
         activeMessages.delete(messageId);
         return;
       }
       emitStart(active);
       activeMessages.delete(messageId);
-      context.messages.push(active.message);
-      await onMessage?.(active.message);
+      finalized = { ...finalized, sequenceWithinRun: nextSequence++ };
+      context.messages.push(finalized);
+      await onMessage?.(finalized);
     },
     discard(messageId) {
       activeMessages.delete(messageId);
@@ -416,13 +439,15 @@ function createToolExecutionManager(): PhaseToolExecutionManager {
   };
 }
 
-function createToolResultContent(result: ToolResultRecord): LlmContentBlock[] {
+function createToolResultContent(result: ToolResultRecord): ToolMessageContent {
   return [
     {
       type: "tool_result",
-      toolUseId: result.toolCallId,
-      content: typeof result.content === "string" ? result.content : JSON.stringify(result),
-      isError: !result.ok,
+      toolCallId: result.toolCallId,
+      providerToolCallId: result.toolCallId,
+      result: result.ok
+        ? { ok: true, content: JSON.stringify(result) }
+        : { ok: false, content: JSON.stringify(result), error: result.error ?? "Tool execution failed." },
     },
   ];
 }
@@ -434,7 +459,7 @@ function createRouteToolResultContent(
     completedPhases?: readonly string[];
     phaseTransitions?: readonly { from: string; to: string }[];
   },
-): LlmContentBlock[] {
+): ToolMessageContent {
   const result: Record<string, unknown> = error
     ? { ok: false, error }
     : { ok: true };
@@ -450,9 +475,11 @@ function createRouteToolResultContent(
   return [
     {
       type: "tool_result",
-      toolUseId: toolCall.id,
-      content: JSON.stringify(result),
-      ...(error ? { isError: true } : {}),
+      toolCallId: toolCall.id as ToolCallId,
+      providerToolCallId: toolCall.id,
+      result: error
+        ? { ok: false, content: JSON.stringify(result), error }
+        : { ok: true, content: JSON.stringify(result) },
     },
   ];
 }
@@ -871,7 +898,7 @@ async function runPhaseLoop(
 
     const allTools = buildToolsWithRouting(config.context.tools, availablePhases);
 
-    const messageManager = createMessageManager(config.context, config.onMessage, config.onMessageDelta);
+    const messageManager = createMessageManager(config.context, config.execution, config.onMessage, config.onMessageDelta);
     const toolExecutionManager = createToolExecutionManager();
 
     const execution = createPhaseExecution(config, state, phase, messageManager, toolExecutionManager, registry);
@@ -961,7 +988,10 @@ async function runPhaseLoop(
         phaseContext.messages,
       );
       if (previousPhaseMsgId) {
-        if (lastMessageBeforePhase?.role === "user") {
+        if (
+          lastMessageBeforePhase?.role === "user"
+          || (lastMessageBeforePhase?.role === "interaction" && lastMessageBeforePhase.toolCallId === undefined)
+        ) {
           moveMessageBefore(config.context.messages, previousPhaseMsgId, lastMessageBeforePhase.id);
           moveMessageBefore(phaseContext.messages, previousPhaseMsgId, lastMessageBeforePhase.id);
         } else if (latestUserInputMessage) {
@@ -1625,8 +1655,8 @@ function createPhaseExecution(
 // ============================================================================
 
 /** The Phase's final assistant message when it is a plain, user-visible reply. */
-function parallelPhaseReply(produced: readonly AgentMessage[]): AgentMessage | undefined {
-  const last = [...produced].reverse().find((message) => message.role === "assistant");
+function parallelPhaseReply(produced: readonly Message[]): AssistantMessage | undefined {
+  const last = [...produced].reverse().find((message): message is AssistantMessage => message.role === "assistant");
   if (!last) return undefined;
   if (typeof last.content === "string") return last.content.trim() ? last : undefined;
   // A message that requested Tools is already committed with its Tool Calls.
@@ -1648,7 +1678,7 @@ async function executeParallelPhase(
   phase: Phase,
   payload: unknown,
   instruction: string | undefined,
-  context: AgentMessage[],
+  context: Message[],
   availablePhases: Pick<Phase, 'name' | 'description' | 'tools' | 'skills' | 'input' | 'isolated' | 'disableAutoInvocation' | 'promptGuidelines'>[],
   instanceId: string,
   groupId: string,
@@ -1696,7 +1726,7 @@ async function executeParallelPhase(
     },
   };
 
-  const messageManager = createMessageManager({ messages } as AgentContext, config.onMessage, config.onMessageDelta);
+  const messageManager = createMessageManager({ messages } as AgentContext, config.execution, config.onMessage, config.onMessageDelta);
 
   // Inject phase content for both isolated and forked phases using the same
   // user-context representation as the serial path.
@@ -1786,6 +1816,60 @@ async function waitForBackgroundTasks(
   }
   backgroundTasks.clear();
   return successful;
+}
+
+export async function startSingleLoop(
+  config: AgentConfig,
+  state: ExecutionState,
+): Promise<LoopResult> {
+  const abortResult = LoopGuard.checkAbort(config.signal);
+  if (abortResult.stopReason !== "none") {
+    return completeRun(config, state, createOutcome.aborted());
+  }
+  state.currentPhase = ENTRY_LOOP_PHASE_ID;
+  state.attempt = 1;
+  state.metrics.iterations += 1;
+  const entryLoop = createEntryLoopPhase();
+  const tools = config.context.tools.filter((tool) => tool.name !== PhaseRouteTool);
+  const messageManager = createMessageManager(config.context, config.execution, config.onMessage, config.onMessageDelta);
+  const toolExecutionManager = createToolExecutionManager();
+  const emptyRegistry: PhaseRegistry = { phases: new Map(), entryPhaseId: null };
+  const execution = createPhaseExecution(config, state, entryLoop, messageManager, toolExecutionManager, emptyRegistry);
+  const phaseContext: PhaseContext = {
+    systemPrompt: config.context.systemPrompt,
+    messages: messageManager.visible(),
+    tools,
+    skills: [...config.context.skills],
+    ...(config.context.prefix
+      ? {
+          prompt: {
+            tools: config.context.prefix.tools.filter((tool) => tool.name !== PhaseRouteTool),
+            skills: [...config.context.prefix.skills],
+          },
+        }
+      : {}),
+    invocation: {
+      mode: "serial",
+      instanceId: ENTRY_LOOP_PHASE_ID,
+    },
+    execution: config.execution,
+    state: {
+      current: ENTRY_LOOP_PHASE_ID,
+      available: [],
+      iterations: state.metrics.iterations,
+    },
+  };
+  const output = await executePhaseWithModel({
+    phase: entryLoop,
+    config,
+    state,
+    execution,
+    messageManager,
+    registry: emptyRegistry,
+    context: phaseContext,
+    routing: false,
+  });
+  return completeRun(config, state, createTerminalOutcome(config, entryLoop, output, config.context.messages));
 }
 
 export { withRetry, DEFAULT_MAX_RETRIES, DEFAULT_RETRY_DELAY_MS };

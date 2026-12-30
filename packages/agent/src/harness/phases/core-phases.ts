@@ -17,6 +17,16 @@ export function isAutoInvocablePhase(
   return phase.disableAutoInvocation !== true;
 }
 
+export function hasRouteCatalog(
+  phases: Iterable<Pick<Phase, "disableAutoInvocation">>,
+): boolean {
+  let count = 0;
+  for (const phase of phases) {
+    if (isAutoInvocablePhase(phase) && ++count >= 2) return true;
+  }
+  return false;
+}
+
 export function createDefaultPhase(): Phase {
   return {
     name: DEFAULT_PHASE_ID,
@@ -92,9 +102,10 @@ export async function runInternalModelLoop(
     });
     const toolUseParts = normalizedCalls.map((call) => ({
       type: "tool_use" as const,
-      id: call.id,
+      toolCallId: call.id as ToolCallId,
+      providerToolCallId: call.id,
       name: call.name,
-      input: call.arguments,
+      input: (call.arguments ?? null) as import("../../runtime-events").JsonValue,
       ...(call.signature ? { signature: call.signature } : {}),
     }));
     const assistantContent = result.contentBlocks.length > 0
@@ -140,9 +151,11 @@ export async function runInternalModelLoop(
     for (const toolResult of toolResults) {
       working.messages.push(createMessage("tool", [{
         type: "tool_result",
-        toolUseId: toolResult.toolCallId,
-        content: JSON.stringify(toolResult),
-        isError: !toolResult.ok,
+        toolCallId: toolResult.toolCallId,
+        providerToolCallId: toolResult.toolCallId,
+        result: toolResult.ok
+          ? { ok: true, content: JSON.stringify(toolResult) }
+          : { ok: false, content: JSON.stringify(toolResult), error: toolResult.error ?? "Tool execution failed." },
       }], {
         kind: "phase_tool",
         phase,
