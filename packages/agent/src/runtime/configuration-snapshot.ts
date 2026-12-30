@@ -256,6 +256,37 @@ export function sha256Hex(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
+/**
+ * Derive a portable, JSON-serializable {@link AgentConfiguration} by stripping
+ * machine-local `cwd` and non-serializable `stream` callbacks.
+ */
+export function portableAgentConfiguration(
+  config: AgentConfiguration | ConfigurationSnapshot,
+): AgentConfiguration {
+  if (isConfigurationSnapshot(config)) {
+    const def = config.definition;
+    const inline: Record<string, unknown> = {
+      identity: config.identity,
+      model: config.model,
+      resourceView: config.resourceView,
+      prompt: def.prompt,
+      ...(def.name !== undefined ? { name: def.name } : {}),
+      ...(def.description !== undefined ? { description: def.description } : {}),
+      ...(def.tools !== undefined ? { tools: [...def.tools] } : {}),
+      ...(def.skills !== undefined ? { skills: [...def.skills] } : {}),
+      ...(def.bundledSkills !== undefined ? { bundledSkills: [...def.bundledSkills] } : {}),
+      ...(def.phases !== undefined ? { phases: { entryPhaseId: def.phases.entryPhaseId, phaseIds: [...def.phases.phaseIds] } } : {}),
+      ...(config.contexts.length > 0 ? { contexts: [...config.contexts] } : {}),
+      ...(config.additionalContexts.length > 0 ? { additionalContexts: [...config.additionalContexts] } : {}),
+      ...(config.maxAttempts !== undefined ? { maxAttempts: config.maxAttempts } : {}),
+      ...(config.generation !== undefined ? { generation: config.generation } : {}),
+    };
+    return validateAgentConfiguration(inline as AgentConfiguration);
+  }
+  const { cwd: _cwd, stream: _stream, ...rest } = config;
+  return validateAgentConfiguration(rest as AgentConfiguration);
+}
+
 export function configurationSnapshotDigest(
   config: AgentConfiguration | ConfigurationSnapshot,
 ): string {

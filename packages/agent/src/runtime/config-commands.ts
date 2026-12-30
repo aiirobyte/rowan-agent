@@ -6,7 +6,7 @@ import {
   type AgentConfiguration,
   type ConfigurationSnapshot,
 } from "./configuration-snapshot";
-import type { AgentRecord, ConfigProvider, ConfigResolution, HistorySeed, OwnedStore } from "./contracts";
+import type { AgentRecord, ConfigProvider, ConfigResolution, ContextCompactionRecord, HistorySeed, OwnedStore } from "./contracts";
 import type { AgentId, ConfigToken, JsonObject } from "../runtime-events";
 import { assertAgentConfiguration } from "./contracts";
 import { brandConfigToken, validateConfigResolution } from "./config-provider";
@@ -22,7 +22,7 @@ export class ConfigCommandService {
     private readonly storeOwnsConfigRepository = false,
   ) {}
 
-  async createAgent(input: { config: AgentConfiguration | ConfigurationSnapshot; metadata?: JsonObject; parentAgentId?: AgentId; historySeed?: HistorySeed; idempotencyKey: string; signal?: AbortSignal }): Promise<AgentId> {
+  async createAgent(input: { config: AgentConfiguration | ConfigurationSnapshot; metadata?: JsonObject; parentAgentId?: AgentId; historySeed?: HistorySeed; compaction?: ContextCompactionRecord; idempotencyKey: string; signal?: AbortSignal }): Promise<AgentId> {
     const config = normalizeAgentConfiguration(input.config);
     const operationId = this.operationId("create_agent", input.idempotencyKey);
     if (this.storeOwnsConfigRepository) {
@@ -33,6 +33,7 @@ export class ConfigCommandService {
         ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
         ...(input.parentAgentId === undefined ? {} : { parentAgentId: input.parentAgentId }),
         ...(input.historySeed === undefined ? {} : { historySeed: input.historySeed }),
+        ...(input.compaction === undefined ? {} : { compaction: input.compaction }),
       });
       return created.id;
     }
@@ -55,6 +56,7 @@ export class ConfigCommandService {
       ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
       ...(input.parentAgentId === undefined ? {} : { parentAgentId: input.parentAgentId }),
       ...(input.historySeed === undefined ? {} : { historySeed: input.historySeed }),
+      ...(input.compaction === undefined ? {} : { compaction: input.compaction }),
     });
     return created.id;
   }

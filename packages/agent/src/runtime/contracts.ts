@@ -379,8 +379,26 @@ export type RetentionResult = Readonly<{
   deletedRunIds: readonly RunId[];
   deletedToolCallIds: readonly ToolCallId[];
   deletedEventCount: number;
+  deletedSnapshotCount?: number;
+  deletedBlobCount?: number;
   retentionFloor: EventCursor;
   skipped?: "active_consumers" | "no_eligible_events";
+}>;
+export type WorkingSetAnchor = Readonly<{
+  bindingId: string;
+  generation: number;
+  throughSeq: number;
+}>;
+export type PortableWorkingSet = Readonly<{
+  version: 1;
+  agentId: AgentId;
+  configDigest: string;
+  configuration: AgentConfiguration;
+  compaction?: ContextCompactionRecord;
+  activeMessages: readonly Message[];
+  anchor?: WorkingSetAnchor;
+  workingSetDigest: string;
+  exportedAt: string;
 }>;
 export type AgentSummary = Readonly<{ id: AgentId; metadata?: JsonObject; parentAgentId?: AgentId; currentConfigIdentity?: string; createdAt: string; activatedAt: string; updatedAt: string }>;
 export type RunSummary = Readonly<{ id: RunId; agentId: AgentId; agentSequence: number; state: RunState; metadata?: JsonObject; createdAt: string; updatedAt: string }>;
@@ -464,6 +482,7 @@ export interface OwnedStore {
     configIdentity?: string;
     configOperationId?: string;
     historySeed?: HistorySeed;
+    compaction?: ContextCompactionRecord;
   }): Promise<AgentRecord>;
   updateAgentConfigToken(input: { agentId: AgentId; token: ConfigToken; configIdentity?: string; idempotencyKey: string }): Promise<AgentRecord>;
   deleteAgent(input: AgentDeletionRequest): Promise<void>;
@@ -475,9 +494,11 @@ export interface OwnedStore {
     operationId: string;
     effectDigestConfirmation?: string;
   }): Promise<MessageRevisionResult>;
-  compact(input?: { now?: string; retentionMs?: number }): Promise<RetentionResult>;
+  compact(input?: { now?: string; retentionMs?: number; pruneConsumedEvents?: boolean; pruneOrphanSnapshots?: boolean }): Promise<RetentionResult>;
   contextStatus(agentId: AgentId, contextWindow: number): Promise<ContextStatus>;
   contextMessages(agentId: AgentId, recentTokenBudget?: number): Promise<readonly Message[]>;
+  getContextCompaction?(agentId: AgentId): Promise<ContextCompactionRecord | undefined>;
+  activeMessagesAfterCompaction?(agentId: AgentId): Promise<{ compaction?: ContextCompactionRecord; messages: readonly Message[] }>;
   commitContextCompaction(record: ContextCompactionRecord): Promise<ContextCompactionRecord>;
   createRun(input: { agentId: AgentId; input: UserInput; metadata?: JsonObject; scope?: ScopeRef; cwd?: string; phasePayload?: JsonValue; entryPhases?: readonly EntryPhaseSpec[]; pinnedConfigToken?: ConfigToken; configuration?: ContextConfiguration; idempotencyKey: string }): Promise<RunRecord>;
   claimRun(input: { runId: RunId; expectedRevision: number; executionId?: ExecutionId; messageId?: MessageId; configToken?: ConfigToken; configuration?: ContextConfiguration; additionalContexts?: readonly ContextCandidate[] }): Promise<RunClaim>;
@@ -592,6 +613,8 @@ export interface OwnedStore {
   history(agentId: AgentId): Promise<readonly Message[]>;
   listAgents(): Promise<readonly AgentRecord[]>;
   listRuns(input?: { agentId?: AgentId; states?: readonly RunState[] }): Promise<readonly RunRecord[]>;
+  listAgentsPage?(input?: { after?: AgentListCursor; limit?: number }): Promise<Page<AgentSummary, AgentListCursor>>;
+  listRunsPage?(input?: { agentId?: AgentId; states?: readonly RunState[]; after?: RunListCursor; limit?: number }): Promise<Page<RunSummary, RunListCursor>>;
   listEvents(input?: { after?: EventCursor }): Promise<readonly DurableRunEvent[]>;
   openConsumer(consumerId: string): Promise<ConsumerRegistration>;
   advanceConsumerCheckpoint(input: { consumerId: string; cursor: EventCursor }): Promise<void>;
@@ -669,7 +692,9 @@ export interface AgentRuntime {
     operationId: string;
     effectDigestConfirmation?: string;
   }): Promise<MessageRevisionResult>;
-  compact(input?: { now?: string; retentionMs?: number }): Promise<RetentionResult>;
+  compact(input?: { now?: string; retentionMs?: number; pruneConsumedEvents?: boolean; pruneOrphanSnapshots?: boolean }): Promise<RetentionResult>;
+  exportWorkingSet(agentId: AgentId, options?: { anchor?: WorkingSetAnchor }): Promise<PortableWorkingSet>;
+  hydrateWorkingSet(workingSet: PortableWorkingSet, options?: { idempotencyKey?: string; metadata?: JsonObject; cwd?: string; expectedAnchor?: WorkingSetAnchor; expectedConfigDigest?: string }): Promise<AgentId>;
   run(agentId: AgentId, input: UserInput, options: DurableRunOptions): Promise<AgentRun>;
   run(agentId: AgentId, options: ControlPhaseRunOptions): Promise<AgentRun>;
   run(config: AgentConfiguration | ConfigurationSnapshot, input: UserInput, options?: EphemeralRunOptions): Promise<AgentRun>;

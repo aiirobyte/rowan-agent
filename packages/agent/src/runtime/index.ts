@@ -42,6 +42,8 @@ export type {
   ModelStreamResolver,
   RunSummary,
   RetentionResult,
+  PortableWorkingSet,
+  WorkingSetAnchor,
   OwnerLease,
   RunClaim,
   RunRecord,

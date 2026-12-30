@@ -12,7 +12,7 @@ import type {
 import { canonicalJson } from "./json";
 import { RuntimeError } from "./errors";
 
-type CursorPayload = Readonly<{
+export type CursorPayload = Readonly<{
   store: string;
   collection: "agents" | "runs";
   filter: string;
@@ -121,11 +121,11 @@ function hasMoreRuns(
   return next.length > 0 && Boolean(encodeCursor({ store: storeIncarnation, collection: "runs", filter, key: [last.createdAt, last.id] }));
 }
 
-function encodeCursor(payload: CursorPayload): AgentListCursor & RunListCursor {
+export function encodeCursor(payload: CursorPayload): AgentListCursor & RunListCursor {
   return encodeURIComponent(canonicalJson(payload) as string) as AgentListCursor & RunListCursor;
 }
 
-function decodeCursor(
+export function decodeCursor(
   cursor: AgentListCursor | RunListCursor | undefined,
   store: string,
   collection: CursorPayload["collection"],
@@ -158,11 +158,11 @@ function isCursorPayload(value: unknown): value is CursorPayload {
     && candidate.key.every((part) => typeof part === "string");
 }
 
-function compareKey(left: readonly [string, string], right: readonly [string, string]): number {
+export function compareKey(left: readonly [string, string], right: readonly [string, string]): number {
   return left[0].localeCompare(right[0]) || left[1].localeCompare(right[1]);
 }
 
-function pageLimit(limit: number | undefined): number {
+export function pageLimit(limit: number | undefined): number {
   const value = limit ?? 100;
   if (!Number.isInteger(value) || value < 1 || value > 1_000) throw new TypeError("limit must be an integer from 1 through 1000");
   return value;

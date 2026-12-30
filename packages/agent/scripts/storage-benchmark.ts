@@ -25,6 +25,9 @@ interface BenchmarkResult {
   blobCount: number;
   blobRefCount: number;
   totalDiskBytes: number;
+  preCompactDiskBytes: number;
+  afterCompactDiskBytes: number;
+  workingSetBytes: number;
   peakHeapUsedBytes: number;
   peakRssBytes: number;
   compactPeakRssBytes: number;
@@ -319,11 +322,31 @@ async function runBenchmark(label: string): Promise<BenchmarkResult> {
     const walBytesBeforeCheckpoint = fileSizeBytes(`${dbPath}-wal`);
     const elapsedMs = performance.now() - startMs;
 
+    const measureDiskBytes = (): number => {
+      const db = new Database(dbPath, { readwrite: true });
+      try {
+        db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+      } finally {
+        db.close();
+      }
+      const { sessionJsonlBytes: sj, toolResultsBytes: tr } = archiveSizeBreakdown(join(dir, "context-archives"));
+      return fileSizeBytes(dbPath) + fileSizeBytes(`${dbPath}-wal`) + sj + tr;
+    };
+
+    const preCompactDiskBytes = measureDiskBytes();
+
     const compactStartMs = performance.now();
-    await runtime.compact({ retentionMs: 0 });
+    await runtime.compact({
+      now: new Date(Date.now() + 1_000).toISOString(),
+      retentionMs: 0,
+      pruneConsumedEvents: true,
+      pruneOrphanSnapshots: true,
+    });
     const compactElapsedMs = performance.now() - compactStartMs;
     const compactMem = process.memoryUsage();
     const compactPeakRssBytes = Math.max(peakRssBytes, compactMem.rss);
+    const workingSet = await runtime.exportWorkingSet(agentId);
+    const workingSetBytes = Buffer.byteLength(JSON.stringify(workingSet));
     sampleMemory();
 
     await runtime.close();
@@ -334,6 +357,7 @@ async function runBenchmark(label: string): Promise<BenchmarkResult> {
     let blobRefCount = 0;
     try {
       checkpointDb.run("PRAGMA wal_checkpoint(TRUNCATE)");
+      checkpointDb.run("PRAGMA incremental_vacuum");
       const tables = new Set(
         (checkpointDb.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>)
           .map((r) => r.name),
@@ -356,7 +380,8 @@ async function runBenchmark(label: string): Promise<BenchmarkResult> {
     const sqliteMainBytes = fileSizeBytes(dbPath);
     const walBytes = fileSizeBytes(`${dbPath}-wal`);
     const { sessionJsonlBytes, toolResultsBytes } = archiveSizeBreakdown(join(dir, "context-archives"));
-    const totalDiskBytes = sqliteMainBytes + walBytes + sessionJsonlBytes + toolResultsBytes;
+    const afterCompactDiskBytes = sqliteMainBytes + walBytes + sessionJsonlBytes + toolResultsBytes;
+    const totalDiskBytes = preCompactDiskBytes;
 
     return {
       label,
@@ -371,6 +396,9 @@ async function runBenchmark(label: string): Promise<BenchmarkResult> {
       blobCount,
       blobRefCount,
       totalDiskBytes,
+      preCompactDiskBytes,
+      afterCompactDiskBytes,
+      workingSetBytes,
       peakHeapUsedBytes,
       peakRssBytes,
       compactPeakRssBytes,
@@ -399,7 +427,9 @@ console.log(`| sessionJsonlBytes | ${formatMiB(result.sessionJsonlBytes)} (${res
 console.log(`| toolResultsBytes | ${formatMiB(result.toolResultsBytes)} (${result.toolResultsBytes}) |`);
 console.log(`| blobStoredBytes | ${formatKiB(result.blobStoredBytes)} (${result.blobStoredBytes}) |`);
 console.log(`| blobCount / blobRefCount | ${result.blobCount} / ${result.blobRefCount} |`);
-console.log(`| totalDiskBytes | ${formatMiB(result.totalDiskBytes)} (${result.totalDiskBytes}) |`);
+console.log(`| preCompactDiskBytes | ${formatMiB(result.preCompactDiskBytes)} (${result.preCompactDiskBytes}) |`);
+console.log(`| afterCompactDiskBytes | ${formatMiB(result.afterCompactDiskBytes)} (${result.afterCompactDiskBytes}) |`);
+console.log(`| workingSetBytes | ${formatMiB(result.workingSetBytes)} (${result.workingSetBytes}) |`);
 console.log(`| peakHeapUsedBytes | ${formatMiB(result.peakHeapUsedBytes)} (${result.peakHeapUsedBytes}) |`);
 console.log(`| peakRssBytes | ${formatMiB(result.peakRssBytes)} (${result.peakRssBytes}) |`);
 console.log(`| compactPeakRssBytes | ${formatMiB(result.compactPeakRssBytes)} (${result.compactPeakRssBytes}) |`);

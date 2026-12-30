@@ -31,6 +31,7 @@ import {
   DurableStoreCore,
   estimateMessageTokens,
   hasUserInput,
+  inferRunIdForReceipt,
   isControlMetadata,
   isControlRun,
   isOperationReceiptForRun,
@@ -44,6 +45,7 @@ import {
   userInputMetadata,
   userInputReplyText,
 } from "./store-kernel";
+import { isTerminalRunState } from "./state-machine";
 import type {
   EventDraft,
   IdempotencyReceipt,
@@ -101,6 +103,7 @@ export type InMemoryStoreState = Readonly<{
 }>;
 
 class InMemoryRepository implements StoreRepository {
+  readonly returnsFreshObjects = false;
   readonly storeIncarnation: string;
   readonly configRepository: InMemoryConfigRepository;
   readonly agents = new Map<AgentId, StoredAgent>();
@@ -255,10 +258,6 @@ class InMemoryRepository implements StoreRepository {
       .sort((a, b) => a.sequenceWithinRun - b.sequenceWithinRun);
   }
 
-  listAllMessages(): Message[] {
-    return [...this.messages.values()];
-  }
-
   hasMessage(messageId: MessageId): boolean {
     return this.messages.has(messageId);
   }
@@ -301,10 +300,6 @@ class InMemoryRepository implements StoreRepository {
     return [...this.toolCalls.values()].filter((tc) => tc.agentId === agentId);
   }
 
-  listAllToolCalls(): StoredToolCall[] {
-    return [...this.toolCalls.values()];
-  }
-
   upsertToolCall(toolCall: StoredToolCall): void {
     this.toolCalls.set(toolCall.id, clone(toolCall));
   }
@@ -344,9 +339,115 @@ class InMemoryRepository implements StoreRepository {
     return event;
   }
 
-  listEvents(afterSequence?: number): DurableRunEvent[] {
-    if (afterSequence === undefined) return [...this.events];
-    return this.events.filter((e) => parseEventCursor(e.cursor, this.storeIncarnation) > afterSequence);
+  listEvents(afterSequence?: number, limit?: number): DurableRunEvent[] {
+    const filtered = afterSequence === undefined
+      ? [...this.events]
+      : this.events.filter((e) => parseEventCursor(e.cursor, this.storeIncarnation) > afterSequence);
+    return limit === undefined ? filtered : filtered.slice(0, limit);
+  }
+
+  private collectBlockedRunIds(): Set<RunId> {
+    const blocked = new Set<RunId>();
+    for (const r of this.runs.values()) {
+      if (r.state === "running" || (r.state === "input_required" && r.execution)) blocked.add(r.id);
+    }
+    for (const tc of this.toolCalls.values()) {
+      if (tc.status === "pending" || tc.status === "in_progress" || tc.state === "pending" || tc.state === "in_progress") {
+        blocked.add(tc.runId);
+      }
+    }
+    return blocked;
+  }
+
+  compactEventsBatch(input: {
+    cutoffMs: number;
+    currentFloor: number;
+    consumerFloor: number;
+    pruneConsumedEvents: boolean;
+    batchSize: number;
+  }): { deletedEventCount: number; nextFloor: number; hasMore: boolean } {
+    const blockedRunIds = this.collectBlockedRunIds();
+    let deleteThrough = input.currentFloor - 1;
+    let inspected = 0;
+    let stopped = false;
+    for (const event of this.events) {
+      const seq = parseEventCursor(event.cursor, this.storeIncarnation);
+      if (seq < input.currentFloor) continue;
+      if (inspected >= input.batchSize) break;
+      inspected += 1;
+      if (seq > input.consumerFloor || Date.parse(event.createdAt) > input.cutoffMs || blockedRunIds.has(event.runId)) {
+        stopped = true;
+        break;
+      }
+      const r = this.runs.get(event.runId);
+      if (!r || !isTerminalRunState(r.state) || Date.parse(r.updatedAt) > input.cutoffMs) {
+        stopped = true;
+        break;
+      }
+      if (!input.pruneConsumedEvents && r.invalidatedBy === undefined) {
+        stopped = true;
+        break;
+      }
+      deleteThrough = seq;
+    }
+    let deletedEventCount = 0;
+    let nextFloor = input.currentFloor;
+    if (deleteThrough >= input.currentFloor) {
+      nextFloor = deleteThrough + 1;
+      deletedEventCount = this.deleteEventsThrough(deleteThrough);
+      this.setRetentionFloor(nextFloor);
+      const expired = [...this.consumerCheckpoints.entries()]
+        .filter(([, c]) => parseEventCursor(c, this.storeIncarnation) < nextFloor - 1)
+        .map(([id]) => id);
+      if (expired.length > 0) this.deleteConsumerCheckpoints(expired);
+    }
+    return { deletedEventCount, nextFloor, hasMore: !stopped && inspected === input.batchSize && deletedEventCount > 0 };
+  }
+
+  compactRunsBatch(input: {
+    cutoffMs: number;
+    consumerFloor: number;
+    batchSize: number;
+  }): { deletedRunIds: RunId[]; deletedToolCallIds: ToolCallId[]; hasMore: boolean } {
+    const blockedRunIds = this.collectBlockedRunIds();
+    const activeMessageRunIds = new Set<RunId>();
+    for (const m of this.messages.values()) activeMessageRunIds.add(m.runId);
+    const deletedRunIds: RunId[] = [];
+    for (const r of this.runs.values()) {
+      if (deletedRunIds.length >= input.batchSize) break;
+      if (
+        r.invalidatedBy !== undefined
+        && isTerminalRunState(r.state)
+        && Date.parse(r.updatedAt) <= input.cutoffMs
+        && !activeMessageRunIds.has(r.id)
+        && !blockedRunIds.has(r.id)
+        && this.events.every((e) => e.runId !== r.id || (parseEventCursor(e.cursor, this.storeIncarnation) <= input.consumerFloor && Date.parse(e.createdAt) <= input.cutoffMs))
+      ) {
+        deletedRunIds.push(r.id);
+      }
+    }
+    const deletedRunSet = new Set(deletedRunIds);
+    const deletedToolCallIds: ToolCallId[] = [];
+    for (const tc of this.toolCalls.values()) {
+      if (deletedRunSet.has(tc.runId)) deletedToolCallIds.push(tc.id);
+    }
+    if (deletedRunIds.length > 0) {
+      this.deleteToolCallsForRuns(deletedRunIds);
+      this.deleteRuns(deletedRunIds);
+      for (const [key, receipt] of this.operationReceipts.entries()) {
+        const inferred = inferRunIdForReceipt(key, receipt.payload, (id) => deletedRunSet.has(id));
+        if (inferred && deletedRunSet.has(inferred)) this.operationReceipts.delete(key);
+      }
+    }
+    return { deletedRunIds, deletedToolCallIds, hasMore: deletedRunIds.length === input.batchSize };
+  }
+
+  compactOrphansBatch(_input: {
+    cutoffIso: string;
+    pruneOrphanSnapshots: boolean;
+    batchSize: number;
+  }): { deletedSnapshotCount: number; deletedBlobCount: number; hasMore: boolean } {
+    return { deletedSnapshotCount: 0, deletedBlobCount: 0, hasMore: false };
   }
 
   lastEventCursorForRun(runId: RunId): EventCursor | undefined {

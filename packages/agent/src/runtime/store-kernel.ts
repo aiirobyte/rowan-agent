@@ -13,13 +13,14 @@ import type {
 } from "../runtime-events";
 import { assertEntryPhases, assertToolExecutionResult, isAssistantMessage, normalizeUserInput } from "./contracts";
 import type {
-  AgentDeletionRequest, AgentId, AgentRecord, ConfigPutResult, ConfigResolution, ConfigToken,
+  AgentDeletionRequest, AgentId, AgentListCursor, AgentRecord, AgentSummary, ConfigPutResult, ConfigResolution, ConfigToken,
   ConsumerRegistration, ContextCandidate, ContextCompactionRecord, ContextStatus, DurableStore,
   EntryPhaseSpec, ExecutionCheckpoint, ExecutionId, ExecutionToken, HistorySeed, InteractionRaise,
-  MessageId, MessageRevisionResult, Outcome, OwnedStore, OwnerLease, OwnerToken, RetentionResult,
-  RunClaim, RunId, RunRecord, RunSnapshot, RunState, ToolBatchCommit, ToolCallId,
+  MessageId, MessageRevisionResult, Outcome, OwnedStore, OwnerLease, OwnerToken, Page, RetentionResult,
+  RunClaim, RunId, RunListCursor, RunRecord, RunSnapshot, RunState, RunSummary, ToolBatchCommit, ToolCallId,
   ToolCallReservation, ToolCallSnapshot, ToolCommit, UserInput,
 } from "./contracts";
+import { pageAgents, pageRuns } from "./read-models";
 import type { AgentConfiguration, ConfigurationSnapshot } from "./configuration-snapshot";
 import { configurationSnapshotDigest } from "./configuration-snapshot";
 import { RuntimeError } from "./errors";
@@ -50,6 +51,8 @@ export type EventDraft =
   | { kind: "phase_entered"; runId: RunId; runRevision: number; executionId: ExecutionId; phaseId: string; visit: number };
 
 export interface StoreRepository {
+  /** True when reads return freshly parsed objects that callers may safely return without `structuredClone()`. */
+  readonly returnsFreshObjects?: boolean;
   withWrite<T>(fn: () => T): T;
   withRead<T>(fn: () => T): T;
   incarnation(): string;
@@ -60,17 +63,19 @@ export interface StoreRepository {
   getAgent(agentId: AgentId): StoredAgent | undefined;
   getAgentSequence(agentId: AgentId): number;
   listAgents(): StoredAgent[];
+  listAgentsPage?(input: { after?: AgentListCursor; limit?: number }): Page<AgentSummary, AgentListCursor>;
   upsertAgent(agent: StoredAgent, nextSequence: number): void;
   deleteAgent(agentId: AgentId): void;
   getRun(runId: RunId): StoredRun | undefined;
   listRuns(filter?: { agentId?: AgentId; states?: readonly RunState[] }): StoredRun[];
+  listRunsPage?(input: { agentId?: AgentId; states?: readonly RunState[]; after?: RunListCursor; limit?: number }): Page<RunSummary, RunListCursor>;
   findWaitingRun(agentId: AgentId): StoredRun | undefined;
   upsertRun(run: StoredRun): void;
   deleteRuns(runIds: readonly RunId[]): void;
   deleteRunsForAgent(agentId: AgentId): void;
   listMessagesForRun(runId: RunId): Message[];
   listMessagesForAgent(agentId: AgentId): Message[];
-  listAllMessages(): Message[];
+  listMessagesForAgentAfterCompaction?(agentId: AgentId, coveredThroughMessageId: MessageId): { coveredMessage?: Message; messages: Message[] } | undefined;
   hasMessage(messageId: MessageId): boolean;
   getMessage(messageId: MessageId): Message | undefined;
   nextMessageSequence(runId: RunId): number;
@@ -80,16 +85,32 @@ export interface StoreRepository {
   getToolCall(toolCallId: ToolCallId): StoredToolCall | undefined;
   listToolCallsForRun(runId: RunId): StoredToolCall[];
   listToolCallsForAgent(agentId: AgentId): StoredToolCall[];
-  listAllToolCalls(): StoredToolCall[];
   upsertToolCall(toolCall: StoredToolCall): void;
   deleteToolCallsForRuns(runIds: readonly RunId[]): void;
   deleteToolCallsForAgent(agentId: AgentId): void;
   eventSequence(): number;
   appendEvent(run: Pick<RunRecord, "agentId" | "id" | "metadata">, runRevision: number, draft: EventDraft): DurableRunEvent;
-  listEvents(afterSequence?: number): DurableRunEvent[];
+  listEvents(afterSequence?: number, limit?: number): DurableRunEvent[];
   lastEventCursorForRun(runId: RunId): EventCursor | undefined;
   deleteEventsThrough(sequence: number): number;
   deleteEventsForAgent(agentId: AgentId): void;
+  compactEventsBatch(input: {
+    cutoffMs: number;
+    currentFloor: number;
+    consumerFloor: number;
+    pruneConsumedEvents: boolean;
+    batchSize: number;
+  }): { deletedEventCount: number; nextFloor: number; hasMore: boolean };
+  compactRunsBatch(input: {
+    cutoffMs: number;
+    consumerFloor: number;
+    batchSize: number;
+  }): { deletedRunIds: RunId[]; deletedToolCallIds: ToolCallId[]; hasMore: boolean };
+  compactOrphansBatch(input: {
+    cutoffIso: string;
+    pruneOrphanSnapshots: boolean;
+    batchSize: number;
+  }): { deletedSnapshotCount: number; deletedBlobCount: number; hasMore: boolean };
   listConsumerCheckpoints(): [string, EventCursor][];
   getConsumerCheckpoint(consumerId: string): EventCursor | undefined;
   upsertConsumerCheckpoint(consumerId: string, cursor: EventCursor): void;
@@ -116,7 +137,7 @@ export interface StoreRepository {
   afterCompact?(): void;
 }
 
-const RETENTION_BLOCKING_TOOL_STATES: readonly string[] = ["pending", "in_progress"];
+const COMPACT_BATCH_SIZE = 1_000;
 const TERMINAL_RECEIPT_PREFIXES = new Set([
   "queued_failure", "phase_entered", "input_required", "interaction_raise", "interaction_answer", "outcome", "cancel",
 ]);
@@ -473,6 +494,10 @@ export class DurableStoreCore implements DurableStore {
     private readonly checkOpen?: () => void,
   ) {}
 
+  private readClone<T>(value: T): T {
+    return this.repo.returnsFreshObjects ? value : clone(value);
+  }
+
   async openOwner(input: { ownerId: string; leaseMs: number }): Promise<OwnedStore> {
     this.checkOpen?.();
     assertOwnerId(input.ownerId);
@@ -781,6 +806,7 @@ export class DurableStoreCore implements DurableStore {
         ...(configDigest === undefined ? {} : { configDigest }),
         ...(input.configToken === undefined ? {} : { configToken: input.configToken }),
         ...(input.historySeed === undefined ? {} : { historySeed: input.historySeed }),
+        ...(input.compaction === undefined ? {} : { compaction: input.compaction }),
       } as never);
       const replay = this.replayIdempotency(scope, payload);
       if (replay !== undefined) return replay as AgentRecord;
@@ -805,6 +831,12 @@ export class DurableStoreCore implements DurableStore {
       };
       this.repo.upsertAgent(agent, 0);
       if (input.historySeed?.length) this.repo.putHistorySeed(agent.id, materializeHistorySeed(agent.id, input.historySeed));
+      if (input.compaction !== undefined) {
+        if (input.compaction.id.trim().length === 0 || input.compaction.summary.trim().length === 0) {
+          throw new TypeError("context compaction id and summary must be non-empty");
+        }
+        this.repo.upsertContextCompaction({ ...clone(input.compaction), agentId: agent.id });
+      }
       this.writeIdempotency(scope, payload, agent);
       this.repo.ensureAgentArchive?.(agent.id);
       return clone(agent);
@@ -876,15 +908,63 @@ export class DurableStoreCore implements DurableStore {
     });
   }
 
+  getContextCompaction(lease: OwnerLease, agentId: AgentId): ContextCompactionRecord | undefined {
+    return this.withRead(lease, () => {
+      this.requireAgent(agentId);
+      const record = this.repo.getContextCompaction(agentId);
+      return record ? this.readClone(record) : undefined;
+    });
+  }
+
+  activeMessagesAfterCompaction(lease: OwnerLease, agentId: AgentId): { compaction?: ContextCompactionRecord; messages: readonly Message[] } {
+    return this.withRead(lease, () => {
+      this.requireAgent(agentId);
+      const record = this.repo.getContextCompaction(agentId);
+      if (!record?.coveredThrough) {
+        return {
+          ...(record ? { compaction: this.readClone(record) } : {}),
+          messages: this.readClone(this.activeHistory(agentId, Number.MAX_SAFE_INTEGER)),
+        };
+      }
+      const bounded = this.repo.listMessagesForAgentAfterCompaction?.(agentId, record.coveredThrough.messageId);
+      if (bounded) {
+        return {
+          compaction: this.readClone(record),
+          messages: this.readClone(bounded.messages),
+        };
+      }
+      const history = this.activeHistory(agentId, Number.MAX_SAFE_INTEGER);
+      const coveredIdx = history.findIndex((m) => m.id === record.coveredThrough!.messageId);
+      return {
+        compaction: this.readClone(record),
+        messages: this.readClone(coveredIdx >= 0 ? history.slice(coveredIdx + 1) : history),
+      };
+    });
+  }
+
   contextMessages(lease: OwnerLease, agentId: AgentId, recentTokenBudget = 20_000): readonly Message[] {
     return this.withRead(lease, () => {
       if (!Number.isFinite(recentTokenBudget) || recentTokenBudget <= 0) throw new TypeError("recentTokenBudget must be a positive finite number");
       this.requireAgent(agentId);
-      const history = this.activeHistory(agentId, Number.MAX_SAFE_INTEGER);
       const record = this.repo.getContextCompaction(agentId);
-      if (!record) return clone(history);
-      const coveredIdx = record.coveredThrough ? history.findIndex((m) => m.id === record.coveredThrough!.messageId) : -1;
-      const suffix = coveredIdx >= 0 ? history.slice(coveredIdx + 1) : history;
+      if (!record) return this.readClone(this.activeHistory(agentId, Number.MAX_SAFE_INTEGER));
+      let suffix: readonly Message[];
+      let covered: Message | undefined;
+      let fallbackLastRunId: RunId | undefined;
+      const bounded = record.coveredThrough
+        ? this.repo.listMessagesForAgentAfterCompaction?.(agentId, record.coveredThrough.messageId)
+        : undefined;
+      if (bounded) {
+        suffix = bounded.messages;
+        covered = bounded.coveredMessage;
+        fallbackLastRunId = suffix.at(-1)?.runId;
+      } else {
+        const history = this.activeHistory(agentId, Number.MAX_SAFE_INTEGER);
+        const coveredIdx = record.coveredThrough ? history.findIndex((m) => m.id === record.coveredThrough!.messageId) : -1;
+        suffix = coveredIdx >= 0 ? history.slice(coveredIdx + 1) : history;
+        covered = record.coveredThrough ? history.find((m) => m.id === record.coveredThrough!.messageId) : undefined;
+        fallbackLastRunId = history.at(-1)?.runId;
+      }
       const recent: Message[] = [];
       let tokens = 0;
       for (let i = suffix.length - 1; i >= 0; i -= 1) {
@@ -894,16 +974,15 @@ export class DurableStoreCore implements DurableStore {
         recent.unshift(msg);
         tokens += msgTokens;
       }
-      const covered = record.coveredThrough ? history.find((m) => m.id === record.coveredThrough!.messageId) : undefined;
       const summary: Message = {
         id: `context-summary:${record.id}` as MessageId, agentId,
-        runId: (covered?.runId ?? history.at(-1)?.runId ?? `context:${agentId}`) as RunId,
+        runId: (covered?.runId ?? fallbackLastRunId ?? `context:${agentId}`) as RunId,
         role: "assistant", content: `[Context summary]\n\n${record.summary}`,
         sequenceWithinRun: covered?.sequenceWithinRun ?? 0, createdAt: record.createdAt,
         metadata: { kind: "context_summary", compactionId: record.id },
         ...(record.configuration === undefined ? {} : { configuration: { ...record.configuration, prefix: true as const } }),
       };
-      return clone([summary, ...recent]);
+      return this.readClone([summary, ...recent]);
     });
   }
 
@@ -1563,22 +1642,36 @@ export class DurableStoreCore implements DurableStore {
   }
 
   runMessages(lease: OwnerLease, runId: RunId): readonly Message[] {
-    return this.withRead(lease, () => { this.requireRun(runId); return clone(this.repo.listMessagesForRun(runId)); });
+    return this.withRead(lease, () => { this.requireRun(runId); return this.readClone(this.repo.listMessagesForRun(runId)); });
   }
 
   history(lease: OwnerLease, agentId: AgentId): readonly Message[] {
-    return this.withRead(lease, () => { this.requireAgent(agentId); return clone(this.activeHistory(agentId, Number.MAX_SAFE_INTEGER)); });
+    return this.withRead(lease, () => { this.requireAgent(agentId); return this.readClone(this.activeHistory(agentId, Number.MAX_SAFE_INTEGER)); });
   }
 
-  listAgents(lease: OwnerLease): readonly AgentRecord[] { return this.withRead(lease, () => clone(this.repo.listAgents())); }
+  listAgents(lease: OwnerLease): readonly AgentRecord[] { return this.withRead(lease, () => this.readClone(this.repo.listAgents())); }
   listRuns(lease: OwnerLease, input: { agentId?: AgentId; states?: readonly RunState[] } = {}): readonly RunRecord[] {
-    return this.withRead(lease, () => clone(this.repo.listRuns(input)));
+    return this.withRead(lease, () => this.readClone(this.repo.listRuns(input)));
   }
 
-  listEvents(lease: OwnerLease, input: { after?: EventCursor } = {}): readonly DurableRunEvent[] {
+  listAgentsPage(lease: OwnerLease, input: { after?: AgentListCursor; limit?: number } = {}): Page<AgentSummary, AgentListCursor> {
+    return this.withRead(lease, () => {
+      if (this.repo.listAgentsPage) return this.readClone(this.repo.listAgentsPage(input));
+      return pageAgents(this.repo.listAgents(), { ...input, storeIncarnation: this.repo.incarnation() });
+    });
+  }
+
+  listRunsPage(lease: OwnerLease, input: { agentId?: AgentId; states?: readonly RunState[]; after?: RunListCursor; limit?: number } = {}): Page<RunSummary, RunListCursor> {
+    return this.withRead(lease, () => {
+      if (this.repo.listRunsPage) return this.readClone(this.repo.listRunsPage(input));
+      return pageRuns(this.repo.listRuns(input), { ...input, storeIncarnation: this.repo.incarnation() });
+    });
+  }
+
+  listEvents(lease: OwnerLease, input: { after?: EventCursor; limit?: number } = {}): readonly DurableRunEvent[] {
     return this.withRead(lease, () => {
       const after = input.after ? this.assertEventCursor(input.after) : this.repo.retentionFloor() - 1;
-      return clone(this.repo.listEvents(after));
+      return this.readClone(this.repo.listEvents(after, input.limit));
     });
   }
 
@@ -1599,74 +1692,87 @@ export class DurableStoreCore implements DurableStore {
     });
   }
 
-  compact(lease: OwnerLease, input: { now?: string; retentionMs?: number } = {}): RetentionResult {
-    const result = this.withWrite(lease, () => {
-      const retentionMs = input.retentionMs ?? 7 * 24 * 60 * 60 * 1000;
-      if (!Number.isFinite(retentionMs) || retentionMs < 0) throw new TypeError("retentionMs must be a non-negative finite number");
-      const now = input.now === undefined ? Date.now() : Date.parse(input.now);
-      if (!Number.isFinite(now)) throw new TypeError("now must be an ISO timestamp");
+  compact(
+    lease: OwnerLease,
+    input: { now?: string; retentionMs?: number; pruneConsumedEvents?: boolean; pruneOrphanSnapshots?: boolean } = {},
+  ): RetentionResult {
+    const retentionMs = input.retentionMs ?? 7 * 24 * 60 * 60 * 1000;
+    if (!Number.isFinite(retentionMs) || retentionMs < 0) throw new TypeError("retentionMs must be a non-negative finite number");
+    const now = input.now === undefined ? Date.now() : Date.parse(input.now);
+    if (!Number.isFinite(now)) throw new TypeError("now must be an ISO timestamp");
+    const cutoffMs = now - retentionMs;
+    const cutoffIso = new Date(cutoffMs).toISOString();
+    const pruneConsumedEvents = input.pruneConsumedEvents ?? false;
+    const pruneOrphanSnapshots = input.pruneOrphanSnapshots ?? true;
 
+    const initial = this.withRead(lease, () => {
       const incarnation = this.repo.incarnation();
       const currentFloor = this.repo.retentionFloor();
-      const events = this.repo.listEvents(currentFloor - 1);
-      const runs = this.repo.listRuns();
-      const messages = this.repo.listAllMessages();
-      const toolCalls = this.repo.listAllToolCalls();
       const checkpoints = this.repo.listConsumerCheckpoints();
-
-      const cutoff = now - retentionMs;
       const checkpointSeqs = checkpoints.map(([, c]) => parseEventCursor(c, incarnation));
       const consumerFloor = checkpointSeqs.length > 0 ? Math.min(...checkpointSeqs) : this.repo.eventSequence();
-      const blockedRunIds = new Set<RunId>();
-      for (const r of runs) {
-        if (r.state === "running" || (r.state === "input_required" && r.execution)) blockedRunIds.add(r.id);
-      }
-      for (const tc of toolCalls) {
-        if (RETENTION_BLOCKING_TOOL_STATES.includes(tc.status) || RETENTION_BLOCKING_TOOL_STATES.includes(tc.state ?? "")) blockedRunIds.add(tc.runId);
-      }
-      const runById = new Map(runs.map((r) => [r.id, r]));
-      let deleteThrough = currentFloor - 1;
-      for (const event of events) {
-        const seq = parseEventCursor(event.cursor, incarnation);
-        if (seq < currentFloor) continue;
-        if (seq > consumerFloor || Date.parse(event.createdAt) > cutoff || blockedRunIds.has(event.runId)) break;
-        const r = runById.get(event.runId);
-        if (!r || r.invalidatedBy === undefined || !isTerminalRunState(r.state) || Date.parse(r.updatedAt) > cutoff) break;
-        deleteThrough = seq;
-      }
-
-      let deletedEventCount = 0;
-      let nextFloor = currentFloor;
-      if (deleteThrough >= currentFloor) {
-        nextFloor = deleteThrough + 1;
-        deletedEventCount = this.repo.deleteEventsThrough(deleteThrough);
-        this.repo.setRetentionFloor(nextFloor);
-        const expired = checkpoints.filter(([, c]) => parseEventCursor(c, incarnation) < nextFloor - 1).map(([id]) => id);
-        if (expired.length > 0) this.repo.deleteConsumerCheckpoints(expired);
-      }
-
-      const retainedEvents = deleteThrough >= currentFloor ? events.filter((e) => parseEventCursor(e.cursor, incarnation) > deleteThrough) : events;
-      const activeMessageRunIds = new Set(messages.map((m) => m.runId));
-      const deletedRunIds = runs.filter((r) =>
-        r.invalidatedBy !== undefined && isTerminalRunState(r.state) && Date.parse(r.updatedAt) <= cutoff
-        && !activeMessageRunIds.has(r.id) && !blockedRunIds.has(r.id)
-        && retainedEvents.filter((e) => e.runId === r.id).every((e) => parseEventCursor(e.cursor, incarnation) <= consumerFloor && Date.parse(e.createdAt) <= cutoff),
-      ).map((r) => r.id);
-      const deletedRunSet = new Set(deletedRunIds);
-      const deletedToolCallIds = toolCalls.filter((tc) => deletedRunSet.has(tc.runId)).map((tc) => tc.id);
-      const deletedMessageIds = messages.filter((m) => deletedRunSet.has(m.runId)).map((m) => m.id);
-      if (deletedMessageIds.length > 0) this.repo.deleteMessages(deletedMessageIds);
-      if (deletedRunIds.length > 0) {
-        this.repo.deleteToolCallsForRuns(deletedRunIds);
-        this.repo.deleteRuns(deletedRunIds);
-      }
-      return {
-        deletedRunIds, deletedToolCallIds, deletedEventCount, retentionFloor: `${incarnation}:${nextFloor}` as EventCursor,
-        ...(deletedRunIds.length === 0 && deletedEventCount === 0 ? { skipped: "no_eligible_events" as const } : {}),
-      };
+      return { incarnation, currentFloor, consumerFloor };
     });
-    if (result.deletedEventCount > 0 || result.deletedRunIds.length > 0) this.repo.afterCompact?.();
-    return result;
+
+    let deletedEventCount = 0;
+    let nextFloor = initial.currentFloor;
+    while (true) {
+      const batch = this.withWrite(lease, () =>
+        this.repo.compactEventsBatch({
+          cutoffMs,
+          currentFloor: nextFloor,
+          consumerFloor: initial.consumerFloor,
+          pruneConsumedEvents,
+          batchSize: COMPACT_BATCH_SIZE,
+        }),
+      );
+      deletedEventCount += batch.deletedEventCount;
+      nextFloor = batch.nextFloor;
+      if (!batch.hasMore) break;
+    }
+
+    const deletedRunIds: RunId[] = [];
+    const deletedToolCallIds: ToolCallId[] = [];
+    while (true) {
+      const batch = this.withWrite(lease, () =>
+        this.repo.compactRunsBatch({
+          cutoffMs,
+          consumerFloor: initial.consumerFloor,
+          batchSize: COMPACT_BATCH_SIZE,
+        }),
+      );
+      deletedRunIds.push(...batch.deletedRunIds);
+      deletedToolCallIds.push(...batch.deletedToolCallIds);
+      if (!batch.hasMore) break;
+    }
+
+    let deletedSnapshotCount = 0;
+    let deletedBlobCount = 0;
+    while (true) {
+      const batch = this.withWrite(lease, () =>
+        this.repo.compactOrphansBatch({
+          cutoffIso,
+          pruneOrphanSnapshots,
+          batchSize: COMPACT_BATCH_SIZE,
+        }),
+      );
+      deletedSnapshotCount += batch.deletedSnapshotCount;
+      deletedBlobCount += batch.deletedBlobCount;
+      if (!batch.hasMore) break;
+    }
+
+    const changed = deletedEventCount > 0 || deletedRunIds.length > 0 || deletedSnapshotCount > 0 || deletedBlobCount > 0;
+    if (changed) this.repo.afterCompact?.();
+
+    return {
+      deletedRunIds,
+      deletedToolCallIds,
+      deletedEventCount,
+      ...(deletedSnapshotCount > 0 ? { deletedSnapshotCount } : {}),
+      ...(deletedBlobCount > 0 ? { deletedBlobCount } : {}),
+      retentionFloor: `${initial.incarnation}:${nextFloor}` as EventCursor,
+      ...(!changed ? { skipped: "no_eligible_events" as const } : {}),
+    };
   }
 }
 
@@ -1681,6 +1787,8 @@ class OwnedStoreHandle implements OwnedStore {
   async compact(input?: Parameters<OwnedStore["compact"]>[0]) { return this.core.compact(this.lease, input); }
   async contextStatus(agentId: AgentId, contextWindow: number) { return this.core.contextStatus(this.lease, agentId, contextWindow); }
   async contextMessages(agentId: AgentId, recentTokenBudget?: number) { return this.core.contextMessages(this.lease, agentId, recentTokenBudget); }
+  async getContextCompaction(agentId: AgentId) { return this.core.getContextCompaction(this.lease, agentId); }
+  async activeMessagesAfterCompaction(agentId: AgentId) { return this.core.activeMessagesAfterCompaction(this.lease, agentId); }
   async commitContextCompaction(record: ContextCompactionRecord) { return this.core.commitContextCompaction(this.lease, record); }
   async createRun(input: Parameters<OwnedStore["createRun"]>[0]) { return this.core.createRun(this.lease, input); }
   async claimRun(input: Parameters<OwnedStore["claimRun"]>[0]) { return this.core.claimRun(this.lease, input); }
@@ -1703,7 +1811,9 @@ class OwnedStoreHandle implements OwnedStore {
   async history(agentId: AgentId) { return this.core.history(this.lease, agentId); }
   async listAgents() { return this.core.listAgents(this.lease); }
   async listRuns(input?: Parameters<OwnedStore["listRuns"]>[0]) { return this.core.listRuns(this.lease, input); }
-  async listEvents(input?: Parameters<OwnedStore["listEvents"]>[0]) { return this.core.listEvents(this.lease, input); }
+  async listAgentsPage(input?: { after?: AgentListCursor; limit?: number }) { return this.core.listAgentsPage(this.lease, input); }
+  async listRunsPage(input?: { agentId?: AgentId; states?: readonly RunState[]; after?: RunListCursor; limit?: number }) { return this.core.listRunsPage(this.lease, input); }
+  async listEvents(input?: { after?: EventCursor; limit?: number }) { return this.core.listEvents(this.lease, input); }
   async openConsumer(consumerId: string) { return this.core.openConsumer(this.lease, consumerId); }
   async advanceConsumerCheckpoint(input: Parameters<OwnedStore["advanceConsumerCheckpoint"]>[0]) { this.core.advanceConsumerCheckpoint(this.lease, input); }
   async renewOwner(leaseMs: number) { this.lease = this.core.renewOwner(this.lease, leaseMs); return clone(this.lease); }

@@ -27,6 +27,7 @@ import type {
   MessageRevisionResult,
   OwnedStore,
   Page,
+  PortableWorkingSet,
   RunBoundary,
   RunEvent,
   RunRecord,
@@ -34,14 +35,19 @@ import type {
   RunState,
   RunSummary,
   UserInput,
+  WorkingSetAnchor,
 } from "./contracts";
-import { assertMetadata, assertStartOptions } from "./contracts";
+import { assertMetadata, assertStartOptions, validateAgentConfiguration } from "./contracts";
 import { InMemoryConfigProvider } from "./config-provider";
 import {
+  configurationSnapshotDigest,
+  portableAgentConfiguration,
   resolveConfigurationSnapshot,
+  sha256Hex,
   type AgentConfiguration,
   type ConfigurationSnapshot,
 } from "./configuration-snapshot";
+import { canonicalJson } from "./json";
 import { DelegationCoordinator } from "./delegation";
 import { DurableToolExecutor } from "./durable-tool-executor";
 import { isControlMetadata, isControlRun } from "./durable-store";
@@ -344,9 +350,140 @@ export class AgentRuntime implements AgentRuntimeContract {
     return result;
   }
 
-  async compact(input: { now?: string; retentionMs?: number } = {}) {
+  async compact(input: { now?: string; retentionMs?: number; pruneConsumedEvents?: boolean; pruneOrphanSnapshots?: boolean } = {}) {
     this.assertOpen();
     return this.owned.compact(input);
+  }
+
+  async exportWorkingSet(
+    agentId: AgentId,
+    options: { anchor?: WorkingSetAnchor } = {},
+  ): Promise<PortableWorkingSet> {
+    this.assertOpen();
+    const agent = await this.requireAgent(agentId);
+    if (!agent.currentConfigToken) {
+      throw new RuntimeError("configuration_unavailable", { agentId, retryable: false, reason: "Agent has no active configuration token." });
+    }
+    const resolution = await this.commands.resolve({ agent, token: agent.currentConfigToken });
+    if (resolution.kind !== "available") {
+      throw new RuntimeError("configuration_unavailable", {
+        agentId,
+        retryable: resolution.kind === "deferred",
+        reason: resolution.kind === "unavailable" ? resolution.reason : "Configuration resolution deferred.",
+      });
+    }
+    const configuration = portableAgentConfiguration(resolution.config);
+    const configDigest = configurationSnapshotDigest(configuration);
+    const window = this.owned.activeMessagesAfterCompaction
+      ? await this.owned.activeMessagesAfterCompaction(agentId)
+      : {
+          compaction: await this.owned.getContextCompaction?.(agentId),
+          messages: await this.owned.history(agentId),
+        };
+    const compaction = window.compaction;
+    const activeMessages = window.messages;
+    const anchor = options.anchor;
+    const workingSetDigest = computeWorkingSetDigest({
+      version: 1,
+      agentId,
+      configDigest,
+      configuration,
+      ...(compaction === undefined ? {} : { compaction }),
+      activeMessages,
+      ...(anchor === undefined ? {} : { anchor }),
+    });
+    return {
+      version: 1,
+      agentId,
+      configDigest,
+      configuration,
+      ...(compaction === undefined ? {} : { compaction }),
+      activeMessages,
+      ...(anchor === undefined ? {} : { anchor }),
+      workingSetDigest,
+      exportedAt: new Date().toISOString(),
+    };
+  }
+
+  async hydrateWorkingSet(
+    workingSet: PortableWorkingSet,
+    options: {
+      idempotencyKey?: string;
+      metadata?: JsonObject;
+      cwd?: string;
+      expectedAnchor?: WorkingSetAnchor;
+      expectedConfigDigest?: string;
+    } = {},
+  ): Promise<AgentId> {
+    this.assertOpen();
+    if (!workingSet || workingSet.version !== 1) {
+      throw new RuntimeError("invalid_argument", { argument: "workingSet.version", reason: "Unsupported working set version; expected 1." });
+    }
+    if ("stream" in workingSet.configuration && workingSet.configuration.stream !== undefined) {
+      throw new RuntimeError("invalid_argument", { argument: "workingSet.configuration.stream", reason: "Portable working set configuration must not contain a stream callback." });
+    }
+    if ("cwd" in workingSet.configuration && workingSet.configuration.cwd !== undefined) {
+      throw new RuntimeError("invalid_argument", { argument: "workingSet.configuration.cwd", reason: "Portable working set configuration must not contain a machine-local cwd." });
+    }
+    const validatedConfig = validateAgentConfiguration(workingSet.configuration);
+    const computedConfigDigest = configurationSnapshotDigest(validatedConfig);
+    if (computedConfigDigest !== workingSet.configDigest) {
+      throw new RuntimeError("invalid_argument", {
+        argument: "workingSet.configDigest",
+        reason: `Config digest mismatch: expected ${workingSet.configDigest}, got ${computedConfigDigest}.`,
+      });
+    }
+    const computedWorkingSetDigest = computeWorkingSetDigest({
+      version: workingSet.version,
+      agentId: workingSet.agentId,
+      configDigest: workingSet.configDigest,
+      configuration: workingSet.configuration,
+      ...(workingSet.compaction === undefined ? {} : { compaction: workingSet.compaction }),
+      activeMessages: workingSet.activeMessages,
+      ...(workingSet.anchor === undefined ? {} : { anchor: workingSet.anchor }),
+    });
+    if (computedWorkingSetDigest !== workingSet.workingSetDigest) {
+      throw new RuntimeError("invalid_argument", {
+        argument: "workingSet.workingSetDigest",
+        reason: `Working set digest mismatch: expected ${workingSet.workingSetDigest}, got ${computedWorkingSetDigest}.`,
+      });
+    }
+    if (options.expectedConfigDigest !== undefined && options.expectedConfigDigest !== workingSet.configDigest) {
+      throw new RuntimeError("invalid_argument", {
+        argument: "expectedConfigDigest",
+        reason: `Expected config digest ${options.expectedConfigDigest}, got ${workingSet.configDigest}.`,
+      });
+    }
+    if (options.expectedAnchor !== undefined) {
+      const actual = workingSet.anchor;
+      if (
+        !actual
+        || actual.bindingId !== options.expectedAnchor.bindingId
+        || actual.generation !== options.expectedAnchor.generation
+        || actual.throughSeq !== options.expectedAnchor.throughSeq
+      ) {
+        throw new RuntimeError("invalid_argument", {
+          argument: "expectedAnchor",
+          reason: `Anchor mismatch: expected ${JSON.stringify(options.expectedAnchor)}, got ${JSON.stringify(actual ?? null)}.`,
+        });
+      }
+    }
+    const runtimeConfig: AgentConfiguration = options.cwd === undefined
+      ? workingSet.configuration
+      : { ...workingSet.configuration, cwd: options.cwd };
+    const hydratedCompaction = workingSet.compaction === undefined
+      ? undefined
+      : (() => {
+          const { coveredThrough: _omitCoveredThrough, ...rest } = workingSet.compaction;
+          return rest;
+        })();
+    return this.commands.createAgent({
+      config: runtimeConfig,
+      ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
+      ...(workingSet.activeMessages.length === 0 ? {} : { historySeed: workingSet.activeMessages }),
+      ...(hydratedCompaction === undefined ? {} : { compaction: hydratedCompaction }),
+      idempotencyKey: options.idempotencyKey ?? crypto.randomUUID(),
+    });
   }
 
   private async contextStatus(agentId: AgentId, options: { contextWindow?: number } = {}): Promise<ContextStatus> {
@@ -546,11 +683,13 @@ export class AgentRuntime implements AgentRuntimeContract {
 
   async listAgents(input: { after?: import("../runtime-events").AgentListCursor; limit?: number } = {}): Promise<Page<AgentSummary, import("../runtime-events").AgentListCursor>> {
     this.assertOpen();
+    if (this.owned.listAgentsPage) return this.owned.listAgentsPage(input);
     return pageAgents(await this.owned.listAgents(), { ...input, storeIncarnation: this.storeIncarnation });
   }
 
   async listRuns(input: { agentId?: AgentId; states?: readonly RunState[]; after?: import("../runtime-events").RunListCursor; limit?: number } = {}): Promise<Page<RunSummary, import("../runtime-events").RunListCursor>> {
     this.assertOpen();
+    if (this.owned.listRunsPage) return this.owned.listRunsPage(input);
     return pageRuns(await this.owned.listRuns(input), { ...input, storeIncarnation: this.storeIncarnation });
   }
 
@@ -991,3 +1130,15 @@ function boundaryFromSnapshot(snapshot: RunSnapshot): RunBoundary {
 function delay(ms: number): Promise<void> { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
 function cursorSequence(cursor: EventCursor): number { return Number(String(cursor).split(":").at(-1) ?? 0); }
+
+function computeWorkingSetDigest(payload: {
+  version: 1;
+  agentId: AgentId;
+  configDigest: string;
+  configuration: AgentConfiguration;
+  compaction?: import("./contracts").ContextCompactionRecord;
+  activeMessages: readonly Message[];
+  anchor?: WorkingSetAnchor;
+}): string {
+  return sha256Hex(canonicalJson(payload as never));
+}

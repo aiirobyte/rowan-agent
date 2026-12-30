@@ -67,6 +67,8 @@ export type {
   Outcome,
   OwnerLease,
   OwnerToken,
+  PortableWorkingSet,
+  WorkingSetAnchor,
   RetentionResult,
   RunClaim,
   RunRecord,

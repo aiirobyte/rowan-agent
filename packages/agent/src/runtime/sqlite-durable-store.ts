@@ -3,11 +3,14 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync,
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import type {
-  AgentId, ConfigProvider, ConfigPutResult, ConfigResolution, ConfigToken,
+  AgentId, AgentListCursor, AgentSummary, ConfigProvider, ConfigPutResult, ConfigResolution, ConfigToken,
   ContextCompactionRecord, DurableRunEvent, DurableStore, EventCursor, EventId,
-  JsonObject, Message, MessageId, OwnerLease, OwnerToken, RunId, RunRecord,
-  RunState, ToolCallId, ToolCallSnapshot,
+  JsonObject, Message, MessageId, OwnerLease, OwnerToken, Page, RunId, RunListCursor, RunRecord,
+  RunState, RunSummary, ToolCallId, ToolCallSnapshot,
 } from "./contracts";
+import { decodeCursor, encodeCursor, pageLimit } from "./read-models";
+import { isTerminalRunState } from "./state-machine";
+import { canonicalJson } from "./json";
 import {
   configurationSnapshotDigest, ensureNormalizedConfiguration, hydrateConfigurationSnapshotValue,
   serializeConfigurationSnapshotValue, type AgentConfiguration, type ConfigurationSnapshot,
@@ -22,7 +25,7 @@ import {
   type BlobKind, type BlobPutResult,
 } from "./blob-codec";
 import type { InMemoryStoreState } from "./durable-store";
-import { buildDurableEvent, buildEventBase, DurableStoreCore } from "./store-kernel";
+import { buildDurableEvent, buildEventBase, DurableStoreCore, inferRunIdForReceipt } from "./store-kernel";
 import type {
   EventDraft, IdempotencyReceipt, OwnerState, StoredAgent, StoredRun, StoredToolCall, StoreRepository,
 } from "./store-kernel";
@@ -144,6 +147,7 @@ function boundJsonlTail(existing: string, appendedLines: readonly string[], maxB
 }
 
 class SqliteRepository implements StoreRepository {
+  readonly returnsFreshObjects = true;
   private pendingArchive: SessionArchiveEntry[] | undefined;
   private pendingArchiveDeletes: AgentId[] | undefined;
   private pendingLiveConfigs: LiveConfig[] | undefined;
@@ -364,6 +368,7 @@ class SqliteRepository implements StoreRepository {
   ensureStorage(): void {
     const tables = this.tableNames();
     if (tables.length === 0) {
+      this.database.run("PRAGMA auto_vacuum = INCREMENTAL");
       this.withWrite(() => {
         for (const statement of CANONICAL_SCHEMA_SQL.split(";")) {
           const sql = statement.trim();
@@ -407,7 +412,7 @@ class SqliteRepository implements StoreRepository {
 
   private configure(): void {
     if (this.configured) return;
-    for (const pragma of ["foreign_keys = ON", "busy_timeout = 5000", "journal_mode = WAL", "synchronous = NORMAL"]) {
+    for (const pragma of ["foreign_keys = ON", "busy_timeout = 5000", "auto_vacuum = INCREMENTAL", "journal_mode = WAL", "synchronous = NORMAL"]) {
       this.database.run(`PRAGMA ${pragma}`);
     }
     this.configured = true;
@@ -491,6 +496,47 @@ class SqliteRepository implements StoreRepository {
     return this.all<AgentRow>(`SELECT ${AGENT_COLUMNS} FROM agents ORDER BY created_at ASC, id ASC`).map(agentFromRow);
   }
 
+  listAgentsPage(input: { after?: AgentListCursor; limit?: number }): Page<AgentSummary, AgentListCursor> {
+    const storeIncarnation = this.incarnation();
+    const filter = canonicalJson({ state: "active" } as never);
+    const after = decodeCursor(input.after, storeIncarnation, "agents", filter);
+    const limit = pageLimit(input.limit);
+    const rows = after
+      ? this.all<AgentRow>(
+          `SELECT ${AGENT_COLUMNS} FROM agents
+           WHERE activated_at IS NOT NULL AND (activated_at > ? OR (activated_at = ? AND id > ?))
+           ORDER BY activated_at ASC, id ASC LIMIT ?`,
+          after.key[0], after.key[0], after.key[1], limit + 1,
+        )
+      : this.all<AgentRow>(
+          `SELECT ${AGENT_COLUMNS} FROM agents
+           WHERE activated_at IS NOT NULL
+           ORDER BY activated_at ASC, id ASC LIMIT ?`,
+          limit + 1,
+        );
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const items: AgentSummary[] = pageRows.map((row) => {
+      const record = agentFromRow(row);
+      return {
+        id: record.id,
+        ...(record.metadata === undefined ? {} : { metadata: record.metadata }),
+        ...(record.parentAgentId === undefined ? {} : { parentAgentId: record.parentAgentId }),
+        ...(record.currentConfigIdentity === undefined ? {} : { currentConfigIdentity: record.currentConfigIdentity }),
+        createdAt: record.createdAt,
+        activatedAt: record.activatedAt!,
+        updatedAt: record.updatedAt,
+      };
+    });
+    const last = items.at(-1);
+    return {
+      items,
+      ...(hasMore && last
+        ? { next: encodeCursor({ store: storeIncarnation, collection: "agents", filter, key: [last.activatedAt, last.id] }) }
+        : {}),
+    };
+  }
+
   upsertAgent(agent: StoredAgent, nextSequence: number): void {
     this.run(
       `INSERT INTO agents (${AGENT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -523,6 +569,55 @@ class SqliteRepository implements StoreRepository {
     }
     const where = clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : "";
     return this.allPayloads<StoredRun>(`SELECT payload_json FROM runs${where} ORDER BY agent_sequence ASC, id ASC`, ...params);
+  }
+
+  listRunsPage(input: { agentId?: AgentId; states?: readonly RunState[]; after?: RunListCursor; limit?: number }): Page<RunSummary, RunListCursor> {
+    const storeIncarnation = this.incarnation();
+    const filter = canonicalJson({
+      ...(input.agentId === undefined ? {} : { agentId: input.agentId }),
+      ...(input.states === undefined ? {} : { states: [...input.states].sort() }),
+    } as never);
+    const after = decodeCursor(input.after, storeIncarnation, "runs", filter);
+    const limit = pageLimit(input.limit);
+    const clauses: string[] = [];
+    const params: SqlParam[] = [];
+    if (input.agentId !== undefined) { clauses.push("agent_id = ?"); params.push(input.agentId); }
+    if (input.states) {
+      if (input.states.length === 0) return { items: [] };
+      clauses.push(`state IN (${input.states.map(() => "?").join(", ")})`);
+      params.push(...input.states);
+    }
+    if (after) {
+      clauses.push("(created_at > ? OR (created_at = ? AND id > ?))");
+      params.push(after.key[0], after.key[0], after.key[1]);
+    }
+    const where = clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.all<PayloadRow>(
+      `SELECT payload_json FROM runs${where} ORDER BY created_at ASC, id ASC LIMIT ?`,
+      ...params,
+      limit + 1,
+    );
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const items: RunSummary[] = pageRows.map((row) => {
+      const record = this.decodeValue<StoredRun>(row.payload_json);
+      return {
+        id: record.id,
+        agentId: record.agentId,
+        agentSequence: record.agentSequence,
+        state: record.state,
+        ...(record.metadata === undefined ? {} : { metadata: record.metadata }),
+        createdAt: record.createdAt,
+        updatedAt: record.updatedAt,
+      };
+    });
+    const last = items.at(-1);
+    return {
+      items,
+      ...(hasMore && last
+        ? { next: encodeCursor({ store: storeIncarnation, collection: "runs", filter, key: [last.createdAt, last.id] }) }
+        : {}),
+    };
   }
 
   findWaitingRun(agentId: AgentId): StoredRun | undefined {
@@ -566,7 +661,62 @@ class SqliteRepository implements StoreRepository {
     return this.allPayloads<Message>("SELECT payload_json FROM messages WHERE agent_id = ? ORDER BY sequence_within_run ASC", agentId);
   }
 
-  listAllMessages(): Message[] { return this.allPayloads<Message>("SELECT payload_json FROM messages"); }
+  listMessagesForAgentAfterCompaction(
+    agentId: AgentId,
+    coveredThroughMessageId: MessageId,
+  ): { coveredMessage?: Message; messages: Message[] } | undefined {
+    const normalizeRev = (msg: Message): Message =>
+      msg.role === "interaction" ? msg : { ...msg, messageRevision: msg.messageRevision ?? 0 };
+    const boundary = this.get<{ run_id: string; sequence_within_run: number; payload_json: string; agent_sequence: number }>(
+      `SELECT m.run_id, m.sequence_within_run, m.payload_json, r.agent_sequence
+       FROM messages m
+       JOIN runs r ON r.id = m.run_id
+       WHERE m.id = ? AND m.agent_id = ?`,
+      coveredThroughMessageId,
+      agentId,
+    );
+    if (boundary) {
+      const coveredMessage = normalizeRev(this.decodeValue<Message>(boundary.payload_json));
+      const messages = this.allPayloads<Message>(
+        `SELECT m.payload_json
+         FROM messages m
+         JOIN runs r ON r.id = m.run_id
+         WHERE m.agent_id = ?
+           AND (r.agent_sequence > ? OR (r.agent_sequence = ? AND m.sequence_within_run > ?))
+         ORDER BY r.agent_sequence ASC, m.sequence_within_run ASC`,
+        agentId,
+        boundary.agent_sequence,
+        boundary.agent_sequence,
+        boundary.sequence_within_run,
+      ).map(normalizeRev);
+      return { coveredMessage, messages };
+    }
+    // Check if the compaction boundary points into history_seeds.
+    const seedRows = this.all<{ sequence: number; payload_json: string }>(
+      "SELECT sequence, payload_json FROM history_seeds WHERE agent_id = ? ORDER BY sequence ASC",
+      agentId,
+    );
+    const seedIdx = seedRows.findIndex((row) => {
+      const parsed = this.decodeValue<Message>(row.payload_json);
+      return parsed.id === coveredThroughMessageId;
+    });
+    if (seedIdx >= 0) {
+      const coveredMessage = normalizeRev(this.decodeValue<Message>(seedRows[seedIdx]!.payload_json));
+      const seedSuffix = seedRows.slice(seedIdx + 1).map((row) => normalizeRev(this.decodeValue<Message>(row.payload_json)));
+      const runMessages = this.allPayloads<Message>(
+        `SELECT m.payload_json
+         FROM messages m
+         JOIN runs r ON r.id = m.run_id
+         WHERE m.agent_id = ?
+         ORDER BY r.agent_sequence ASC, m.sequence_within_run ASC`,
+        agentId,
+      ).map(normalizeRev);
+      return { coveredMessage, messages: [...seedSuffix, ...runMessages] };
+    }
+    return undefined;
+  }
+
+  exportMessages(): Message[] { return this.allPayloads<Message>("SELECT payload_json FROM messages"); }
   hasMessage(messageId: MessageId): boolean { return this.get<{ id: string }>("SELECT id FROM messages WHERE id = ?", messageId) !== null; }
   getMessage(messageId: MessageId): Message | undefined { return this.getPayload<Message>("SELECT payload_json FROM messages WHERE id = ?", messageId); }
 
@@ -685,9 +835,12 @@ class SqliteRepository implements StoreRepository {
     return this.allPayloads<StoredToolCall>("SELECT payload_json FROM tool_calls WHERE run_id = ?", runId);
   }
   listToolCallsForAgent(agentId: AgentId): StoredToolCall[] {
-    return this.listAllToolCalls().filter((tc) => tc.agentId === agentId);
+    return this.allPayloads<StoredToolCall>(
+      "SELECT payload_json FROM tool_calls WHERE run_id IN (SELECT id FROM runs WHERE agent_id = ?)",
+      agentId,
+    );
   }
-  listAllToolCalls(): StoredToolCall[] { return this.allPayloads<StoredToolCall>("SELECT payload_json FROM tool_calls"); }
+  exportToolCalls(): StoredToolCall[] { return this.allPayloads<StoredToolCall>("SELECT payload_json FROM tool_calls"); }
 
   upsertToolCall(toolCall: StoredToolCall): void {
     const payloadJson = this.encodeValue("tool_call", toolCall.id, toolCall.agentId ?? "", toolCall, "tool_result");
@@ -745,10 +898,17 @@ class SqliteRepository implements StoreRepository {
     return event;
   }
 
-  listEvents(afterSequence?: number): DurableRunEvent[] {
-    const rows = afterSequence === undefined
-      ? this.all<PayloadRow>("SELECT payload_json FROM run_events ORDER BY sequence ASC")
-      : this.all<PayloadRow>("SELECT payload_json FROM run_events WHERE sequence > ? ORDER BY sequence ASC", afterSequence);
+  listEvents(afterSequence?: number, limit?: number): DurableRunEvent[] {
+    let rows: PayloadRow[];
+    if (afterSequence === undefined && limit === undefined) {
+      rows = this.all<PayloadRow>("SELECT payload_json FROM run_events ORDER BY sequence ASC");
+    } else if (afterSequence === undefined) {
+      rows = this.all<PayloadRow>("SELECT payload_json FROM run_events ORDER BY sequence ASC LIMIT ?", limit!);
+    } else if (limit === undefined) {
+      rows = this.all<PayloadRow>("SELECT payload_json FROM run_events WHERE sequence > ? ORDER BY sequence ASC", afterSequence);
+    } else {
+      rows = this.all<PayloadRow>("SELECT payload_json FROM run_events WHERE sequence > ? ORDER BY sequence ASC LIMIT ?", afterSequence, limit);
+    }
     return this.hydrateEventRows(rows);
   }
 
@@ -763,9 +923,205 @@ class SqliteRepository implements StoreRepository {
   }
 
   deleteEventsThrough(sequence: number): number {
-    const ids = this.all<{ id: string }>("SELECT id FROM run_events WHERE sequence <= ?", sequence);
-    for (const row of ids) this.deleteBlobRefsForOwner("run_event", row.id);
+    const ids = this.all<{ id: string }>("SELECT id FROM run_events WHERE sequence <= ?", sequence).map((row) => row.id);
+    this.deleteBlobRefsForOwners("run_event", ids);
     return this.run("DELETE FROM run_events WHERE sequence <= ?", sequence).changes;
+  }
+
+  private collectBlockedRunIds(): Set<RunId> {
+    const blocked = new Set<RunId>();
+    const activeRuns = this.all<{ id: string; state: string; payload_json: string }>(
+      "SELECT id, state, payload_json FROM runs WHERE state IN ('running', 'input_required')",
+    );
+    for (const row of activeRuns) {
+      if (row.state === "running") {
+        blocked.add(row.id as RunId);
+      } else {
+        const parsed = this.decodeValue<StoredRun>(row.payload_json);
+        if (parsed.execution) blocked.add(row.id as RunId);
+      }
+    }
+    const openTools = this.all<{ run_id: string }>(
+      "SELECT DISTINCT run_id FROM tool_calls WHERE state IN ('pending', 'in_progress')",
+    );
+    for (const row of openTools) blocked.add(row.run_id as RunId);
+    return blocked;
+  }
+
+  compactEventsBatch(input: {
+    cutoffMs: number;
+    currentFloor: number;
+    consumerFloor: number;
+    pruneConsumedEvents: boolean;
+    batchSize: number;
+  }): { deletedEventCount: number; nextFloor: number; hasMore: boolean } {
+    const blockedRunIds = this.collectBlockedRunIds();
+    const rows = this.all<{ sequence: number; id: string; run_id: string; created_at: string }>(
+      "SELECT sequence, id, run_id, created_at FROM run_events WHERE sequence >= ? ORDER BY sequence ASC LIMIT ?",
+      input.currentFloor,
+      input.batchSize,
+    );
+    if (rows.length === 0) return { deletedEventCount: 0, nextFloor: input.currentFloor, hasMore: false };
+
+    const runCache = new Map<string, StoredRun | null>();
+    const getCachedRun = (runId: string): StoredRun | null => {
+      if (runCache.has(runId)) return runCache.get(runId)!;
+      const run = this.getRun(runId as RunId) ?? null;
+      runCache.set(runId, run);
+      return run;
+    };
+
+    let deleteThrough = input.currentFloor - 1;
+    let stopped = false;
+    for (const row of rows) {
+      if (row.sequence > input.consumerFloor || Date.parse(row.created_at) > input.cutoffMs || blockedRunIds.has(row.run_id as RunId)) {
+        stopped = true;
+        break;
+      }
+      const run = getCachedRun(row.run_id);
+      if (!run || !isTerminalRunState(run.state) || Date.parse(run.updatedAt) > input.cutoffMs) {
+        stopped = true;
+        break;
+      }
+      if (!input.pruneConsumedEvents && run.invalidatedBy === undefined) {
+        stopped = true;
+        break;
+      }
+      deleteThrough = row.sequence;
+    }
+
+    let deletedEventCount = 0;
+    let nextFloor = input.currentFloor;
+    if (deleteThrough >= input.currentFloor) {
+      nextFloor = deleteThrough + 1;
+      deletedEventCount = this.deleteEventsThrough(deleteThrough);
+      this.setRetentionFloor(nextFloor);
+      this.run("DELETE FROM consumer_checkpoints WHERE sequence < ?", nextFloor - 1);
+    }
+    return { deletedEventCount, nextFloor, hasMore: !stopped && rows.length === input.batchSize && deletedEventCount > 0 };
+  }
+
+  compactRunsBatch(input: {
+    cutoffMs: number;
+    consumerFloor: number;
+    batchSize: number;
+  }): { deletedRunIds: RunId[]; deletedToolCallIds: ToolCallId[]; hasMore: boolean } {
+    const blockedRunIds = this.collectBlockedRunIds();
+    const cutoffIso = new Date(input.cutoffMs).toISOString();
+    const candidates = this.all<{ id: string; updated_at: string; payload_json: string }>(
+      `SELECT r.id, r.updated_at, r.payload_json
+       FROM runs r
+       WHERE r.state IN ('completed', 'failed', 'cancelled')
+         AND r.updated_at <= ?
+         AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.run_id = r.id)
+         AND NOT EXISTS (
+           SELECT 1 FROM run_events e
+           WHERE e.run_id = r.id AND (e.sequence > ? OR e.created_at > ?)
+         )
+       LIMIT ?`,
+      cutoffIso,
+      input.consumerFloor,
+      cutoffIso,
+      input.batchSize,
+    );
+    const deletedRunIds: RunId[] = [];
+    for (const row of candidates) {
+      if (blockedRunIds.has(row.id as RunId)) continue;
+      if (Date.parse(row.updated_at) > input.cutoffMs) continue;
+      const run = this.decodeValue<StoredRun>(row.payload_json);
+      if (run.invalidatedBy === undefined || !isTerminalRunState(run.state)) continue;
+      deletedRunIds.push(row.id as RunId);
+    }
+    const deletedToolCallIds: ToolCallId[] = [];
+    if (deletedRunIds.length > 0) {
+      const deletedRunSet = new Set(deletedRunIds);
+      const chunkSize = 900;
+      for (let i = 0; i < deletedRunIds.length; i += chunkSize) {
+        const chunk = deletedRunIds.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const tcRows = this.all<{ id: string }>(`SELECT id FROM tool_calls WHERE run_id IN (${placeholders})`, ...chunk);
+        for (const tc of tcRows) deletedToolCallIds.push(tc.id as ToolCallId);
+      }
+      this.deleteToolCallsForRuns(deletedRunIds);
+      this.deleteRuns(deletedRunIds);
+      let lastKey = "";
+      while (true) {
+        const receipts = this.all<{ operation_key: string; payload_json: string }>(
+          "SELECT operation_key, payload_json FROM operation_receipts WHERE operation_key > ? ORDER BY operation_key ASC LIMIT 1000",
+          lastKey,
+        );
+        if (receipts.length === 0) break;
+        for (const r of receipts) {
+          const inferred = inferRunIdForReceipt(r.operation_key, r.payload_json, (id) => deletedRunSet.has(id));
+          if (inferred && deletedRunSet.has(inferred)) this.deleteOperationReceipt(r.operation_key);
+        }
+        lastKey = receipts.at(-1)!.operation_key;
+        if (receipts.length < 1000) break;
+      }
+    }
+    return { deletedRunIds, deletedToolCallIds, hasMore: candidates.length === input.batchSize && deletedRunIds.length > 0 };
+  }
+
+  compactOrphansBatch(input: {
+    cutoffIso: string;
+    pruneOrphanSnapshots: boolean;
+    batchSize: number;
+  }): { deletedSnapshotCount: number; deletedBlobCount: number; hasMore: boolean } {
+    let deletedSnapshotCount = 0;
+    let hasMoreSnapshots = false;
+
+    if (input.pruneOrphanSnapshots) {
+      const referencedTokens = new Set<string>();
+      for (const row of this.all<{ config_token: string }>("SELECT DISTINCT config_token FROM agents WHERE config_token IS NOT NULL")) {
+        referencedTokens.add(row.config_token);
+      }
+      const activeRuns = this.all<PayloadRow>(
+        "SELECT payload_json FROM runs WHERE state IN ('queued', 'running', 'input_required')",
+      );
+      for (const row of activeRuns) {
+        const parsed = this.decodeValue<StoredRun>(row.payload_json);
+        if (parsed.pinnedConfigToken) referencedTokens.add(parsed.pinnedConfigToken);
+      }
+      const candidateSnapshots = this.all<{ token: string }>(
+        "SELECT token FROM config_snapshots WHERE created_at <= ? LIMIT ?",
+        input.cutoffIso,
+        input.batchSize,
+      );
+      const orphanTokens: string[] = [];
+      for (const row of candidateSnapshots) {
+        if (!referencedTokens.has(row.token)) orphanTokens.push(row.token);
+      }
+      if (orphanTokens.length > 0) {
+        this.deleteBlobRefsForOwners("config_snapshot", orphanTokens);
+        const chunkSize = 900;
+        for (let i = 0; i < orphanTokens.length; i += chunkSize) {
+          const chunk = orphanTokens.slice(i, i + chunkSize);
+          const placeholders = chunk.map(() => "?").join(", ");
+          this.run(`DELETE FROM config_operations WHERE token IN (${placeholders})`, ...chunk);
+          deletedSnapshotCount += this.run(`DELETE FROM config_snapshots WHERE token IN (${placeholders})`, ...chunk).changes;
+        }
+        hasMoreSnapshots = candidateSnapshots.length === input.batchSize && deletedSnapshotCount > 0;
+      }
+    }
+
+    const orphanBlobs = this.all<{ hash: string }>(
+      `SELECT b.hash FROM blobs b
+       WHERE NOT EXISTS (SELECT 1 FROM blob_refs r WHERE r.blob_hash = b.hash)
+       LIMIT ?`,
+      input.batchSize,
+    );
+    let deletedBlobCount = 0;
+    if (orphanBlobs.length > 0) {
+      const chunkSize = 900;
+      const hashes = orphanBlobs.map((r) => r.hash);
+      for (let i = 0; i < hashes.length; i += chunkSize) {
+        const chunk = hashes.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => "?").join(", ");
+        deletedBlobCount += this.run(`DELETE FROM blobs WHERE hash IN (${placeholders})`, ...chunk).changes;
+      }
+    }
+    const hasMoreBlobs = orphanBlobs.length === input.batchSize && deletedBlobCount > 0;
+    return { deletedSnapshotCount, deletedBlobCount, hasMore: hasMoreSnapshots || hasMoreBlobs };
   }
   deleteEventsForAgent(agentId: AgentId): void {
     this.deleteBlobRefsForKindAndAgent("run_event", agentId);
@@ -873,7 +1229,14 @@ class SqliteRepository implements StoreRepository {
     const existing = this.get<{ token: string }>(
       "SELECT token FROM config_snapshots WHERE agent_id = ? AND identity = ? AND digest = ?", input.agentId, config.identity, digest,
     );
-    if (existing) return { kind: "stored", token: existing.token as ConfigToken };
+    if (existing) {
+      if (hasNonSerializableStream(config)) {
+        const token = existing.token as ConfigToken;
+        if (this.pendingLiveConfigs) this.pendingLiveConfigs.push({ token, agentId: input.agentId, config });
+        else this.setLiveSnapshot(token, { agentId: input.agentId, config });
+      }
+      return { kind: "stored", token: existing.token as ConfigToken };
+    }
 
     const serializedObject = serializeConfigurationSnapshotValue(config);
     const configByteCheck = JSON.stringify(serializedObject);
@@ -953,8 +1316,8 @@ class SqliteRepository implements StoreRepository {
   }
 
   afterCompact(): void {
-    this.database.run("PRAGMA wal_checkpoint(PASSIVE)");
     this.database.run("PRAGMA incremental_vacuum");
+    this.database.run("PRAGMA wal_checkpoint(PASSIVE)");
   }
 
   private appendSessionArchive(entries: readonly SessionArchiveEntry[]): void {
@@ -1060,8 +1423,8 @@ export class SqliteStore extends DurableStoreCore implements DurableStore {
       incarnation: repo.incarnation(),
       agents,
       runs: repo.listRuns(),
-      messages: repo.listAllMessages(),
-      toolCalls: repo.listAllToolCalls() as unknown as ToolCallSnapshot[],
+      messages: repo.exportMessages(),
+      toolCalls: repo.exportToolCalls() as unknown as ToolCallSnapshot[],
       events: repo.listEvents(),
       idempotency,
       operationReceipts: repo.listOperationReceipts(),

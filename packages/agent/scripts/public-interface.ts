@@ -217,6 +217,8 @@ export const runtimeTypeExports = [
   "ValidatedAgentConfiguration",
   "ResourceView",
   "ResourceViewInput",
+  "PortableWorkingSet",
+  "WorkingSetAnchor",
   "RetentionResult",
   "RunClaim",
   "RunRecord",
