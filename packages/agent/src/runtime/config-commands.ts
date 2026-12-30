@@ -1,4 +1,5 @@
 import {
+  configurationDigestKey,
   configurationSnapshotDigest,
   normalizeAgentConfiguration,
   sha256Hex,
@@ -226,10 +227,6 @@ export class ConfigCommandService {
   private operationId(kind: string, key: string): string {
     return `${this.storeIncarnation}:${kind}:${key}`;
   }
-}
-
-function configurationDigestKey(agentId: AgentId, identity: string, digest: string): string {
-  return `${agentId}\u0000${identity}\u0000${digest}`;
 }
 
 function deterministicAgentId(storeIncarnation: string, idempotencyKey: string): AgentId {

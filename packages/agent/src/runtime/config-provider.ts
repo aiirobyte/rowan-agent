@@ -1,10 +1,10 @@
 import { createId } from "../utils";
 import type { ConfigProvider, ConfigPutResult, ConfigResolution } from "./contracts";
 import {
+  configurationDigestKey,
+  ensureNormalizedConfiguration,
   isConfigurationSnapshot,
-  isNormalizedAgentConfiguration,
   configurationSnapshotDigest,
-  normalizeAgentConfiguration,
   snapshotGenerationOptions,
   type AgentConfiguration,
   type ConfigurationSnapshot,
@@ -44,11 +44,7 @@ export class InMemoryConfigRepository {
     config: AgentConfiguration | ConfigurationSnapshot;
     operationId: string;
   }): ConfigPutResult {
-    const config = isConfigurationSnapshot(input.config)
-      ? input.config
-      : isNormalizedAgentConfiguration(input.config)
-        ? input.config
-        : normalizeAgentConfiguration(input.config);
+    const config = ensureNormalizedConfiguration(input.config);
     assertConfigIdentity(config.identity);
     assertOperationId(input.operationId);
     const digest = configurationSnapshotDigest(config);
@@ -61,7 +57,7 @@ export class InMemoryConfigRepository {
         : { kind: "identity_conflict" };
     }
 
-    const digestKey = configDigestKey(input.agentId, config.identity, digest);
+    const digestKey = configurationDigestKey(input.agentId, config.identity, digest);
     const existingToken = this.digests.get(digestKey);
     if (existingToken) return { kind: "stored", token: existingToken };
 
@@ -84,7 +80,7 @@ export class InMemoryConfigRepository {
     for (const [token, entry] of this.entries) {
       if (entry.agentId !== agentId) continue;
       this.entries.delete(token);
-      this.digests.delete(configDigestKey(entry.agentId, entry.identity, entry.digest));
+      this.digests.delete(configurationDigestKey(entry.agentId, entry.identity, entry.digest));
     }
     for (const [operationId, operation] of this.operations) {
       if (operation.agentId === agentId) this.operations.delete(operationId);
@@ -148,10 +144,6 @@ export class InMemoryConfigProvider implements ConfigProvider {
   }
 }
 
-function configDigestKey(agentId: AgentId, identity: string, digest: string): string {
-  return `${agentId}\u0000${identity}\u0000${digest}`;
-}
-
 export function brandConfigToken(raw: unknown): ConfigToken {
   if (typeof raw !== "string" || raw.length === 0) throw new TypeError("Config Provider returned an invalid Config Token");
   assertUtf8ByteLimit(raw, CONFIG_TOKEN_BYTES, "configToken");
@@ -187,38 +179,39 @@ function snapshotConfig(
   return isConfigurationSnapshot(config) ? snapshotConfigurationSnapshot(config) : snapshotConfiguration(config);
 }
 
-/** Freeze a resolved snapshot in place. It is never rebuilt from a request:
- * rebuilding it from the Definition name alone would drop the rest of the
- * resolved Definition, and a resumed Execution Attempt would then fail. */
+function freezeContexts(contexts: readonly { name: string; value: JsonValue }[]) {
+  return Object.freeze(contexts.map((c) => Object.freeze({ name: c.name, value: snapshotJsonValue(c.value) })));
+}
+
+function freezePhasesSelection(phases: { entryPhaseId: string | null; phaseIds: readonly string[] }) {
+  return Object.freeze({ entryPhaseId: phases.entryPhaseId, phaseIds: Object.freeze([...phases.phaseIds]) });
+}
+
+function freezeSkills(skills: readonly import("../protocol").Skill[]) {
+  return Object.freeze(skills.map((skill) => Object.freeze({ ...skill })));
+}
+
+/** Freeze a resolved snapshot in place so resumed Execution Attempts keep it intact. */
 function snapshotConfigurationSnapshot(snapshot: ConfigurationSnapshot): ConfigurationSnapshot {
-  const definition = snapshotDefinition(snapshot.definition);
   const resources = Object.freeze({
     ...snapshot.resources,
     tools: Object.freeze([...snapshot.resources.tools]),
-    ...(snapshot.resources.coreToolNames
-      ? { coreToolNames: Object.freeze([...snapshot.resources.coreToolNames]) }
-      : {}),
+    ...(snapshot.resources.coreToolNames ? { coreToolNames: Object.freeze([...snapshot.resources.coreToolNames]) } : {}),
     skills: Object.freeze([...snapshot.resources.skills]),
     ...(snapshot.resources.phases ? { phases: snapshotPhaseRegistry(snapshot.resources.phases) } : {}),
     revisions: Object.freeze(Object.fromEntries(
-      Object.entries(snapshot.resources.revisions).map(([kind, revisions]) => [kind, Object.freeze([...(revisions as readonly string[])])]),
+      Object.entries(snapshot.resources.revisions).map(([k, v]) => [k, Object.freeze([...(v as readonly string[])])]),
     )) as Readonly<Record<ResourceKind, readonly string[]>>,
     refs: Object.freeze(Object.fromEntries(
-      Object.entries(snapshot.resources.refs).map(([kind, refs]) => [kind, Object.freeze((refs as readonly ResourceRef[]).map((ref) => Object.freeze({ ...ref })))]),
+      Object.entries(snapshot.resources.refs).map(([k, v]) => [k, Object.freeze((v as readonly ResourceRef[]).map((r) => Object.freeze({ ...r })))]),
     )) as Readonly<Record<ResourceKind, readonly ResourceRef[]>>,
   });
   return Object.freeze({
     ...snapshot,
-    definition,
+    definition: snapshotDefinition(snapshot.definition),
     resources,
-    contexts: Object.freeze(snapshot.contexts.map((context) => Object.freeze({
-      name: context.name,
-      value: snapshotJsonValue(context.value),
-    }))),
-    additionalContexts: Object.freeze(snapshot.additionalContexts.map((context) => Object.freeze({
-      name: context.name,
-      value: snapshotJsonValue(context.value),
-    }))),
+    contexts: freezeContexts(snapshot.contexts),
+    additionalContexts: freezeContexts(snapshot.additionalContexts),
     resourceView: normalizeResourceView(snapshot.resourceView),
     ...(snapshot.generation === undefined ? {} : { generation: snapshotGenerationOptions(snapshot.generation) }),
   }) as ConfigurationSnapshot;
@@ -234,10 +227,8 @@ function snapshotPhase(phase: Phase): Phase {
   return Object.freeze({
     ...phase,
     ...(phase.tools ? { tools: Object.freeze([...phase.tools]) as unknown as Phase["tools"] } : {}),
-    ...(phase.promptGuidelines
-      ? { promptGuidelines: Object.freeze([...phase.promptGuidelines]) as unknown as Phase["promptGuidelines"] }
-      : {}),
-    skills: Object.freeze((phase.skills ?? []).map((skill) => Object.freeze({ ...skill }))),
+    ...(phase.promptGuidelines ? { promptGuidelines: Object.freeze([...phase.promptGuidelines]) as unknown as Phase["promptGuidelines"] } : {}),
+    skills: freezeSkills(phase.skills ?? []),
     ...(phase.input ? { input: Object.freeze({ ...phase.input }) as unknown as Phase["input"] } : {}),
     ...(phase.model ? { model: Object.freeze({ ...phase.model }) as unknown as Phase["model"] } : {}),
     ...(phase.metadata ? { metadata: Object.freeze({ ...phase.metadata }) as unknown as Phase["metadata"] } : {}),
@@ -260,28 +251,11 @@ function snapshotConfiguration(config: NormalizedAgentConfiguration): Normalized
     model: Object.freeze({ ...config.model }),
     ...(config.tools ? { tools: Object.freeze([...config.tools]) } : {}),
     ...(config.skills ? { skills: Object.freeze([...config.skills]) } : {}),
-    ...(config.bundledSkills ? {
-      bundledSkills: Object.freeze(config.bundledSkills.map((skill) => Object.freeze({ ...skill }))),
-    } : {}),
-    ...(config.phases ? {
-      phases: Object.freeze({
-        entryPhaseId: config.phases.entryPhaseId,
-        phaseIds: Object.freeze([...config.phases.phaseIds]),
-      }),
-    } : {}),
+    ...(config.bundledSkills ? { bundledSkills: freezeSkills(config.bundledSkills) } : {}),
+    ...(config.phases ? { phases: freezePhasesSelection(config.phases) } : {}),
     ...(config.generation === undefined ? {} : { generation: config.generation }),
-    ...(config.contexts ? {
-      contexts: Object.freeze(config.contexts.map((context) => Object.freeze({
-        name: context.name,
-        value: snapshotJsonValue(context.value),
-      }))),
-    } : {}),
-    ...(config.additionalContexts ? {
-      additionalContexts: Object.freeze(config.additionalContexts.map((context) => Object.freeze({
-        name: context.name,
-        value: snapshotJsonValue(context.value),
-      }))),
-    } : {}),
+    ...(config.contexts ? { contexts: freezeContexts(config.contexts) } : {}),
+    ...(config.additionalContexts ? { additionalContexts: freezeContexts(config.additionalContexts) } : {}),
   }) as NormalizedAgentConfiguration;
 }
 
@@ -290,15 +264,8 @@ function snapshotDefinition<T extends AgentDefinition>(definition: T): T {
     ...definition,
     ...(definition.tools ? { tools: Object.freeze([...definition.tools]) } : {}),
     ...(definition.skills ? { skills: Object.freeze([...definition.skills]) } : {}),
-    ...(definition.bundledSkills ? {
-      bundledSkills: Object.freeze(definition.bundledSkills.map((skill) => Object.freeze({ ...skill }))),
-    } : {}),
-    ...(definition.phases ? {
-      phases: Object.freeze({
-        entryPhaseId: definition.phases.entryPhaseId,
-        phaseIds: Object.freeze([...definition.phases.phaseIds]),
-      }),
-    } : {}),
+    ...(definition.bundledSkills ? { bundledSkills: freezeSkills(definition.bundledSkills) } : {}),
+    ...(definition.phases ? { phases: freezePhasesSelection(definition.phases) } : {}),
     ...(definition.contexts ? { contexts: Object.freeze([...definition.contexts]) } : {}),
     ...(definition.model ? { model: Object.freeze({ ...definition.model }) } : {}),
     ...(definition.metadata ? { metadata: snapshotJsonValue(definition.metadata) } : {}),
@@ -310,12 +277,7 @@ function snapshotLayer(layer: DefinitionLayer): DefinitionLayer {
     ...layer,
     ...(layer.tools ? { tools: Object.freeze([...layer.tools]) } : {}),
     ...(layer.skills ? { skills: Object.freeze([...layer.skills]) } : {}),
-    ...(layer.phases ? {
-      phases: Object.freeze({
-        entryPhaseId: layer.phases.entryPhaseId,
-        phaseIds: Object.freeze([...layer.phases.phaseIds]),
-      }),
-    } : {}),
+    ...(layer.phases ? { phases: freezePhasesSelection(layer.phases) } : {}),
   });
 }
 
@@ -335,7 +297,7 @@ function assertOperationId(operationId: string): void {
   if (typeof operationId !== "string" || operationId.length === 0) throw new TypeError("operationId must be non-empty");
 }
 
-function throwIfAborted(signal: AbortSignal): void {
+export function throwIfAborted(signal: AbortSignal): void {
   if (!signal.aborted) return;
   const error = new Error("Config Provider operation aborted.");
   error.name = "AbortError";

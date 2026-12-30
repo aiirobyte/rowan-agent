@@ -272,15 +272,34 @@ export function serializeConfigurationSnapshot(
 export function deserializeConfigurationSnapshot(
   serialized: string,
 ): AgentConfiguration | ConfigurationSnapshot {
-  const parsed = JSON.parse(serialized) as Record<string, unknown>;
-  const resources = parsed.resources;
-  if (isRecord(resources) && isRecord(resources.phases)) {
-    const phases = resources.phases;
-    if (isRecord(phases.phases)) {
-      phases.phases = new Map(Object.entries(phases.phases));
-    }
+  const parsed = JSON.parse(serialized) as unknown;
+  if (!isRecord(parsed)) {
+    throw new TypeError("Corrupted configuration snapshot: expected a JSON object.");
   }
-  return parsed as AgentConfiguration | ConfigurationSnapshot;
+  const resources = parsed.resources;
+  if (isRecord(resources) && isRecord(resources.phases) && isRecord(resources.phases.phases)) {
+    resources.phases.phases = new Map(Object.entries(resources.phases.phases));
+  }
+  if (isRecord(resources)) {
+    if (!isConfigurationSnapshot(parsed)) {
+      throw new TypeError("Corrupted configuration snapshot: invalid ConfigurationSnapshot shape.");
+    }
+    return parsed;
+  }
+  return validateAgentConfiguration(parsed as AgentConfiguration);
+}
+
+/** Return an already-normalized configuration or snapshot, normalizing otherwise. */
+export function ensureNormalizedConfiguration(
+  config: AgentConfiguration | ConfigurationSnapshot,
+): NormalizedAgentConfiguration | ConfigurationSnapshot {
+  return isConfigurationSnapshot(config) || isNormalizedAgentConfiguration(config)
+    ? config
+    : normalizeAgentConfiguration(config);
+}
+
+export function configurationDigestKey(agentId: string, identity: string, digest: string): string {
+  return `${agentId}\u0000${identity}\u0000${digest}`;
 }
 
 function serializeSnapshotValue(value: unknown, seen: Set<object>): JsonValue {

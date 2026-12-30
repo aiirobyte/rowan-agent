@@ -11,8 +11,10 @@ import {
   type ResourceView,
 } from "../../src/runtime/resource-registry";
 import {
+  deserializeConfigurationSnapshot,
   isConfigurationSnapshot,
   resolveConfigurationSnapshot,
+  serializeConfigurationSnapshot,
   type AgentConfiguration,
   type ConfigurationSnapshot,
 } from "../../src/runtime/configuration-snapshot";
@@ -341,4 +343,29 @@ test("malformed resource-shaped objects do not bypass configuration validation",
   } finally {
     await runtime.close();
   }
+});
+
+test("deserializeConfigurationSnapshot validates snapshots and configs and rejects corrupt JSON", () => {
+  const snapshot = resolveConfigurationSnapshot(new ResourceRegistry(), {
+    identity: "deserialized-valid-v1",
+    prompt: "Valid snapshot.",
+    model: { provider: "test", id: "model" },
+  });
+  const roundTripped = deserializeConfigurationSnapshot(serializeConfigurationSnapshot(snapshot));
+  expect(isConfigurationSnapshot(roundTripped)).toBe(true);
+
+  const rawConfig: AgentConfiguration = {
+    identity: "deserialized-config-v1",
+    prompt: "Valid config.",
+    model: { provider: "test", id: "model" },
+  };
+  expect(deserializeConfigurationSnapshot(JSON.stringify(rawConfig))).toMatchObject({
+    identity: "deserialized-config-v1",
+    prompt: "Valid config.",
+  });
+
+  expect(() => deserializeConfigurationSnapshot("null")).toThrow(/expected a JSON object/i);
+  expect(() => deserializeConfigurationSnapshot("[]")).toThrow(/expected a JSON object/i);
+  expect(() => deserializeConfigurationSnapshot(JSON.stringify({ resources: {} }))).toThrow(/invalid ConfigurationSnapshot shape/i);
+  expect(() => deserializeConfigurationSnapshot(JSON.stringify({ identity: "bad" }))).toThrow();
 });

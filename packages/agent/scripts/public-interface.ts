@@ -227,7 +227,3 @@ export const runtimeTypeExports = [
   "RuntimeErrorDetails",
   "Skill",
 ] as const;
-
-// Backward-compatible aliases for any scripts expecting old names
-export const publicValueExports = authorValueExports;
-export const publicTypeExports = authorTypeExports;

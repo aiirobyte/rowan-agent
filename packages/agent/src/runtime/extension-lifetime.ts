@@ -13,7 +13,6 @@ import type { Phase } from "../harness/phases/types";
 import type { Skill } from "../protocol";
 import { createCorePhases } from "../harness/phases/core-phases";
 import { createRouteTool } from "../harness/tools/route-tool";
-import type { Tool } from "./contracts";
 import {
   ResourceRegistry,
   type ResourceDiagnostic,
@@ -151,9 +150,7 @@ export class RuntimeBootstrapRegistry extends ResourceRegistry {
       this.knownSources.set(kind, known);
       for (const [sourceId, values] of bySource) {
         known.add(sourceId);
-        if (kind === "tool") await this.load({ kind, sourceId, values: values as Tool[] });
-        else if (kind === "phase") await this.load({ kind, sourceId, values: values as Phase[] });
-        else await this.load({ kind, sourceId, values: values as Skill[] });
+        await this.load({ kind, sourceId, values } as ResourceLoadInput);
       }
       for (const sourceId of [...known]) {
         if (bySource.has(sourceId)) continue;
