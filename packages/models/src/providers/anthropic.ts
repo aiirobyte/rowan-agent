@@ -15,13 +15,14 @@ import type {
   Model,
 } from "../protocol";
 import { createProviderCallContext, ZERO_COST } from "../protocol";
-import { calculateCost } from "../models";
+import { calculateCost, totalTokenCount } from "../models";
 import { ContentBlockAccumulator, contentBlocksResponse } from "../content-blocks";
 import { streamProviderRequest } from "./http";
 import { anthropicRequestAuth } from "./request-auth";
 import type { OAuthRequestAuth } from "../oauth/credential";
 import {
   type BaseProviderConfig,
+  asNonNegativeInt,
   normalizeBaseUrl,
   payloadError,
   resolveBaseProviderConfig,
@@ -324,6 +325,7 @@ async function* streamAnthropicMessages(
   }, async function* (response) {
       let stopReason: string | null = null;
       const usage: LlmTokenUsage = {};
+      let hasUsage = false;
       // Provider block indices map onto accumulator keys, so interleaved
       // thinking keeps its place in one ordered assembly.
       const accumulator = new ContentBlockAccumulator();
@@ -337,13 +339,23 @@ async function* streamAnthropicMessages(
         partial.contentBlocks = accumulator.snapshot();
         return { ...partial, contentBlocks: [...partial.contentBlocks] };
       };
-      const addUsage = (next: AnthropicUsage): void => {
-        if (next.input_tokens != null) usage.inputTokens = next.input_tokens;
-        if (next.output_tokens != null) usage.outputTokens = next.output_tokens;
-        if (next.cache_read_input_tokens != null) usage.cacheReadTokens = next.cache_read_input_tokens;
-        if (next.cache_creation_input_tokens != null) usage.cacheWriteTokens = next.cache_creation_input_tokens;
-        if (next.cache_creation?.ephemeral_1h_input_tokens != null) {
-          usage.cacheWrite1hTokens = next.cache_creation.ephemeral_1h_input_tokens;
+      const addUsage = (next: AnthropicUsage | undefined): void => {
+        if (!next) return;
+        const input = asNonNegativeInt(next.input_tokens);
+        const output = asNonNegativeInt(next.output_tokens);
+        const cacheRead = asNonNegativeInt(next.cache_read_input_tokens);
+        const cacheWrite = asNonNegativeInt(next.cache_creation_input_tokens);
+        const cacheWrite1h = asNonNegativeInt(next.cache_creation?.ephemeral_1h_input_tokens);
+        if (input !== undefined) { usage.inputTokens = input; hasUsage = true; }
+        if (output !== undefined) { usage.outputTokens = output; hasUsage = true; }
+        if (cacheRead !== undefined) { usage.cacheReadTokens = cacheRead; hasUsage = true; }
+        if (cacheWrite !== undefined) { usage.cacheWriteTokens = cacheWrite; hasUsage = true; }
+        if (cacheWrite1h !== undefined) {
+          usage.cacheWrite1hTokens = cacheWrite1h;
+          if ((usage.cacheWriteTokens ?? 0) < cacheWrite1h) {
+            usage.cacheWriteTokens = cacheWrite1h;
+          }
+          hasUsage = true;
         }
       };
 
@@ -421,18 +433,22 @@ async function* streamAnthropicMessages(
         }
       }
 
-      usage.totalTokens = (usage.inputTokens ?? 0)
-        + (usage.outputTokens ?? 0)
-        + (usage.cacheReadTokens ?? 0)
-        + (usage.cacheWriteTokens ?? 0);
-      usage.cost = calculateCost(concreteModel, usage);
+      let finalUsage: LlmTokenUsage | undefined;
+      if (hasUsage) {
+        if (usage.cacheWrite1hTokens !== undefined && usage.cacheWriteTokens !== undefined) {
+          usage.cacheWrite1hTokens = Math.min(usage.cacheWriteTokens, usage.cacheWrite1hTokens);
+        }
+        usage.totalTokens = totalTokenCount(usage);
+        usage.cost = calculateCost(concreteModel, usage);
+        finalUsage = usage;
+      }
 
       yield {
         type: "done",
         response: {
           ...contentBlocksResponse(accumulator.snapshot()),
           stopReason: mapStopReason(stopReason ?? "end_turn"),
-          usage,
+          ...(finalUsage ? { usage: finalUsage } : {}),
         },
       };
   });

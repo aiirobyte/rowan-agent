@@ -101,6 +101,12 @@ export function asNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
+export function asNonNegativeInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : undefined;
+}
+
 export function asTrimmedString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
@@ -121,6 +127,9 @@ export type RawUsage = {
   output_tokens?: number;
   cached_tokens?: number;
   prompt_cache_hit_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+  reasoning_tokens?: number;
   prompt_tokens_details?: {
     cached_tokens?: number;
     cache_write_tokens?: number;
@@ -140,32 +149,65 @@ export type RawUsage = {
 export function normalizeUsage(usage: RawUsage | undefined): LlmTokenUsage | undefined {
   if (!usage) return undefined;
 
-  const rawInput = asNumber(usage.prompt_tokens) ?? asNumber(usage.input_tokens);
-  const rawOutput = asNumber(usage.completion_tokens) ?? asNumber(usage.output_tokens);
+  const rawInput = asNonNegativeInt(usage.prompt_tokens) ?? asNonNegativeInt(usage.input_tokens);
+  const rawOutput = asNonNegativeInt(usage.completion_tokens) ?? asNonNegativeInt(usage.output_tokens);
 
-  const cacheReadTokens = asNumber(
+  const cacheReadTokens = asNonNegativeInt(
     usage.prompt_tokens_details?.cached_tokens
       ?? usage.input_tokens_details?.cached_tokens
       ?? usage.prompt_cache_hit_tokens
+      ?? usage.cache_read_input_tokens
       ?? usage.cached_tokens,
   ) ?? 0;
 
-  const cacheWriteTokens = asNumber(
+  const cacheWriteTokens = asNonNegativeInt(
     usage.prompt_tokens_details?.cache_write_tokens
-      ?? usage.input_tokens_details?.cache_write_tokens,
+      ?? usage.input_tokens_details?.cache_write_tokens
+      ?? usage.cache_creation_input_tokens,
   ) ?? 0;
 
-  const reasoningTokens = asNumber(
+  const reasoningTokens = asNonNegativeInt(
     usage.completion_tokens_details?.reasoning_tokens
-      ?? usage.output_tokens_details?.reasoning_tokens,
+      ?? usage.output_tokens_details?.reasoning_tokens
+      ?? usage.reasoning_tokens,
   );
 
-  const inputTokens = rawInput !== undefined
-    ? Math.max(0, rawInput - cacheReadTokens - cacheWriteTokens)
-    : undefined;
-  const outputTokens = rawOutput;
+  const reportedTotal = asNonNegativeInt(usage.total_tokens);
+  const cachedTotal = cacheReadTokens + cacheWriteTokens;
 
-  const totalTokens = asNumber(usage.total_tokens)
+  let inputTokens = rawInput !== undefined
+    ? Math.max(0, rawInput - cachedTotal)
+    : undefined;
+  let outputTokens = rawOutput !== undefined
+    ? (reasoningTokens !== undefined && reasoningTokens > rawOutput ? rawOutput + reasoningTokens : rawOutput)
+    : reasoningTokens;
+
+  // When total_tokens is provided, reconcile whether rawInput already excluded
+  // cache tokens (some proxies) and whether reasoning_tokens was disjoint from
+  // completion_tokens/output_tokens.
+  if (reportedTotal !== undefined && rawInput !== undefined) {
+    const out = rawOutput ?? 0;
+    const reason = reasoningTokens ?? 0;
+    const candidates: Array<{ input: number; output: number; ok: boolean }> = [
+      // OpenAI native: prompt_tokens includes cache, completion_tokens includes reasoning.
+      { input: rawInput - cachedTotal, output: out, ok: rawInput >= cachedTotal && reason <= out },
+      // Fresh input (proxy already subtracted cache), output includes reasoning.
+      { input: rawInput, output: out, ok: cachedTotal > 0 && reason <= out },
+      // Prompt includes cache, reasoning is disjoint from output.
+      { input: rawInput - cachedTotal, output: out + reason, ok: rawInput >= cachedTotal && reason > 0 },
+      // Fresh input, reasoning is disjoint from output.
+      { input: rawInput, output: out + reason, ok: cachedTotal > 0 && reason > 0 },
+    ];
+    const matched = candidates.find(
+      (candidate) => candidate.ok && candidate.input + cachedTotal + candidate.output === reportedTotal,
+    );
+    if (matched) {
+      inputTokens = matched.input;
+      outputTokens = rawOutput !== undefined || reason > 0 ? matched.output : undefined;
+    }
+  }
+
+  const totalTokens = reportedTotal
     ?? (inputTokens !== undefined || outputTokens !== undefined || cacheReadTokens > 0 || cacheWriteTokens > 0
       ? (inputTokens ?? 0) + (outputTokens ?? 0) + cacheReadTokens + cacheWriteTokens
       : undefined);

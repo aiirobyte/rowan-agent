@@ -16,14 +16,14 @@ import type {
   ToolCallBlock,
 } from "../protocol";
 import { createProviderCallContext, ZERO_COST } from "../protocol";
-import { calculateCost } from "../models";
+import { calculateCost, totalTokenCount } from "../models";
 import { ContentBlockAccumulator, contentBlocksResponse } from "../content-blocks";
 import { streamProviderRequest } from "./http";
 import { googleRequestAuth } from "./request-auth";
 import type { OAuthRequestAuth } from "../oauth/credential";
 import {
   type BaseProviderConfig,
-  asNumber,
+  asNonNegativeInt,
   normalizeBaseUrl,
   payloadError,
   resolveBaseProviderConfig,
@@ -61,6 +61,7 @@ type GeminiContent = {
 
 type GeminiUsage = {
   promptTokenCount?: number;
+  toolUsePromptTokenCount?: number;
   cachedContentTokenCount?: number;
   candidatesTokenCount?: number;
   thoughtsTokenCount?: number;
@@ -300,17 +301,27 @@ function buildRequestBody(
 
 function normalizeGeminiUsage(usage: GeminiUsage | undefined): LlmTokenUsage | undefined {
   if (!usage) return undefined;
-  const prompt = asNumber(usage.promptTokenCount);
-  const cached = asNumber(usage.cachedContentTokenCount) ?? 0;
-  const candidates = asNumber(usage.candidatesTokenCount);
-  const thoughts = asNumber(usage.thoughtsTokenCount);
-  const inputTokens = prompt !== undefined ? Math.max(0, prompt - cached) : undefined;
+  const prompt = asNonNegativeInt(usage.promptTokenCount);
+  const toolUsePrompt = asNonNegativeInt(usage.toolUsePromptTokenCount);
+  const cached = asNonNegativeInt(usage.cachedContentTokenCount) ?? 0;
+  const candidates = asNonNegativeInt(usage.candidatesTokenCount);
+  const thoughts = asNonNegativeInt(usage.thoughtsTokenCount);
+  const combinedPrompt = prompt !== undefined || toolUsePrompt !== undefined
+    ? (prompt ?? 0) + (toolUsePrompt ?? 0)
+    : undefined;
+  const inputTokens = combinedPrompt !== undefined ? Math.max(0, combinedPrompt - cached) : undefined;
   const outputTokens = candidates !== undefined || thoughts !== undefined
     ? (candidates ?? 0) + (thoughts ?? 0)
     : undefined;
-  const totalTokens = asNumber(usage.totalTokenCount)
+  const partial: LlmTokenUsage = {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cached ? { cacheReadTokens: cached } : {}),
+    ...(thoughts !== undefined ? { reasoningTokens: thoughts } : {}),
+  };
+  const totalTokens = asNonNegativeInt(usage.totalTokenCount)
     ?? (inputTokens !== undefined || outputTokens !== undefined || cached > 0
-      ? (inputTokens ?? 0) + (outputTokens ?? 0) + cached
+      ? totalTokenCount(partial)
       : undefined);
   if (
     inputTokens === undefined
@@ -322,11 +333,8 @@ function normalizeGeminiUsage(usage: GeminiUsage | undefined): LlmTokenUsage | u
     return undefined;
   }
   return {
-    ...(inputTokens !== undefined ? { inputTokens } : {}),
-    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...partial,
     ...(totalTokens !== undefined ? { totalTokens } : {}),
-    ...(cached ? { cacheReadTokens: cached } : {}),
-    ...(thoughts !== undefined ? { reasoningTokens: thoughts } : {}),
   };
 }
 

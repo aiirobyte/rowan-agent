@@ -240,3 +240,40 @@ test("gemini-compatible uses the native default base URL and supports keyless mo
   expect(config.apiKey).toBeUndefined();
   expect(config.auth).toBe("none");
 });
+
+test("gemini-compatible accounts for toolUsePromptTokenCount in inputTokens", async () => {
+  const stream = createGeminiCompatibleStream({
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    apiKey: ["fake", "gemini", "key"].join("-"),
+    model: "gemini-2.5-flash",
+    fetch: async () => sseResponse([
+      {
+        candidates: [{ content: { parts: [{ text: "Grounded answer" }] }, finishReason: "STOP" }],
+        usageMetadata: {
+          promptTokenCount: 100,
+          toolUsePromptTokenCount: 40,
+          cachedContentTokenCount: 20,
+          candidatesTokenCount: 15,
+          thoughtsTokenCount: 5,
+          totalTokenCount: 160,
+        },
+      },
+    ]),
+  });
+  const events = await collect(stream(
+    { model: { provider: "google", id: "gemini-2.5-flash" }, messages: [{ role: "user", content: "Search" }] },
+    {},
+  ));
+  expect(events.find((event) => event.type === "done")).toMatchObject({
+    type: "done",
+    response: {
+      usage: {
+        inputTokens: 120,
+        outputTokens: 20,
+        cacheReadTokens: 20,
+        reasoningTokens: 5,
+        totalTokens: 160,
+      },
+    },
+  });
+});

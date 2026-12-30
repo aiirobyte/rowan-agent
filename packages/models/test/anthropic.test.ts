@@ -478,3 +478,54 @@ test("Anthropic computes cost from configured non-zero model cost", async () => 
   }
 });
 
+test("Anthropic omits usage when stream emits no usage events and lifts 1h-only cache writes", async () => {
+  const emptyStream = createAnthropicStream({
+    baseUrl: "https://api.example",
+    apiKey: "test-key",
+    model: "claude-test",
+    maxRetries: 0,
+    fetch: async () => anthropicSseResponse([
+      { event: "message_stop", data: { type: "message_stop" } },
+    ]),
+  });
+  const emptyEvents = await collect(emptyStream(
+    { model: { provider: "anthropic", id: "claude-test" }, messages: [{ role: "user", content: "hi" }] },
+    {},
+  ));
+  const emptyDone = emptyEvents.find((event) => event.type === "done");
+  expect(emptyDone?.type === "done" && emptyDone.response?.usage).toBeUndefined();
+
+  const longCacheStream = createAnthropicStream({
+    baseUrl: "https://api.example",
+    apiKey: "test-key",
+    model: "claude-test",
+    maxRetries: 0,
+    fetch: async () => anthropicSseResponse([
+      {
+        event: "message_start",
+        data: {
+          type: "message_start",
+          message: {
+            id: "m_1h",
+            usage: { input_tokens: 10, output_tokens: 0, cache_creation: { ephemeral_1h_input_tokens: 500 } },
+          },
+        },
+      },
+      { event: "message_delta", data: { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } } },
+      { event: "message_stop", data: { type: "message_stop" } },
+    ]),
+  });
+  const longEvents = await collect(longCacheStream(
+    { model: { provider: "anthropic", id: "claude-test" }, messages: [{ role: "user", content: "hi" }] },
+    {},
+  ));
+  const longDone = longEvents.find((event) => event.type === "done");
+  expect(longDone?.type === "done" && longDone.response?.usage).toMatchObject({
+    inputTokens: 10,
+    outputTokens: 5,
+    cacheWriteTokens: 500,
+    cacheWrite1hTokens: 500,
+    totalTokens: 515,
+  });
+});
+

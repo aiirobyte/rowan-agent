@@ -1,6 +1,7 @@
 // Public model, provider, and stream contract. Provider implementations and
 // transport helpers remain private to this package.
 export {
+  addTokenUsage,
   calculateCost,
   getAllModels,
   getModel,
@@ -8,6 +9,7 @@ export {
   getProviders,
   registerModel,
   resolveModel,
+  totalTokenCount,
   unregisterProviderModels,
 } from "./models";
 export { MODELS } from "./models.generated";
