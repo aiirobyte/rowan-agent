@@ -2,13 +2,14 @@ import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Model, Protocol } from "../src/protocol";
+import type { Model, ModelCatalog, Protocol } from "../src/protocol";
 
-export const SUPPORTED_PROTOCOLS: readonly Protocol[] = [
-  "openai-completions",
-  "openai-responses",
-  "anthropic-messages",
-] as const;
+const PI_API_PROTOCOLS: Readonly<Record<string, Protocol>> = {
+  "openai-completions": "openai-completions",
+  "openai-responses": "openai-responses",
+  "anthropic-messages": "anthropic-messages",
+  "google-generative-ai": "gemini-compatible",
+};
 
 export interface ManifestData {
   schemaVersion: number;
@@ -50,8 +51,8 @@ export interface PiModelRaw {
  */
 export function transformPiCatalog(
   files: Record<string, unknown>,
-): Record<string, Record<string, Model>> {
-  const catalog: Record<string, Record<string, Model>> = {};
+): ModelCatalog {
+  const catalog: ModelCatalog = {};
 
   // Sort files deterministically
   const fileKeys = Object.keys(files).sort();
@@ -62,9 +63,8 @@ export function transformPiCatalog(
     if (typeof fileContent !== "object" || fileContent === null) continue;
 
     for (const [api, entries] of Object.entries(fileContent as Record<string, unknown>)) {
-      if (!SUPPORTED_PROTOCOLS.includes(api as Protocol)) {
-        continue;
-      }
+      const protocol = PI_API_PROTOCOLS[api];
+      if (!protocol) continue;
       if (typeof entries !== "object" || entries === null) continue;
 
       for (const entry of Object.values(entries as Record<string, unknown>)) {
@@ -73,7 +73,6 @@ export function transformPiCatalog(
         if (!raw.id) continue;
 
         const provider = raw.provider ?? defaultProvider;
-        const protocol = api as Protocol;
 
         const tiers = raw.cost?.tiers
           ? raw.cost.tiers.map((t) => ({
@@ -113,7 +112,7 @@ export function transformPiCatalog(
   }
 
   // Sort providers and models deterministically
-  const sortedCatalog: Record<string, Record<string, Model>> = {};
+  const sortedCatalog: ModelCatalog = {};
   for (const provider of Object.keys(catalog).sort()) {
     const models = catalog[provider];
     sortedCatalog[provider] = {};
@@ -129,7 +128,7 @@ export function transformPiCatalog(
  * Render the TypeScript module string for models.generated.ts.
  */
 export function renderCatalogModule(
-  catalog: Record<string, Record<string, Model>>,
+  catalog: ModelCatalog,
   meta: { version: string; schemaVersion: number; generatedAt: string },
 ): string {
   const jsonContent = JSON.stringify(catalog, null, 2);
@@ -138,9 +137,9 @@ export function renderCatalogModule(
  * Manifest schemaVersion: ${meta.schemaVersion}, generatedAt: ${meta.generatedAt}.
  * Run \`bun run import-pi-catalog\` to regenerate.
  */
-import type { Model } from "./protocol";
+import type { ModelCatalog } from "./protocol";
 
-export const MODELS: Record<string, Record<string, Model>> = ${jsonContent};
+export const MODELS: ModelCatalog = ${jsonContent};
 `;
 }
 
@@ -148,7 +147,7 @@ export const MODELS: Record<string, Record<string, Model>> = ${jsonContent};
  * Fetch and build the pi-ai catalog from jsDelivr.
  */
 export async function fetchPiCatalog(options: { version?: string } = {}): Promise<{
-  catalog: Record<string, Record<string, Model>>;
+  catalog: ModelCatalog;
   meta: { version: string; schemaVersion: number; generatedAt: string };
 }> {
   let version = options.version;

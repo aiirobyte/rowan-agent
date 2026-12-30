@@ -13,6 +13,22 @@ export function createTimestamp(date = new Date()): string {
   return `${iso}${sign}${hh}:${mm}`;
 }
 
+export type Deferred<T = void> = {
+  promise: Promise<T>;
+  resolve(value?: T | PromiseLike<T>): void;
+  reject(error: unknown): void;
+};
+
+export function deferred<T = void>(): Deferred<T> {
+  let resolve!: (value?: T | PromiseLike<T>) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = (value) => res(value as T | PromiseLike<T>);
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 export function combineSignals(signalA?: AbortSignal, signalB?: AbortSignal): AbortSignal {
   if (!signalA && !signalB) return new AbortController().signal;
   if (!signalA) return signalB!;

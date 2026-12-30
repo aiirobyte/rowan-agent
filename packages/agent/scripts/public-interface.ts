@@ -124,6 +124,7 @@ export const authorTypeExports = [
 
 export const runtimeValueExports = [
   "AgentRuntime",
+  "CONFIG_IDENTITY_BYTES",
   "COMPACT_PHASE_ID",
   "DEFAULT_PHASE_ID",
   "STOP_PHASE_ID",
@@ -144,6 +145,7 @@ export const runtimeValueExports = [
   "resolveConfigurationSnapshot",
   "isConfigurationSnapshot",
   "SqliteStore",
+  "assertConfigIdentity",
   "brandConfigToken",
   "isRuntimeError",
   "loadExtensions",
@@ -159,6 +161,7 @@ export const runtimeValueExports = [
 
 export const runtimeTypeExports = [
   "AgentConfiguration",
+  "AgentGenerationOptions",
   "AgentDefinition",
   "AgentRecord",
   "AgentRuntimeOptions",
@@ -185,6 +188,7 @@ export const runtimeTypeExports = [
   "HistorySeed",
   "HostApiExtension",
   "HostApiKind",
+  "InlineAgentDefinition",
   "InvocationCatalogEntry",
   "InvocationSource",
   "LoadExtensionsResult",
@@ -205,9 +209,12 @@ export const runtimeTypeExports = [
   "ResourceRegistryErrorCode",
   "ResourceSourceId",
   "ResourceView",
+  "ResourceViewInput",
   "RetentionResult",
   "RunClaim",
   "RunRecord",
+  "RunOnceOptions",
+  "RunOnceResult",
   "RuntimeErrorCode",
   "RuntimeErrorDetails",
   "Skill",

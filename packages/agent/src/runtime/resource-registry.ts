@@ -21,6 +21,34 @@ export type ResourceView = Readonly<{
   phases: readonly ResourceSourceId[];
 }>;
 
+export type ResourceViewInput = Readonly<Partial<ResourceView>>;
+
+/** Normalize a partial or omitted Resource View into its canonical shape once. */
+export function normalizeResourceView(view?: ResourceViewInput): ResourceView {
+  if (view !== undefined && (view === null || typeof view !== "object" || Array.isArray(view))) {
+    throw new TypeError("config.resourceView must be an object");
+  }
+  const sourceIds = (kind: keyof ResourceView): readonly ResourceSourceId[] => {
+    const value = view?.[kind];
+    if (value === undefined) return Object.freeze([]);
+    if (!Array.isArray(value)) {
+      throw new TypeError(`config.resourceView.${kind} must be an array of Source IDs`);
+    }
+    for (const sourceId of value) {
+      if (typeof sourceId !== "string" || sourceId.trim() === "") {
+        throw new TypeError(`config.resourceView.${kind} contains an invalid Source ID`);
+      }
+    }
+    return Object.freeze([...value]);
+  };
+  return Object.freeze({
+    agents: sourceIds("agents"),
+    tools: sourceIds("tools"),
+    skills: sourceIds("skills"),
+    phases: sourceIds("phases"),
+  });
+}
+
 export type ResourceRef = Readonly<{
   kind: ResourceKind;
   sourceId: ResourceSourceId;

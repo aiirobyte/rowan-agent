@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import {
+  catalogValueExports,
   modelsTypeExports,
   modelsValueExports,
 } from "./public-interface";
@@ -26,6 +27,11 @@ const exports = await declarationsFor("../dist/index.d.ts");
 
 assertExact("models declaration exports", exports, [...modelsValueExports, ...modelsTypeExports]);
 
+const catalogExports = await declarationsFor("../dist/catalog.d.ts");
+
+assertExact("models catalog declaration exports", catalogExports, catalogValueExports);
+
 console.log(
-  `Public interfaces verified: @rowan-agent/models ${modelsValueExports.length} values / ${modelsTypeExports.length} types.`,
+  `Public interfaces verified: @rowan-agent/models ${modelsValueExports.length} values / ${modelsTypeExports.length} types; `
+    + `@rowan-agent/models/catalog ${catalogValueExports.length} values.`,
 );

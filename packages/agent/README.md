@@ -72,12 +72,13 @@ await runtime.close();
 
 ## Public lifecycle
 
-1. `AgentRuntime.init({ store })` opens a Runtime Owner with an in-memory Config Provider by default. Pass `configs` when configuration must survive process boundaries.
-2. `createAgent()` creates a persistent Agent identity and binds a configuration snapshot.
+1. `AgentRuntime.init({ store })` opens a Runtime Owner with an in-memory Config Provider by default. Pass `configs` when configuration must survive process boundaries; implement optional `configs.delete({ agentId, signal })` to reclaim stored configs on `deleteAgent()`.
+2. `createAgent()` creates a persistent Agent identity and binds a configuration snapshot. `identity` and `resourceView` are optional (omitted `identity` derives a deterministic `auto:<sha256>` hash; omitted `resourceView` defaults to empty source lists), `definition` accepts either `{ name, layer? }` or `{ inline: InlineAgentDefinition }`, and `generation` sets Agent-level `AgentGenerationOptions` (`temperature`, `maxTokens`, `topP`, `stopSequences`, `thinkingLevel`, `thinkingMode`, `thinkingBudget`, `verbosity`, `serviceTier`, `cacheRetention`, `providerOptions`) that per-turn `UserInput` can override.
 3. `start()` creates a queued Run; `run(runId)` returns a stateless Run handle.
-4. `observe()` follows display-oriented `RunEvent` values; `wait()` waits for an authoritative boundary.
-5. `respondInteraction()` continues an `input_required` Run; `cancel()` terminates an unfinished Run.
-6. `close()` seals the Owner and releases the Store.
+4. `runOnce(config, input, options?)` executes a single-turn ephemeral run on the same `AgentRuntime` (sharing extensions, providers, hooks, and resource registry) without writing to the Durable Store, returning `{ agentId, runId, outcome, output, messages, usage }`.
+5. `observe()` follows display-oriented `RunEvent` values; `wait()` waits for an authoritative boundary.
+6. `respondInteraction()` continues an `input_required` Run; `cancel()` terminates an unfinished Run.
+7. `close()` seals the Owner, aborts in-flight durable and `runOnce` runs, and releases the Store.
 
 `AgentRuntime` does not expose process-local Agents, Sessions, Bindings,
 Mailboxes, or compatibility factories. The Durable Store is the source of truth;

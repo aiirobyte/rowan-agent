@@ -1,6 +1,7 @@
 import type {
   Protocol,
   Model,
+  ModelCatalog,
   ModelConfig,
   ModelRef,
   LlmRequest,
@@ -10,9 +11,8 @@ import type {
   StreamFn,
   ModelCost,
 } from "./protocol";
-import { createProviderCallContext, ZERO_COST } from "./protocol";
+import { createProviderCallContext, pickGenerationOptions, ZERO_COST } from "./protocol";
 import { getModel, resolveModel } from "./models";
-import { MODELS } from "./models.generated";
 import { streamOpenAICompletions } from "./providers/openai-completions";
 import {
   streamOpenAICodexResponses,
@@ -151,9 +151,9 @@ function parseHostname(urlStr?: string): string | undefined {
   }
 }
 
-function findCatalogModel(
+export function findCatalogModel(
   config: ModelConfig,
-  catalog: Record<string, Record<string, Model>>,
+  catalog: ModelCatalog,
 ): Model | undefined {
   const byProvider = catalog[config.provider]?.[config.id];
   if (byProvider) return byProvider;
@@ -169,15 +169,15 @@ function findCatalogModel(
 
 /**
  * Resolves model cost for a host configuration, like pi's modelOverrides:
- * the catalog entry (same provider and id, else same baseUrl host and id)
- * gives the rates, and each rate the host supplies replaces its own field.
- * A local gateway matches no catalog host, so only host rates apply.
+ * when a static catalog is supplied, its entry (same provider and id, else same
+ * baseUrl host and id) gives the rates, and each rate the host supplies replaces
+ * its own field. Without a catalog, only host rates apply.
  */
 export function resolveConfigCost(
   config: ModelConfig,
-  catalog: Record<string, Record<string, Model>> = MODELS,
+  catalog?: ModelCatalog,
 ): ModelCost {
-  const base = findCatalogModel(config, catalog)?.cost ?? ZERO_COST;
+  const base = catalog ? findCatalogModel(config, catalog)?.cost ?? ZERO_COST : ZERO_COST;
   const host = config.cost ?? {};
   const tiers = host.tiers ?? base.tiers;
   return {
@@ -189,7 +189,10 @@ export function resolveConfigCost(
   };
 }
 
-function modelFromConfig(config: ModelConfig): Model {
+function modelFromConfig(
+  config: ModelConfig,
+  catalog?: ModelCatalog,
+): Model {
   const auth = parseAuthMode(config.auth);
   return {
     id: config.id,
@@ -200,10 +203,10 @@ function modelFromConfig(config: ModelConfig): Model {
     apiKey: config.apiKey,
     ...(auth ? { auth } : {}),
     reasoning: config.reasoning ?? false,
-    ...(config.thinkingLevel !== undefined ? { thinkingLevel: config.thinkingLevel } : {}),
+    ...pickGenerationOptions(config),
     ...(config.thinkingLevels !== undefined ? { thinkingLevels: config.thinkingLevels } : {}),
     input: config.input ?? ["text"],
-    cost: resolveConfigCost(config),
+    cost: resolveConfigCost(config, catalog),
     contextWindow: config.contextWindow ?? 128_000,
     maxTokens: config.maxTokens ?? 4096,
     ...(config.headers ? { headers: config.headers } : {}),
@@ -216,11 +219,13 @@ function modelFromConfig(config: ModelConfig): Model {
 export type ModelStreamOptions = {
   /** Host-owned OAuth credential persistence. Never serialized with configuration. */
   oauthCredentialStore?: OAuthCredentialStore;
+  /** Static catalog for pricing and metadata; pass MODELS from @rowan-agent/models/catalog. */
+  catalog?: ModelCatalog;
 };
 
 export function createModelStream(config?: ModelConfig, options?: ModelStreamOptions): StreamFn {
   if (config || apiProviderRegistry.size === 0) registerBuiltInApiProviders();
-  const configuredModel = config ? modelFromConfig(config) : undefined;
+  const configuredModel = config ? modelFromConfig(config, options?.catalog) : undefined;
 
   return async function* modelStream(request, ctx) {
     if (

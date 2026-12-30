@@ -3,10 +3,10 @@ import type { AgentId, JsonObject, JsonValue } from "../runtime-events";
 import type { EntryPhaseSpec, UserInput } from "./contracts";
 import { assertUtf8ByteLimit, canonicalJson } from "./json";
 import { normalizeUserInput } from "./contracts";
+export { assertConfigIdentity, CONFIG_IDENTITY_BYTES } from "./config-identity";
 
 export const IDEMPOTENCY_KEY_BYTES = 256;
 export const CONSUMER_ID_BYTES = 256;
-export const CONFIG_IDENTITY_BYTES = 256;
 export const CONFIG_TOKEN_BYTES = 1_024;
 export const METADATA_JSON_BYTES = 64 * 1024;
 export const MESSAGE_CONTENT_JSON_BYTES = 16 * 1024 * 1024;

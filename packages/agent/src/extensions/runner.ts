@@ -15,6 +15,7 @@ import { dirname, resolve } from "node:path";
 import type { ProviderConfig } from "@rowan-agent/models";
 import {
   parseAuthMode,
+  pickGenerationOptions,
   registerModel,
   unregisterProviderModels,
   registerApiProvider,
@@ -134,7 +135,7 @@ function applyProviderRegistration(config: ProviderConfig): void {
       apiKey: config.apiKey,
       ...(auth ? { auth } : {}),
       reasoning: modelConfig.reasoning ?? false,
-      ...(modelConfig.thinkingLevel !== undefined ? { thinkingLevel: modelConfig.thinkingLevel } : {}),
+      ...pickGenerationOptions(modelConfig),
       ...(modelConfig.thinkingLevels !== undefined ? { thinkingLevels: modelConfig.thinkingLevels } : {}),
       input: modelConfig.input ?? ["text"],
       cost: modelConfig.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },

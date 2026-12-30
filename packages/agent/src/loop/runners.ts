@@ -1479,12 +1479,7 @@ function createPhaseExecution(
       }, {
         model: phase.model ?? config.model,
         sessionId: config.execution.agentId,
-        ...(config.thinkingLevel === undefined
-          ? {}
-          : { thinkingLevel: config.thinkingLevel }),
-        ...(config.providerOptions === undefined
-          ? {}
-          : { providerOptions: config.providerOptions }),
+        ...(config.generation === undefined ? {} : { generation: config.generation }),
       });
 
       // Ensure tools are available

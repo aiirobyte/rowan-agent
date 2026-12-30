@@ -2,8 +2,20 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
-import { parseAuthMode, registerModel } from "@rowan-agent/models";
-import type { AuthMode, ModelRef, Model, ModelCost, Protocol, ThinkingLevel } from "@rowan-agent/models";
+import {
+  parseAuthMode,
+  pickGenerationOptions,
+  registerModel,
+  validateModelGenerationOptions,
+} from "@rowan-agent/models";
+import type {
+  AuthMode,
+  Model,
+  ModelCost,
+  ModelGenerationOptions,
+  ModelRef,
+  Protocol,
+} from "@rowan-agent/models";
 import type { WorkspacePaths } from "./workspace";
 
 export { parseModelRef } from "@rowan-agent/models";
@@ -12,15 +24,13 @@ export { parseModelRef } from "@rowan-agent/models";
 // Config file types (mirror config.yaml structure)
 // ---------------------------------------------------------------------------
 
-export type ModelConfigFromFile = {
+export type ModelConfigFromFile = ModelGenerationOptions & {
   id: string;
   name?: string;
   primary?: boolean;
   reasoning?: boolean;
-  thinkingLevel?: ThinkingLevel;
   input?: ("text" | "image")[];
   contextWindow?: number;
-  maxTokens?: number;
   cost?: Partial<ModelCost>;
   headers?: Record<string, string>;
 };
@@ -55,8 +65,6 @@ const DEFAULT_CONTEXT_WINDOW = 128_000;
 const DEFAULT_MAX_TOKENS = 16_384;
 const DEFAULT_COST: ModelCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 const DEFAULT_TIMEOUT_MS = 60_000;
-const THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-
 // ---------------------------------------------------------------------------
 // Env var interpolation
 // ---------------------------------------------------------------------------
@@ -166,12 +174,7 @@ function validateConfigFile(parsed: unknown, configFilename: string): AgentConfi
       if (typeof model.id !== "string" || !model.id) {
         throw new Error(`providers[${i}].models[${j}].id is required and must be a non-empty string.`);
       }
-      if (model.thinkingLevel !== undefined
-        && (typeof model.thinkingLevel !== "string" || !THINKING_LEVELS.includes(model.thinkingLevel as ThinkingLevel))) {
-        throw new Error(
-          `providers[${i}].models[${j}].thinkingLevel must be one of: ${THINKING_LEVELS.join(", ")}.`,
-        );
-      }
+      validateModelGenerationOptions(model, `providers[${i}].models[${j}]`);
       if (model.headers !== undefined
         && (typeof model.headers !== "object"
           || model.headers === null
@@ -261,7 +264,7 @@ export function registerConfigModels(config: AgentConfigFile): void {
         provider: provider.id,
         baseUrl: provider.baseUrl,
         reasoning: fileModel.reasoning ?? DEFAULT_REASONING,
-        ...(fileModel.thinkingLevel !== undefined ? { thinkingLevel: fileModel.thinkingLevel } : {}),
+        ...pickGenerationOptions(fileModel),
         input: fileModel.input ?? DEFAULT_INPUT,
         cost: { ...DEFAULT_COST, ...fileModel.cost },
         contextWindow: fileModel.contextWindow ?? DEFAULT_CONTEXT_WINDOW,

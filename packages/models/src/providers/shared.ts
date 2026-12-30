@@ -1,4 +1,13 @@
-import type { LlmRequest, LlmModelUsage, LlmTokenUsage, ThinkingLevel, ModelCost } from "../protocol";
+import type {
+  LlmModelUsage,
+  LlmRequest,
+  LlmTokenUsage,
+  Model,
+  ModelCost,
+  ModelGenerationOptions,
+  ThinkingLevel,
+} from "../protocol";
+import { pickGenerationOptions } from "../protocol";
 import type { AuthMode, OAuthFlow } from "../auth";
 import { parseAuthMode } from "../auth";
 
@@ -252,16 +261,13 @@ export type ProviderFetch = (
   init?: Parameters<typeof fetch>[1],
 ) => ReturnType<typeof fetch>;
 
-export type BaseProviderConfig = {
+export type BaseProviderConfig = ModelGenerationOptions & {
   baseUrl: string;
   apiKey?: string;
   auth?: AuthMode;
   providerId?: string;
   model: string;
   cost?: ModelCost;
-  temperature?: number;
-  maxTokens?: number;
-  thinkingLevel?: ThinkingLevel;
   headers?: Record<string, string>;
   /** Maximum idle gap while waiting for response headers or body bytes. */
   timeoutMs?: number;
@@ -301,14 +307,30 @@ export function resolveBaseProviderConfig(
     ...(nonEmpty(input.providerId) ? { providerId: nonEmpty(input.providerId) } : {}),
     model: requireValue("model", input.model, "model.id is required"),
     ...(input.cost !== undefined ? { cost: input.cost } : {}),
-    ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
-    ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
-    ...(input.thinkingLevel !== undefined ? { thinkingLevel: input.thinkingLevel } : {}),
+    ...pickGenerationOptions(input),
+    ...(input.stopSequences !== undefined ? { stopSequences: [...input.stopSequences] } : {}),
     ...(input.headers ? { headers: { ...input.headers } } : {}),
     ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
     ...(input.maxRetries !== undefined ? { maxRetries: input.maxRetries } : {}),
     ...(input.retryDelayMs !== undefined ? { retryDelayMs: input.retryDelayMs } : {}),
     ...(input.fetch ? { fetch: input.fetch } : {}),
+  };
+}
+
+/** Build provider config from a Model descriptor, including generation defaults. */
+export function providerConfigFromModel(model: Model): BaseProviderConfigInput {
+  return {
+    baseUrl: model.baseUrl,
+    model: model.id,
+    ...(model.apiKey !== undefined ? { apiKey: model.apiKey } : {}),
+    ...(model.auth !== undefined ? { auth: model.auth } : {}),
+    providerId: model.provider,
+    cost: model.cost,
+    ...pickGenerationOptions(model),
+    ...(model.headers !== undefined ? { headers: model.headers } : {}),
+    ...(model.timeoutMs !== undefined ? { timeoutMs: model.timeoutMs } : {}),
+    ...(model.maxRetries !== undefined ? { maxRetries: model.maxRetries } : {}),
+    ...(model.retryDelayMs !== undefined ? { retryDelayMs: model.retryDelayMs } : {}),
   };
 }
 

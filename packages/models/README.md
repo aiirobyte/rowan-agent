@@ -35,6 +35,36 @@ models. `streamByRef()` handles registered models, while `createModelStream()`
 returns a Runtime-compatible `StreamFn`. Both dispatch only through the model's
 `protocol` and do not retain the old Provider factory.
 
+## Static catalog
+
+The generated pi-ai catalog is an optional subpath, so importing
+`@rowan-agent/models` or `@rowan-agent/models/providers` does not load it:
+
+```ts
+import { createModelStream } from "@rowan-agent/models";
+import { findCatalogModel, MODELS, resolveCatalogCost } from "@rowan-agent/models/catalog";
+
+const model = findCatalogModel(config);
+const cost = resolveCatalogCost(config);
+const streamModel = createModelStream(config, { catalog: MODELS });
+```
+
+`findCatalogModel(config, catalog?)` and `resolveCatalogCost(config, catalog?)`
+accept a `ModelConfig` and use `MODELS` by default. `createModelStream(config,
+{ catalog: MODELS })` applies catalog rates; without `catalog` it stays
+lightweight and resolves cost from `ZERO_COST` plus host-supplied `ModelConfig`
+rates.
+
+## Generation options
+
+`ModelGenerationOptions` (`temperature`, `maxTokens`, `topP`, `stopSequences`,
+`thinkingMode`, `thinkingLevel`, `thinkingBudget`, `verbosity`, `serviceTier`,
+and `cacheRetention`) is shared by `Model`, `ModelConfig`, `ProviderModelConfig`,
+`BaseProviderConfig`, and `LlmRequest`. `thinkingMode` (`adaptive`, `budget`,
+`effort`, `none`) overrides model-name heuristics; request fields override
+model/config defaults. `providerOptions` exists only on `LlmRequest` as opaque
+per-request data for the provider.
+
 ## Provider registry
 
 ```ts
@@ -190,6 +220,7 @@ type ToolProgress = {
 src/
 ├── protocol.ts       # Model/LLM request and response types
 ├── auth.ts           # Auth modes, credentials, and the credential-store seam
+├── catalog.ts        # Optional static catalog subpath and catalog pricing
 ├── models.ts         # Model registry
 ├── registry.ts       # Protocol dispatch
 ├── sse.ts            # SSE parser

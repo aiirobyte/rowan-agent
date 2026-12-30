@@ -5,9 +5,10 @@ import type {
   LlmContentBlock,
   LlmToolDefinition,
   ModelRef,
-  ThinkingLevel,
   JsonObject,
 } from "@rowan-agent/models";
+import { pickGenerationOptions } from "@rowan-agent/models";
+import type { AgentGenerationOptions } from "../../runtime/configuration-snapshot";
 import { buildContextDescription } from "./resource-formatter";
 import { buildSystemPrompt } from "./system-prompt";
 import { messageContentText } from "../../loop/messages";
@@ -109,7 +110,11 @@ type ModelRequestInput = {
 
 export function buildModelRequest(
   input: ModelRequestInput,
-  options?: { model?: ModelRef; thinkingLevel?: ThinkingLevel; providerOptions?: JsonObject; sessionId?: string },
+  options?: {
+    model?: ModelRef;
+    generation?: AgentGenerationOptions;
+    sessionId?: string;
+  },
 ): LlmRequest {
   const promptTools = input.prompt?.tools ?? input.tools;
   const promptSkills = input.prompt?.skills ?? input.skills;
@@ -135,11 +140,13 @@ export function buildModelRequest(
     description: t.description,
     parameters: (t.parameters ?? {}) as JsonObject,
   }));
+  const generation = pickGenerationOptions(options?.generation);
+  const providerOptions = options?.generation?.providerOptions;
 
   return {
     model: options?.model ?? { provider: "", id: "" },
-    ...(options?.thinkingLevel === undefined ? {} : { thinkingLevel: options.thinkingLevel }),
-    ...(options?.providerOptions === undefined ? {} : { providerOptions: options.providerOptions }),
+    ...generation,
+    ...(providerOptions === undefined ? {} : { providerOptions }),
     ...(options?.sessionId === undefined ? {} : { sessionId: options.sessionId }),
     system: systemText,
     messages,

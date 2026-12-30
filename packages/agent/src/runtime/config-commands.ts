@@ -1,10 +1,12 @@
-import type { AgentConfiguration, ConfigurationSnapshot } from "./configuration-snapshot";
+import {
+  normalizeAgentConfiguration,
+  type AgentConfiguration,
+  type ConfigurationSnapshot,
+} from "./configuration-snapshot";
 import type { AgentRecord, ConfigProvider, ConfigResolution, HistorySeed, OwnedStore } from "./contracts";
 import type { AgentId, ConfigToken, JsonObject } from "../runtime-events";
 import { assertAgentConfiguration } from "./contracts";
 import { brandConfigToken, validateConfigResolution } from "./config-provider";
-import { CONFIG_IDENTITY_BYTES } from "./idempotency";
-import { assertUtf8ByteLimit } from "./json";
 import { RuntimeError } from "./errors";
 
 export const CONFIG_PROVIDER_DEADLINE_MS = 30_000;
@@ -17,14 +19,13 @@ export class ConfigCommandService {
   ) {}
 
   async createAgent(input: { config: AgentConfiguration; metadata?: JsonObject; parentAgentId?: AgentId; historySeed?: HistorySeed; idempotencyKey: string; signal?: AbortSignal }): Promise<AgentId> {
-    assertAgentConfiguration(input.config);
-    assertIdentity(input.config.identity);
+    const config = normalizeAgentConfiguration(input.config);
     const reserved = await this.store.reserveAgent({
       idempotencyKey: input.idempotencyKey,
       ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
       ...(input.parentAgentId === undefined ? {} : { parentAgentId: input.parentAgentId }),
       ...(input.historySeed === undefined ? {} : { historySeed: input.historySeed }),
-      configIdentity: input.config.identity,
+      configIdentity: config.identity,
     });
     if (reserved.activatedAt && reserved.currentConfigToken) return reserved.id;
 
@@ -32,25 +33,24 @@ export class ConfigCommandService {
     const result = await this.put({
       agentId: reserved.id,
       agentMetadata: reserved.metadata,
-      config: input.config,
+      config,
       operationId,
       signal: input.signal,
     });
     if (result.kind === "identity_conflict") throw idempotencyConflict("create_agent", input.idempotencyKey);
     const token = brandConfigToken(result.token);
-    await this.store.activateAgent(reserved.id, token, input.config.identity);
+    await this.store.activateAgent(reserved.id, token, config.identity);
     return reserved.id;
   }
 
   async updateAgentConfig(input: { agentId: AgentId; config: AgentConfiguration; idempotencyKey: string; signal?: AbortSignal }): Promise<void> {
-    assertAgentConfiguration(input.config);
-    assertIdentity(input.config.identity);
+    const config = normalizeAgentConfiguration(input.config);
     const agent = await this.findAgent(input.agentId);
     const operationId = this.operationId("update_agent_config", input.agentId, input.idempotencyKey);
     const result = await this.put({
       agentId: input.agentId,
       agentMetadata: agent.metadata,
-      config: input.config,
+      config,
       operationId,
       signal: input.signal,
     });
@@ -58,9 +58,23 @@ export class ConfigCommandService {
     await this.store.updateAgentConfigToken({
       agentId: input.agentId,
       token: brandConfigToken(result.token),
-      configIdentity: input.config.identity,
+      configIdentity: config.identity,
       idempotencyKey: input.idempotencyKey,
     });
+  }
+
+  /** Release Config Provider state after durable Agent deletion; best-effort. */
+  async deleteAgentConfig(input: { agentId: AgentId; signal?: AbortSignal }): Promise<void> {
+    const deleteConfig = this.configs.delete;
+    if (!deleteConfig) return;
+    try {
+      await this.callProvider(async (signal) => {
+        await deleteConfig.call(this.configs, { agentId: input.agentId, signal });
+      }, input.signal);
+    } catch {
+      // Durable deletion has already succeeded; a flaky provider must not turn
+      // its cleanup failure into a failed deleteAgent call.
+    }
   }
 
   async resolve(input: { agent: AgentRecord; token: ConfigToken; signal?: AbortSignal }): Promise<ConfigResolution> {
@@ -153,11 +167,6 @@ export class ConfigCommandService {
   private operationId(kind: string, agentId: AgentId, key: string): string {
     return `${this.storeIncarnation}:${kind}:${agentId}:${key}`;
   }
-}
-
-function assertIdentity(identity: string): void {
-  if (typeof identity !== "string" || identity.length === 0) throw new TypeError("config.identity must be non-empty");
-  assertUtf8ByteLimit(identity, CONFIG_IDENTITY_BYTES, "config.identity");
 }
 
 function idempotencyConflict(scope: "create_agent" | "update_agent_config", idempotencyKey: string): RuntimeError<"idempotency_conflict"> {

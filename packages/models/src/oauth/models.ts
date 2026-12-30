@@ -14,7 +14,7 @@ import { decodeJwtPayload } from "./shared";
 import { xaiRequestAuth } from "./xai";
 
 /** Codex CLI release whose model picker and visibility semantics this listing mirrors. */
-const CODEX_CLI_VERSION = "0.166.0";
+const CODEX_CLI_VERSION = "0.180.0";
 const CODEX_MODELS_URL = "https://chatgpt.com/backend-api/codex/models";
 const XAI_MODELS_URL = "https://cli-chat-proxy.grok.com/v1/models";
 

@@ -12,7 +12,6 @@ export {
   totalTokenCount,
   unregisterProviderModels,
 } from "./models";
-export { MODELS } from "./models.generated";
 export {
   getApiProvider,
   listApiProviders,
@@ -30,7 +29,17 @@ export { OAuthLoginError } from "./oauth/errors";
 export { refreshOAuthCredential, startOAuthLogin } from "./oauth/session";
 export { listOAuthModels } from "./oauth/models";
 // Used by the agent runtime to validate provider tool progress.
-export { isValidToolProgress } from "./protocol";
+export {
+  CACHE_RETENTIONS,
+  GENERATION_OPTION_KEYS,
+  isValidToolProgress,
+  MODEL_SERVICE_TIERS,
+  MODEL_VERBOSITIES,
+  pickGenerationOptions,
+  THINKING_LEVELS,
+  THINKING_MODES,
+  validateModelGenerationOptions,
+} from "./protocol";
 
 export type {
   ApiProvider,
@@ -40,7 +49,9 @@ export type {
 export type {
   AssistantMessagePartial,
   AudioBlock,
+  CacheRetention,
   ContentBlock,
+  GenerationValidationOptions,
   ImageBlock,
   JsonObject,
   JsonPrimitive,
@@ -61,11 +72,15 @@ export type {
   LlmToolResultBlock,
   LlmToolUseBlock,
   Model,
+  ModelCatalog,
   ModelConfig,
   ModelCost,
   ModelCostRates,
   ModelCostTier,
+  ModelGenerationOptions,
   ModelRef,
+  ModelServiceTier,
+  ModelVerbosity,
   Protocol,
   Provider,
   ProviderCallContext,
@@ -82,6 +97,7 @@ export type {
   TextBlock,
   ThinkingBlock,
   ThinkingLevel,
+  ThinkingMode,
   ToolAnnotations,
   ToolCall,
   ToolCallBlock,

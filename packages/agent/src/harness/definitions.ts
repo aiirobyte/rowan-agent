@@ -31,23 +31,47 @@ export function assertAgentDefinition(value: unknown): asserts value is AgentDef
   requiredString(value.name, "definition.name");
   requiredString(value.description, "definition.description");
   requiredString(value.prompt, "definition.prompt");
-  optionalResourceSelectionList(value.tools, "definition.tools", "Tool");
-  optionalResourceSelectionList(value.skills, "definition.skills", "Skill");
-  optionalBundledSkills(value.bundledSkills, "definition.bundledSkills");
-  optionalPhaseRegistrySelection(value.phases, "definition.phases");
-  optionalResourceSelectionList(value.contexts, "definition.contexts", "Context");
+  normalizeDefinitionResources(value, "definition");
+}
+
+/** Normalize one inline Agent Definition without requiring a registry source. */
+export function normalizeInlineAgentDefinition(value: unknown): AgentDefinition {
+  if (!isRecord(value)) throw new TypeError("config.definition.inline is invalid");
+  const name = value.name === undefined ? "inline" : requiredString(value.name, "definition.inline.name");
+  const description = value.description === undefined
+    ? name
+    : requiredString(value.description, "definition.inline.description");
+  const prompt = requiredString(value.prompt, "definition.inline.prompt");
+  return {
+    name,
+    description,
+    prompt,
+    ...normalizeDefinitionResources(value, "definition.inline"),
+  };
+}
+
+function normalizeDefinitionResources(
+  value: Record<string, unknown>,
+  field: string,
+): Omit<AgentDefinition, "name" | "description" | "prompt"> {
+  const tools = optionalResourceSelectionList(value.tools, `${field}.tools`, "Tool");
+  const skills = optionalResourceSelectionList(value.skills, `${field}.skills`, "Skill");
+  const bundledSkills = optionalBundledSkills(value.bundledSkills, `${field}.bundledSkills`);
+  const phases = optionalPhaseRegistrySelection(value.phases, `${field}.phases`);
+  const contexts = optionalResourceSelectionList(value.contexts, `${field}.contexts`, "Context");
   if (value.metadata !== undefined && (!isRecord(value.metadata) || !isJsonValue(value.metadata))) {
-    throw new TypeError("definition.metadata must be a JSON object");
+    throw new TypeError(`${field}.metadata must be a JSON object`);
   }
-  if (value.model !== undefined) {
-    if (!isRecord(value.model)
-      || typeof value.model.provider !== "string"
-      || value.model.provider.trim() === ""
-      || typeof value.model.id !== "string"
-      || value.model.id.trim() === "") {
-      throw new TypeError("definition.model must be a valid model reference");
-    }
-  }
+  const model = optionalDefinitionModel(value.model, `${field}.model`);
+  return {
+    ...(tools ? { tools } : {}),
+    ...(skills ? { skills } : {}),
+    ...(bundledSkills ? { bundledSkills } : {}),
+    ...(phases ? { phases } : {}),
+    ...(contexts ? { contexts } : {}),
+    ...(model ? { model } : {}),
+    ...(value.metadata === undefined ? {} : { metadata: value.metadata as Readonly<Record<string, JsonValue>> }),
+  };
 }
 
 /** Parse one Markdown definition using the same frontmatter vocabulary as Phase resources. */
@@ -185,6 +209,18 @@ function optionalModel(value: unknown): ModelRef | undefined {
     throw new TypeError("model must be a valid model reference");
   }
   return model;
+}
+
+function optionalDefinitionModel(value: unknown, field: string): ModelRef | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)
+    || typeof value.provider !== "string"
+    || value.provider.trim() === ""
+    || typeof value.id !== "string"
+    || value.id.trim() === "") {
+    throw new TypeError(`${field} must be a valid model reference`);
+  }
+  return { provider: value.provider.trim(), id: value.id.trim() };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

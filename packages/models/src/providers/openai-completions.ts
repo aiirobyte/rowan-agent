@@ -24,6 +24,7 @@ import {
   normalizeUsage,
   openAIReasoningEffort,
   payloadError,
+  providerConfigFromModel,
   resolveBaseProviderConfig,
   sanitizeToolInput,
 } from "./shared";
@@ -153,19 +154,32 @@ function buildRequestBody(
     body.stream_options = { include_usage: true };
   }
 
-  if (request.temperature !== undefined || config.temperature !== undefined) {
-    body.temperature = request.temperature ?? config.temperature ?? 0;
-  }
-
   // `max_tokens` is deprecated and rejected by reasoning models.
   if (request.maxTokens ?? config.maxTokens) {
     body.max_completion_tokens = request.maxTokens ?? config.maxTokens;
   }
 
+  const thinkingMode = request.thinkingMode ?? config.thinkingMode;
   const thinkingLevel = request.thinkingLevel ?? config.thinkingLevel;
-  if (thinkingLevel && thinkingLevel !== "off") {
-    body.reasoning_effort = openAIReasoningEffort(thinkingLevel);
+  const reasoningEffort = thinkingMode !== "none" && thinkingLevel && thinkingLevel !== "off"
+    ? openAIReasoningEffort(thinkingLevel)
+    : undefined;
+  if (reasoningEffort) {
+    body.reasoning_effort = reasoningEffort;
   }
+
+  if (!reasoningEffort && (request.temperature !== undefined || config.temperature !== undefined)) {
+    body.temperature = request.temperature ?? config.temperature ?? 0;
+  }
+
+  const topP = request.topP ?? config.topP;
+  if (topP !== undefined && !reasoningEffort) body.top_p = topP;
+
+  const stopSequences = request.stopSequences ?? config.stopSequences;
+  if (stopSequences && stopSequences.length > 0) body.stop = [...stopSequences];
+
+  const serviceTier = request.serviceTier ?? config.serviceTier;
+  if (serviceTier !== undefined) body.service_tier = serviceTier;
 
   if (request.tools && request.tools.length > 0) {
     body.tools = convertTools(request.tools);
@@ -460,19 +474,7 @@ export function createOpenAICompletionsStream(config: OpenAICompletionsConfig): 
  * Resolves config from the Model descriptor and environment.
  */
 export const streamOpenAICompletions: ProviderStreamFn = (model, request, ctx) => {
-  const config = resolveOpenAICompletionsConfig({
-    baseUrl: model.baseUrl,
-    model: model.id,
-    apiKey: model.apiKey,
-    auth: model.auth,
-    providerId: model.provider,
-    thinkingLevel: model.thinkingLevel,
-    timeoutMs: model.timeoutMs,
-    maxRetries: model.maxRetries,
-    retryDelayMs: model.retryDelayMs,
-    headers: model.headers,
-    cost: model.cost,
-  });
+  const config = resolveOpenAICompletionsConfig(providerConfigFromModel(model));
   return streamChatCompletions(config, request, ctx, model);
 };
 

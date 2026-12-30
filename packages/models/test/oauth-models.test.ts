@@ -53,7 +53,7 @@ test("listOAuthModels maps Codex, xAI, and Copilot catalogs with flow headers", 
         accountId: "acct-123",
       },
       expectedIds: ["gpt-6.1-sol"],
-      expectedUrl: "https://chatgpt.com/backend-api/codex/models?client_version=0.166.0",
+      expectedUrl: "https://chatgpt.com/backend-api/codex/models?client_version=0.180.0",
       expectedHeaders: {
         authorization: `Bearer ${token({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-123" } })}`,
         "chatgpt-account-id": "acct-123",

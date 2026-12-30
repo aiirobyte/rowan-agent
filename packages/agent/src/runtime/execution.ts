@@ -8,6 +8,7 @@ import type { Outcome } from "../runtime-events";
 import type { AgentMessage } from "../protocol/agent";
 import type { AgentContext } from "../loop/types";
 import type { ModelRef, StreamFn } from "@rowan-agent/models";
+import type { AgentGenerationOptions } from "./configuration-snapshot";
 import { snapshotMessages } from "../loop/state";
 import { startPhaseLoop } from "../loop/runners";
 import type {
@@ -58,8 +59,7 @@ export type OneShotExecutionInput = Readonly<{
   /** Durable identity exposed to Phase callbacks. */
   execution: PhaseExecutionIdentity;
   model: ModelRef;
-  thinkingLevel?: ThinkingLevel;
-  providerOptions?: JsonObject;
+  generation?: AgentGenerationOptions;
   stream: StreamFn;
   checkpoint?: ExecutionCheckpoint;
   interactionAnswers?: Readonly<Record<string, JsonValue>>;
@@ -279,8 +279,7 @@ export async function executeOnce(input: OneShotExecutionInput): Promise<OneShot
     context,
     execution: input.execution,
     model: input.model,
-    ...(input.thinkingLevel === undefined ? {} : { thinkingLevel: input.thinkingLevel }),
-    ...(input.providerOptions === undefined ? {} : { providerOptions: input.providerOptions }),
+    ...(input.generation === undefined ? {} : { generation: input.generation }),
     stream: input.stream,
     maxAttempts: input.maxAttempts,
     signal: input.signal,

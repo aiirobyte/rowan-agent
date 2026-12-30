@@ -1,4 +1,13 @@
-import type { ModelConfig, ModelRef, StreamFn } from "@rowan-agent/models";
+import { createHash } from "node:crypto";
+import {
+  pickGenerationOptions,
+  type JsonObject,
+  type JsonValue,
+  type ModelConfig,
+  type ModelGenerationOptions,
+  type ModelRef,
+  type StreamFn,
+} from "@rowan-agent/models";
 import type {
   AgentDefinition,
   PhaseRegistrySelection,
@@ -13,13 +22,15 @@ import {
 } from "../harness/phases/core-phases";
 import { CORE_TOOL_NAMES, CORE_TOOL_ORDER } from "./core-tools";
 import type { ContextCandidate } from "./contracts";
-import { validateMaxAttempts } from "../loop/types";
 import {
   ResourceRegistry,
   type ResourceKind,
   type ResourceRef,
   type ResourceView,
+  type ResourceViewInput,
 } from "./resource-registry";
+import { validateAgentConfiguration } from "./contracts";
+import { canonicalJson } from "./json";
 import { PhaseRouteTool } from "../harness/tools";
 
 export type DefinitionLayer = Readonly<{
@@ -31,10 +42,23 @@ export type DefinitionLayer = Readonly<{
   phases?: PhaseRegistrySelection;
 }>;
 
+export type AgentGenerationOptions = ModelGenerationOptions & Readonly<{
+  providerOptions?: JsonObject;
+}>;
+
+export type InlineAgentDefinition = Readonly<
+  Omit<AgentDefinition, "name" | "description"> & {
+    name?: string;
+    description?: string;
+  }
+>;
+
 export type AgentConfiguration = Readonly<{
-  identity: string;
-  definition: Readonly<{ name: string; layer?: DefinitionLayer }>;
-  resourceView: ResourceView;
+  identity?: string;
+  definition:
+    | Readonly<{ name: string; layer?: DefinitionLayer }>
+    | Readonly<{ inline: InlineAgentDefinition }>;
+  resourceView?: ResourceViewInput;
   contexts?: readonly ContextCandidate[];
   /** Trusted Host-owned Contexts rendered as durable user messages. */
   additionalContexts?: readonly ContextCandidate[];
@@ -42,6 +66,14 @@ export type AgentConfiguration = Readonly<{
   maxAttempts?: number;
   model: ModelConfig | ModelRef;
   stream?: StreamFn;
+  generation?: AgentGenerationOptions;
+}>;
+
+export type NormalizedAgentConfiguration = AgentConfiguration & Readonly<{
+  identity: string;
+  definition: AgentConfiguration["definition"];
+  resourceView: ResourceView;
+  generation?: AgentGenerationOptions;
 }>;
 
 export type ConfigurationSnapshot = Readonly<{
@@ -63,6 +95,7 @@ export type ConfigurationSnapshot = Readonly<{
   maxAttempts?: number;
   model: ModelConfig | ModelRef;
   stream?: StreamFn;
+  generation?: AgentGenerationOptions;
 }>;
 
 /** Resolve one Definition request into one immutable, source-qualified snapshot. */
@@ -70,21 +103,28 @@ export function resolveConfigurationSnapshot(
   registry: ResourceRegistry,
   input: AgentConfiguration,
 ): ConfigurationSnapshot {
-  validateMaxAttempts(input.maxAttempts);
-  const resolved = registry.resolveView(input.resourceView);
-  const base = resolved.agents.find(({ name }) => name === input.definition.name);
-  if (!base) {
-    throw new Error(`Agent Definition "${input.definition.name}" is not available in the Resource View.`);
+  const config = normalizeAgentConfiguration(input);
+  const resolved = registry.resolveView(config.resourceView);
+  let base: AgentDefinition;
+  let layer: DefinitionLayer | undefined;
+  if ("inline" in config.definition) {
+    base = config.definition.inline as AgentDefinition;
+  } else {
+    const request = config.definition;
+    base = resolved.agents.find(({ name }) => name === request.name)!;
+    if (!base) {
+      throw new Error(`Agent Definition "${request.name}" is not available in the Resource View.`);
+    }
+    layer = request.layer;
   }
-  const layer = input.definition.layer;
   const definition = applyDefinitionLayer(base, layer);
 
   const contextSelection = selectResources({
     kind: "Context",
-    candidates: input.contexts ?? [],
+    candidates: config.contexts ?? [],
     selection: base.contexts,
   });
-  const additionalContexts = deduplicateContexts(input.additionalContexts ?? [], contextSelection.selected);
+  const additionalContexts = deduplicateContexts(config.additionalContexts ?? [], contextSelection.selected);
 
   const toolSelection = resolveLayeredSelection(
     "Tool",
@@ -126,7 +166,7 @@ export function resolveConfigurationSnapshot(
     contexts: selectedContextNames,
   };
   return {
-    identity: input.identity,
+    identity: config.identity,
     definition: effectiveDefinition,
     resources: {
       tools,
@@ -135,7 +175,7 @@ export function resolveConfigurationSnapshot(
       phases: phases.registry,
       revisions: resolved.revisions,
       refs: {
-        agent: selectedRefs(resolved.refs.agent, [base.name]),
+        agent: "inline" in config.definition ? [] : selectedRefs(resolved.refs.agent, [base.name]),
         tool: selectedRefs(resolved.refs.tool, tools.map(({ name }) => name)),
         skill: selectedRefs(resolved.refs.skill, skills.map(({ name }) => name)),
         phase: selectedRefs(resolved.refs.phase, [...phases.registry.phases.keys()]),
@@ -143,13 +183,94 @@ export function resolveConfigurationSnapshot(
     },
     contexts: contextSelection.selected,
     additionalContexts,
-    resourceView: input.resourceView,
-    ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
-    ...(input.maxAttempts === undefined ? {} : { maxAttempts: input.maxAttempts }),
-    ...("stream" in input && input.stream
-      ? { model: layer?.model ?? input.model, stream: input.stream }
-      : { model: layer?.model ?? input.model }),
+    resourceView: config.resourceView,
+    ...(config.cwd === undefined ? {} : { cwd: config.cwd }),
+    ...(config.maxAttempts === undefined ? {} : { maxAttempts: config.maxAttempts }),
+    ...(config.generation === undefined ? {} : { generation: config.generation }),
+    model: layer?.model ?? config.model,
+    ...(config.stream === undefined ? {} : { stream: config.stream }),
   } as ConfigurationSnapshot;
+}
+
+/** Validate and canonicalize one configuration request before storage or resolution. */
+export function normalizeAgentConfiguration(input: AgentConfiguration): NormalizedAgentConfiguration {
+  const { definition, resourceView, generation } = validateAgentConfiguration(input);
+  const normalized = {
+    ...input,
+    definition,
+    resourceView,
+    ...(generation === undefined ? {} : { generation: snapshotGenerationOptions(generation) }),
+  };
+  const identity = input.identity ?? autoConfigurationIdentity(normalized);
+  const result: NormalizedAgentConfiguration = { ...normalized, identity };
+  normalizedConfigurations.add(result);
+  return result;
+}
+
+const normalizedConfigurations = new WeakSet<object>();
+
+/** True for objects returned by {@link normalizeAgentConfiguration}. */
+export function isNormalizedAgentConfiguration(config: AgentConfiguration): config is NormalizedAgentConfiguration {
+  return normalizedConfigurations.has(config);
+}
+
+function autoConfigurationIdentity(input: AgentConfiguration): string {
+  const { stream: _stream, identity: _identity, ...serializable } = input;
+  const digest = createHash("sha256")
+    .update(canonicalJson(serializeConfiguration(serializable)))
+    .digest("hex")
+    .slice(0, 32);
+  return `auto:${digest}`;
+}
+
+export function snapshotGenerationOptions(
+  generation: AgentGenerationOptions,
+): AgentGenerationOptions {
+  const picked = pickGenerationOptions(generation);
+  return Object.freeze({
+    ...picked,
+    ...(picked.stopSequences === undefined
+      ? {}
+      : { stopSequences: Object.freeze([...picked.stopSequences]) }),
+    ...(generation.providerOptions === undefined
+      ? {}
+      : { providerOptions: snapshotJsonValue(generation.providerOptions) }),
+  });
+}
+
+function snapshotJsonValue<T extends JsonValue>(value: T): T {
+  return deepFreeze(JSON.parse(canonicalJson(value)) as T);
+}
+
+function deepFreeze<T extends JsonValue>(value: T): T {
+  if (value && typeof value === "object") {
+    for (const child of Object.values(value)) deepFreeze(child as JsonValue);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+function serializeConfiguration(value: unknown): JsonValue {
+  if (value === null || typeof value === "boolean" || typeof value === "string") return value;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new TypeError("config contains a non-finite number");
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => {
+      if (item === undefined) throw new TypeError("config contains an undefined array element");
+      return serializeConfiguration(item);
+    });
+  }
+  if (typeof value === "object") {
+    const result: Record<string, JsonValue> = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (item === undefined) continue;
+      result[key] = serializeConfiguration(item);
+    }
+    return result;
+  }
+  throw new TypeError("config contains a non-serializable value");
 }
 
 /** Whether one stored configuration is already a resolved snapshot. A snapshot

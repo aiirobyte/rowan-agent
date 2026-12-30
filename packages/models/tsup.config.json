@@ -1,6 +1,7 @@
 {
   "entry": [
     "src/index.ts",
+    "src/catalog.ts",
     "src/providers/index.ts"
   ],
   "format": [

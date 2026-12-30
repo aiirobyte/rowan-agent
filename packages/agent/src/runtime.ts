@@ -2,6 +2,7 @@ export { AgentRuntime } from "./runtime/durable-runtime";
 export { InMemoryStore } from "./runtime/durable-store";
 export { SqliteStore } from "./runtime/sqlite-durable-store";
 export { InMemoryConfigProvider, brandConfigToken } from "./runtime/config-provider";
+export { assertConfigIdentity, CONFIG_IDENTITY_BYTES } from "./runtime/config-identity";
 export { ResourceRegistry, ResourceRegistryError } from "./runtime/resource-registry";
 export { isConfigurationSnapshot, resolveConfigurationSnapshot } from "./runtime/configuration-snapshot";
 export {
@@ -31,8 +32,10 @@ export { createRuntimeCoreTools as createCoreTools } from "./runtime/core-tools"
 
 export type {
   AgentConfiguration,
+  AgentGenerationOptions,
   ConfigurationSnapshot,
   DefinitionLayer,
+  InlineAgentDefinition,
 } from "./runtime/configuration-snapshot";
 export type {
   AgentDefinition,
@@ -61,6 +64,8 @@ export type {
   RetentionResult,
   RunClaim,
   RunRecord,
+  RunOnceOptions,
+  RunOnceResult,
 } from "./runtime/contracts";
 export type {
   AnyRuntimeError,
@@ -92,6 +97,7 @@ export type {
   ResourceRegistryErrorCode,
   ResourceSourceId,
   ResourceView,
+  ResourceViewInput,
   ResolvedResourceView,
 } from "./runtime/resource-registry";
 export type { PhaseRegistry } from "./harness/phases/types";

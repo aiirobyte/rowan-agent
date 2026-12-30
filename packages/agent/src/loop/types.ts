@@ -1,5 +1,6 @@
 import type { ToolCallPhase, Tool, BeforeToolCall, AfterToolCall, EntryPhaseSpec } from "../runtime/contracts";
 import type { AgentMessage, Skill } from "../protocol/agent";
+import type { AgentGenerationOptions } from "../runtime/configuration-snapshot";
 import type {
   ModelRef,
   StreamFn,
@@ -7,7 +8,6 @@ import type {
   LlmToolCall,
   StreamBlock,
   JsonObject,
-  ThinkingLevel,
 } from "@rowan-agent/models";
 import type { PhaseContext, PhaseExecutionIdentity, PhaseInvocation, PhaseOutput, PhaseStatus, PhaseRegistry } from "../harness/phases/types";
 import type { RunInteractionDriver, RunInteractionState } from "../harness/phases/interactions";
@@ -124,8 +124,7 @@ export type AgentContext = {
 
 export type AgentConfig = {
   model: ModelRef;
-  thinkingLevel?: ThinkingLevel;
-  providerOptions?: JsonObject;
+  generation?: AgentGenerationOptions;
   stream: StreamFn;
   context: AgentContext;
   /** Durable Run identity passed to generated Phase callbacks. */

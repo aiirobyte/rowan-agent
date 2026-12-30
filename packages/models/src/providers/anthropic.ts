@@ -13,6 +13,7 @@ import type {
   AssistantMessagePartial,
   ThinkingLevel,
   Model,
+  ModelServiceTier,
 } from "../protocol";
 import { createProviderCallContext, ZERO_COST } from "../protocol";
 import { calculateCost, totalTokenCount } from "../models";
@@ -25,6 +26,7 @@ import {
   asNonNegativeInt,
   normalizeBaseUrl,
   payloadError,
+  providerConfigFromModel,
   resolveBaseProviderConfig,
 } from "./shared";
 
@@ -32,7 +34,7 @@ import {
 // Config
 // ---------------------------------------------------------------------------
 
-export type AnthropicConfig = Omit<BaseProviderConfig, "temperature"> & {
+export type AnthropicConfig = BaseProviderConfig & {
   thinking?: { budgetTokens: number };
 };
 
@@ -60,19 +62,37 @@ const EFFORTS: Record<Exclude<ThinkingLevel, "off">, "low" | "medium" | "high" |
 const REDACTED_PREFIX = "anthropic-redacted:";
 
 /**
- * Claude 4.6 and later reason with adaptive thinking plus `output_config.effort`;
- * `budget_tokens` is rejected from 4.7 on. Earlier and unknown models keep the
- * budget form, which Anthropic-compatible gateways also accept.
+ * Claude 4.6 and later default to adaptive thinking plus `output_config.effort`;
+ * `budget_tokens` is rejected from 4.7 on. Explicit `thinkingMode: "budget"` is
+ * a host-requested override that keeps the budget form, which
+ * Anthropic-compatible gateways also accept.
  */
 function usesAdaptiveThinking(model: string): boolean {
   return /claude-(?:opus|sonnet)-4-(?:[6-9]|\d{2})|claude-(?:opus|sonnet|fable|mythos)-[5-9]/.test(model);
 }
 
+function clampThinkingBudget(budget: number, maxTokens: number): number | undefined {
+  if (budget < 1024) return undefined;
+  const available = Math.max(0, maxTokens - 1024);
+  if (available < 1024) return undefined;
+  return Math.min(Math.floor(budget), available);
+}
+
 function thinkingBudgetForLevel(level: ThinkingLevel, maxTokens: number): number | undefined {
   if (level === "off") return undefined;
-  const available = Math.max(0, maxTokens - 1024);
-  const budget = Math.min(DEFAULT_THINKING_BUDGETS[level], available);
-  return budget >= 1024 ? budget : undefined;
+  return clampThinkingBudget(DEFAULT_THINKING_BUDGETS[level], maxTokens);
+}
+
+function anthropicServiceTier(serviceTier: ModelServiceTier | undefined): "auto" | "standard_only" | undefined {
+  switch (serviceTier) {
+    case "auto":
+    case "priority":
+      return "auto";
+    case "default":
+      return "standard_only";
+    case "flex":
+      return undefined;
+  }
 }
 
 type ThinkingRequest =
@@ -80,16 +100,32 @@ type ThinkingRequest =
   | { type: "enabled"; budgetTokens: number };
 
 function resolveThinking(config: AnthropicConfig, request: LlmRequest, maxTokens: number): ThinkingRequest | undefined {
+  const mode = request.thinkingMode ?? config.thinkingMode;
   const level = request.thinkingLevel ?? (config.thinking ? undefined : config.thinkingLevel);
-  if (level === undefined) {
-    if (!config.thinking) return undefined;
-    return usesAdaptiveThinking(config.model)
-      ? { type: "adaptive", effort: "high" }
-      : { type: "enabled", budgetTokens: config.thinking.budgetTokens };
+  if (mode === "none" || level === "off") return undefined;
+
+  const explicitBudget = request.thinkingBudget ?? config.thinkingBudget;
+  const adaptive = mode === "adaptive"
+    || mode === "effort"
+    || (mode === undefined && usesAdaptiveThinking(config.model));
+
+  if (mode === "budget" || (mode === undefined && !adaptive && (level !== undefined || explicitBudget !== undefined))) {
+    const budgetTokens = explicitBudget !== undefined
+      ? clampThinkingBudget(explicitBudget, maxTokens)
+      : level !== undefined
+        ? thinkingBudgetForLevel(level, maxTokens)
+        : config.thinking
+          ? clampThinkingBudget(config.thinking.budgetTokens, maxTokens)
+          : undefined;
+    return budgetTokens === undefined ? undefined : { type: "enabled", budgetTokens };
   }
-  if (level === "off") return undefined;
-  if (usesAdaptiveThinking(config.model)) return { type: "adaptive", effort: EFFORTS[level] };
-  const budgetTokens = thinkingBudgetForLevel(level, maxTokens);
+
+  if (adaptive) {
+    return { type: "adaptive", effort: level !== undefined ? EFFORTS[level] : "high" };
+  }
+
+  if (!config.thinking) return undefined;
+  const budgetTokens = clampThinkingBudget(config.thinking.budgetTokens, maxTokens);
   return budgetTokens === undefined ? undefined : { type: "enabled", budgetTokens };
 }
 
@@ -108,13 +144,16 @@ type AnthropicToolResultContentBlock =
   | { type: "text"; text: string }
   | { type: "image"; source: { type: "base64"; media_type: string; data: string } };
 
-type AnthropicContentBlock =
+type AnthropicCacheControl = { type: "ephemeral"; ttl?: "1h" };
+
+type AnthropicContentBlock = (
   | { type: "text"; text: string }
   | { type: "image"; source: { type: "base64"; media_type: string; data: string } }
   | { type: "thinking"; thinking: string; signature: string }
   | { type: "redacted_thinking"; data: string }
   | { type: "tool_use"; id: string; name: string; input: unknown }
-  | { type: "tool_result"; tool_use_id: string; content: string | AnthropicToolResultContentBlock[]; is_error?: boolean };
+  | { type: "tool_result"; tool_use_id: string; content: string | AnthropicToolResultContentBlock[]; is_error?: boolean }
+) & { cache_control?: AnthropicCacheControl };
 
 type AnthropicMessage =
   | { role: "user"; content: string | AnthropicContentBlock[] }
@@ -174,6 +213,7 @@ function convertTools(tools: LlmToolDefinition[]): Array<{
   name: string;
   description: string;
   input_schema: Record<string, unknown>;
+  cache_control?: AnthropicCacheControl;
 }> {
   return tools.map((tool) => ({
     name: tool.name,
@@ -193,22 +233,52 @@ function convertToolChoice(choice: LlmToolChoice): Record<string, unknown> {
   return { type: "tool", name: choice.name };
 }
 
+function resolveCacheControl(config: AnthropicConfig, request: LlmRequest): AnthropicCacheControl | undefined {
+  const retention = request.cacheRetention ?? config.cacheRetention ?? "short";
+  if (retention === "none") return undefined;
+  return retention === "long" ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" };
+}
+
+function applyMessageCacheControl(
+  messages: AnthropicMessage[],
+  cacheControl: AnthropicCacheControl | undefined,
+): void {
+  if (!cacheControl || messages.length === 0) return;
+  const last = messages[messages.length - 1]!;
+  if (last.role !== "user") return;
+  if (typeof last.content === "string") {
+    last.content = [{ type: "text", text: last.content, cache_control: cacheControl }];
+    return;
+  }
+  const block = last.content[last.content.length - 1];
+  if (block) block.cache_control = cacheControl;
+}
+
 // ---------------------------------------------------------------------------
 // Body construction
 // ---------------------------------------------------------------------------
 
 function buildRequestBody(config: AnthropicConfig, request: LlmRequest): Record<string, unknown> {
   const maxTokens = request.maxTokens ?? config.maxTokens ?? DEFAULT_MAX_TOKENS;
+  const cacheControl = resolveCacheControl(config, request);
+  const messages = convertMessages(request.messages);
+  applyMessageCacheControl(messages, cacheControl);
   const body: Record<string, unknown> = {
     model: config.model,
-    messages: convertMessages(request.messages),
+    messages,
     max_tokens: maxTokens,
     stream: true,
   };
 
-  if (request.system) body.system = request.system;
+  if (request.system) {
+    body.system = cacheControl
+      ? [{ type: "text", text: request.system, cache_control: cacheControl }]
+      : request.system;
+  }
   if (request.tools && request.tools.length > 0) {
-    body.tools = convertTools(request.tools);
+    const tools = convertTools(request.tools);
+    if (cacheControl) tools[tools.length - 1]!.cache_control = cacheControl;
+    body.tools = tools;
     if (request.toolChoice) body.tool_choice = convertToolChoice(request.toolChoice);
   }
   const thinking = resolveThinking(config, request, maxTokens);
@@ -218,9 +288,16 @@ function buildRequestBody(config: AnthropicConfig, request: LlmRequest): Record<
   } else if (thinking) {
     body.thinking = { type: "enabled", budget_tokens: thinking.budgetTokens };
   }
+  const topP = request.topP ?? config.topP;
+  if (topP !== undefined && !thinking) body.top_p = topP;
+  const stopSequences = request.stopSequences ?? config.stopSequences;
+  if (stopSequences && stopSequences.length > 0) body.stop_sequences = [...stopSequences];
+  const serviceTier = anthropicServiceTier(request.serviceTier ?? config.serviceTier);
+  if (serviceTier !== undefined) body.service_tier = serviceTier;
+  const temperature = request.temperature ?? config.temperature;
   // Sampling parameters are incompatible with thinking and removed on 4.7+.
-  if (request.temperature !== undefined && !thinking && !usesAdaptiveThinking(config.model)) {
-    body.temperature = request.temperature;
+  if (temperature !== undefined && !thinking && !usesAdaptiveThinking(config.model)) {
+    body.temperature = temperature;
   }
 
   return body;
@@ -473,18 +550,6 @@ export function createAnthropicStream(config: AnthropicConfig): StreamFn {
  * Resolves config from the Model descriptor and environment.
  */
 export const streamAnthropic: ProviderStreamFn = (model, request, ctx) => {
-  const config = resolveAnthropicConfig({
-    baseUrl: model.baseUrl,
-    model: model.id,
-    apiKey: model.apiKey,
-    auth: model.auth,
-    providerId: model.provider,
-    thinkingLevel: model.thinkingLevel,
-    timeoutMs: model.timeoutMs,
-    maxRetries: model.maxRetries,
-    retryDelayMs: model.retryDelayMs,
-    headers: model.headers,
-    cost: model.cost,
-  });
+  const config = resolveAnthropicConfig(providerConfigFromModel(model));
   return streamAnthropicMessages(config, request, ctx, model);
 };

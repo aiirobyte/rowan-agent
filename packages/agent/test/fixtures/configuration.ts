@@ -70,15 +70,21 @@ type ConfigurationInput = Readonly<{
   additionalContexts?: AgentConfiguration["additionalContexts"];
 }>;
 
+export type TestAgentConfiguration = AgentConfiguration & Readonly<{
+  identity: string;
+  definition: Readonly<{ name: string }>;
+  resourceView: ResourceView;
+}>;
+
 /** Build the configuration request shape the public Runtime seam takes. */
-export function configuration(input: ConfigurationInput): AgentConfiguration {
+export function configuration(input: ConfigurationInput): TestAgentConfiguration {
   const { identity, definition, view, ...rest } = input;
   return {
     identity,
     definition: { name: definition },
     resourceView: view,
     ...rest,
-  } as AgentConfiguration;
+  } as TestAgentConfiguration;
 }
 
 /** The Definition a test Agent runs as, unless it says otherwise. */

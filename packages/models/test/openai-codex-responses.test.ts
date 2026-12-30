@@ -129,9 +129,9 @@ test("openai-codex-responses sends the Codex URL, headers, and body contract", a
     tool_choice: "auto",
     parallel_tool_calls: true,
     prompt_cache_key: "session-123",
-    temperature: 0.2,
     reasoning: { effort: "high", summary: "auto" },
   });
+  expect(body.temperature).toBeUndefined();
   expect(Array.isArray(body.tools)).toBe(true);
   expect(body.max_output_tokens).toBeUndefined();
 });

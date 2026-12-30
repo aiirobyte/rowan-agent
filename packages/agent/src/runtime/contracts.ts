@@ -1,4 +1,8 @@
 import Type from "typebox";
+import {
+  THINKING_LEVELS,
+  validateModelGenerationOptions,
+} from "@rowan-agent/models";
 import type {
   AudioBlock,
   ContentBlock,
@@ -62,13 +66,19 @@ import type { Skill } from "../protocol";
 import type { Phase, PhaseRegistry } from "../harness/phases/types";
 import type { RunInteraction, RunInteractionDriver, RunInteractionKind, RunInteractionRequest } from "../harness/phases/interactions";
 import type { AgentDefinition } from "../harness/definitions";
+import { normalizeInlineAgentDefinition } from "../harness/definitions";
+import {
+  normalizeResourceView,
+} from "./resource-registry";
 import type {
   LoadInput,
   LoadResult,
 } from "./resource-registry";
 import type { RuntimeBootstrapRegistry } from "./extension-lifetime";
 import type { AgentConfiguration, ConfigurationSnapshot } from "./configuration-snapshot";
+import { assertConfigIdentity } from "./config-identity";
 import { assertJsonValue, assertUtf8ByteLimit, canonicalJson, isJsonValue } from "./json";
+import { validateMaxAttempts } from "../loop/types";
 
 export type {
   AgentId,
@@ -163,16 +173,6 @@ export type ContextCompactionRecord = Readonly<{
   configuration?: Readonly<{ token: ConfigToken; digest: string }>;
   createdAt: string;
 }>;
-
-const THINKING_LEVELS = [
-  "off",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-] as const satisfies readonly ThinkingLevel[];
 
 export function thinkingLevelFromUserInput(input: UserInput): ThinkingLevel | undefined {
   return typeof input === "string" ? undefined : input.thinkingLevel;
@@ -399,6 +399,7 @@ export type ConfigPutResult = Readonly<{ kind: "stored"; token: string } | { kin
 export interface ConfigProvider {
   put(input: { agentId: AgentId; agentMetadata?: JsonObject; config: AgentConfiguration | ConfigurationSnapshot; operationId: string; signal: AbortSignal }): Promise<ConfigPutResult>;
   resolve(input: { agentId: AgentId; agentMetadata?: JsonObject; token: ConfigToken; signal: AbortSignal }): Promise<ConfigResolution>;
+  delete?(input: { agentId: AgentId; signal: AbortSignal }): Promise<void> | void;
 }
 export interface OwnedStore {
   readonly lease: OwnerLease;
@@ -556,6 +557,27 @@ export interface AgentRun {
   respondInteraction(input: { interactionId: string; input?: JsonValue; cancel?: boolean; metadata?: JsonObject }): Promise<void>;
   cancel(reason?: string): Promise<RunBoundary>;
 }
+export type RunOnceOptions = Readonly<{
+  /** Optional caller-chosen AgentId (useful when an extension provider keys per-run resources by agentId). */
+  agentId?: AgentId;
+  metadata?: JsonObject;
+  scope?: ScopeRef;
+  cwd?: string;
+  phasePayload?: JsonValue;
+  entryPhases?: readonly EntryPhaseSpec[];
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}>;
+
+export type RunOnceResult = Readonly<{
+  agentId: AgentId;
+  runId: RunId;
+  outcome: Outcome;
+  output?: AssistantMessage;
+  messages: readonly Message[];
+  usage?: LlmTokenUsage;
+}>;
+
 export interface AgentRuntime {
   readonly host: import("../extensions").ExtensionHost;
   loadAgents(input: LoadInput<AgentDefinition>): Promise<LoadResult>;
@@ -601,12 +623,16 @@ export interface AgentRuntime {
   consume(input: { consumerId: string; signal: AbortSignal; onEvent(event: DurableRunEvent, context: Readonly<{ signal: AbortSignal }>): void | Promise<void> }): Promise<DurableConsumer>;
   /** Called after an Extension registers, replaces or unregisters a Provider in the model registry. */
   onProvidersChanged(listener: () => void): () => void;
+  runOnce(
+    config: AgentConfiguration,
+    input: UserInput,
+    options?: RunOnceOptions,
+  ): Promise<RunOnceResult>;
   close(): Promise<void>;
 }
 export type ConsumerRegistration = Readonly<{ cursor?: EventCursor; waterline: EventCursor }>;
 
 const METADATA_LIMIT = 64 * 1024;
-const IDENTITY_LIMIT = 256;
 function isRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== "object") return false;
   const prototype = Object.getPrototypeOf(value);
@@ -639,6 +665,15 @@ export function assertEntryPhases(value: unknown, argument = "entryPhases"): ass
       assertJsonValue(item.payload, `${argument}.payload`);
     }
   }
+}
+export function assertStartOptions(options: Readonly<{
+  phasePayload?: JsonValue;
+  entryPhases?: ReadonlyArray<EntryPhaseSpec>;
+}>): void {
+  if (options.phasePayload !== undefined && options.entryPhases !== undefined) {
+    throw new TypeError("phasePayload and entryPhases are mutually exclusive");
+  }
+  if (options.entryPhases !== undefined) assertEntryPhases(options.entryPhases);
 }
 function isText(value: unknown): boolean { return isRecord(value) && value.type === "text" && typeof value.text === "string"; }
 function isImage(value: unknown): boolean { return isRecord(value) && value.type === "image" && typeof value.data === "string" && typeof value.mimeType === "string"; }
@@ -762,21 +797,35 @@ export function assertValidRunSnapshot(value: unknown, options: { committedMessa
       throw new TypeError("Invalid Run state");
   }
 }
-export function assertAgentConfiguration(config: AgentConfiguration): void {
-  if (typeof config.identity !== "string" || config.identity.length === 0) throw new TypeError("config.identity must be non-empty");
-  assertUtf8ByteLimit(config.identity, IDENTITY_LIMIT, "config.identity");
-  if (!config.definition || typeof config.definition.name !== "string" || config.definition.name.trim() === "") {
-    throw new TypeError("config.definition.name must be non-empty");
+export type ValidatedAgentConfiguration = Readonly<{
+  definition: AgentConfiguration["definition"];
+  resourceView: ReturnType<typeof normalizeResourceView>;
+  generation?: NonNullable<AgentConfiguration["generation"]>;
+}>;
+
+export function validateAgentConfiguration(config: AgentConfiguration): ValidatedAgentConfiguration {
+  if (!config || typeof config !== "object") throw new TypeError("config is invalid");
+  if (config.identity !== undefined) assertConfigIdentity(config.identity);
+  let definition: AgentConfiguration["definition"];
+  if (!config.definition || typeof config.definition !== "object") {
+    throw new TypeError("config.definition is invalid");
   }
-  const view = config.resourceView;
-  if (!view || !Array.isArray(view.agents) || !Array.isArray(view.tools) || !Array.isArray(view.skills) || !Array.isArray(view.phases)) {
-    throw new TypeError("config.resourceView is invalid");
-  }
-  for (const [kind, ids] of Object.entries(view)) {
-    for (const sourceId of ids as readonly unknown[]) {
-      if (typeof sourceId !== "string" || sourceId.trim() === "") throw new TypeError(`config.resourceView.${kind} contains an invalid Source ID`);
+  if ("inline" in config.definition) {
+    definition = { inline: normalizeInlineAgentDefinition(config.definition.inline) };
+  } else {
+    if (typeof config.definition.name !== "string" || config.definition.name.trim() === "") {
+      throw new TypeError("config.definition.name must be non-empty");
     }
+    if (config.definition.layer !== undefined && !isRecord(config.definition.layer)) {
+      throw new TypeError("config.definition.layer must be an object");
+    }
+    definition = config.definition;
   }
+  const resourceView = normalizeResourceView(config.resourceView);
+  validateMaxAttempts(config.maxAttempts);
+  const generation = config.generation === undefined
+    ? undefined
+    : validateAgentGenerationOptions(config.generation);
   for (const context of config.contexts ?? []) {
     if (typeof context.name !== "string" || context.name.trim() === "") throw new TypeError("Context candidate name must be non-empty");
     assertJsonValue(context.value, `Context candidate "${context.name}" value`);
@@ -785,7 +834,35 @@ export function assertAgentConfiguration(config: AgentConfiguration): void {
     if (typeof context.name !== "string" || context.name.trim() === "") throw new TypeError("Additional Context candidate name must be non-empty");
     assertJsonValue(context.value, `Additional Context candidate "${context.name}" value`);
   }
+  return {
+    definition,
+    resourceView,
+    ...(generation === undefined ? {} : { generation }),
+  };
 }
+
+export function assertAgentConfiguration(config: AgentConfiguration): void {
+  validateAgentConfiguration(config);
+}
+
+function validateAgentGenerationOptions(generation: unknown): NonNullable<AgentConfiguration["generation"]> {
+  if (!isRecord(generation) || Array.isArray(generation)) throw new TypeError("config.generation must be an object");
+  const picked = validateModelGenerationOptions(generation, "config.generation", {
+    rejectUnknown: true,
+    extraKeys: ["providerOptions"],
+  });
+  if (generation.providerOptions !== undefined
+    && (!isRecord(generation.providerOptions) || !isJsonValue(generation.providerOptions))) {
+    throw new TypeError("config.generation.providerOptions must be a JSON object");
+  }
+  return {
+    ...picked,
+    ...(generation.providerOptions === undefined
+      ? {}
+      : { providerOptions: generation.providerOptions as JsonObject }),
+  };
+}
+
 export function assertToolExecutionResult(value: unknown): asserts value is ToolResult {
   if (!isToolResult(value)) throw new TypeError("Tool result must be JSON-safe and contain no Runtime identity");
 }

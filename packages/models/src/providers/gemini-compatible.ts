@@ -26,6 +26,7 @@ import {
   asNonNegativeInt,
   normalizeBaseUrl,
   payloadError,
+  providerConfigFromModel,
   resolveBaseProviderConfig,
 } from "./shared";
 
@@ -233,7 +234,7 @@ function usesThinkingLevel(modelId: string): boolean {
     || /gemma-?4/.test(id);
 }
 
-function thinkingLevel(level: ThinkingLevel): "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" {
+function thinkingLevel(level: Exclude<ThinkingLevel, "off">): "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" {
   switch (level) {
     case "minimal": return "MINIMAL";
     case "low": return "LOW";
@@ -241,7 +242,6 @@ function thinkingLevel(level: ThinkingLevel): "MINIMAL" | "LOW" | "MEDIUM" | "HI
     case "high":
     case "xhigh":
     case "max": return "HIGH";
-    case "off": return "MINIMAL";
   }
 }
 
@@ -263,9 +263,18 @@ function convertThinking(
   config: GeminiCompatibleConfig,
   request: LlmRequest,
 ): Record<string, unknown> | undefined {
+  const mode = request.thinkingMode ?? config.thinkingMode;
   const level = request.thinkingLevel ?? config.thinkingLevel;
+  if (mode === "none" || level === "off") {
+    return usesThinkingLevel(config.model) ? { thinkingLevel: "MINIMAL" } : { thinkingBudget: 0 };
+  }
+  const explicitBudget = request.thinkingBudget ?? config.thinkingBudget;
+  if (explicitBudget !== undefined) {
+    return explicitBudget > 0
+      ? { includeThoughts: true, thinkingBudget: explicitBudget }
+      : { thinkingBudget: explicitBudget };
+  }
   if (level === undefined) return undefined;
-  if (level === "off") return { thinkingBudget: 0 };
   if (usesThinkingLevel(config.model)) {
     return { includeThoughts: true, thinkingLevel: thinkingLevel(level) };
   }
@@ -279,8 +288,12 @@ function buildRequestBody(
   const generationConfig: Record<string, unknown> = {};
   const temperature = request.temperature ?? config.temperature;
   const maxTokens = request.maxTokens ?? config.maxTokens;
+  const topP = request.topP ?? config.topP;
+  const stopSequences = request.stopSequences ?? config.stopSequences;
   if (temperature !== undefined) generationConfig.temperature = temperature;
   if (maxTokens !== undefined) generationConfig.maxOutputTokens = maxTokens;
+  if (topP !== undefined) generationConfig.topP = topP;
+  if (stopSequences && stopSequences.length > 0) generationConfig.stopSequences = [...stopSequences];
   const thinking = convertThinking(config, request);
   if (thinking) generationConfig.thinkingConfig = thinking;
 
@@ -518,18 +531,6 @@ export function createGeminiCompatibleStream(config: GeminiCompatibleConfig): St
 }
 
 export const streamGeminiCompatible: ProviderStreamFn = (model, request, ctx) => {
-  const config = resolveGeminiCompatibleConfig({
-    baseUrl: model.baseUrl,
-    model: model.id,
-    apiKey: model.apiKey,
-    auth: model.auth,
-    providerId: model.provider,
-    thinkingLevel: model.thinkingLevel,
-    timeoutMs: model.timeoutMs,
-    maxRetries: model.maxRetries,
-    retryDelayMs: model.retryDelayMs,
-    headers: model.headers,
-    cost: model.cost,
-  });
+  const config = resolveGeminiCompatibleConfig(providerConfigFromModel(model));
   return streamGemini(config, request, ctx, model);
 };

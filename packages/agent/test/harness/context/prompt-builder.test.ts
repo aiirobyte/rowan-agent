@@ -59,13 +59,13 @@ test("buildModelRequest returns a valid LlmRequest with system, messages, and to
 });
 
 test("buildModelRequest forwards the selected ThinkingLevel", () => {
-  const req = buildModelRequest(createTestInput(), { thinkingLevel: "high" });
+  const req = buildModelRequest(createTestInput(), { generation: { thinkingLevel: "high" } });
 
   expect(req.thinkingLevel).toBe("high");
 });
 
 test("buildModelRequest forwards providerOptions", () => {
-  const req = buildModelRequest(createTestInput(), { providerOptions: { mode: "read-only" } });
+  const req = buildModelRequest(createTestInput(), { generation: { providerOptions: { mode: "read-only" } } });
 
   expect(req.providerOptions).toEqual({ mode: "read-only" });
 });

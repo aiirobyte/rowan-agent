@@ -27,6 +27,7 @@ import {
   normalizeBaseUrl,
   normalizeUsage,
   openAIReasoningEffort,
+  providerConfigFromModel,
   type RawUsage,
   resolveBaseProviderConfig,
   sanitizeToolInput,
@@ -199,31 +200,40 @@ function buildRequestBody(
   const input = convertMessages(request.messages);
 
   if (variant === "codex") {
+    const verbosity = request.verbosity ?? config.verbosity ?? "low";
     const body: Record<string, unknown> = {
       model: config.model,
       input,
       stream: true,
       store: false,
       instructions: request.system ?? "You are a helpful assistant.",
-      text: { verbosity: "low" },
+      text: { verbosity },
       include: ["reasoning.encrypted_content"],
       tool_choice: "auto",
       parallel_tool_calls: true,
     };
-    if (request.sessionId) {
+    const cacheRetention = request.cacheRetention ?? config.cacheRetention;
+    if (cacheRetention === "long") body.prompt_cache_retention = "24h";
+    else if (cacheRetention === "short") body.prompt_cache_retention = "in_memory";
+    if (request.sessionId && cacheRetention !== "none") {
       body.prompt_cache_key = Array.from(request.sessionId).slice(0, 64).join("");
     }
-    const temperature = request.temperature ?? config.temperature;
-    if (temperature !== undefined) body.temperature = temperature;
-    if (request.tools && request.tools.length > 0) {
-      body.tools = convertTools(request.tools);
-    }
+    const thinkingMode = request.thinkingMode ?? config.thinkingMode;
     const requestedThinkingLevel = request.thinkingLevel ?? config.thinkingLevel;
-    const reasoningEffort = requestedThinkingLevel === "off"
+    const reasoningEffort = thinkingMode === "none" || requestedThinkingLevel === "off"
       ? undefined
       : requestedThinkingLevel ?? config.reasoningEffort;
     if (reasoningEffort) {
       body.reasoning = { effort: openAIReasoningEffort(reasoningEffort), summary: "auto" };
+    }
+    const temperature = request.temperature ?? config.temperature;
+    if (temperature !== undefined && !reasoningEffort) body.temperature = temperature;
+    const topP = request.topP ?? config.topP;
+    if (topP !== undefined && !reasoningEffort) body.top_p = topP;
+    const serviceTier = request.serviceTier ?? config.serviceTier;
+    if (serviceTier !== undefined) body.service_tier = serviceTier;
+    if (request.tools && request.tools.length > 0) {
+      body.tools = convertTools(request.tools);
     }
     return body;
   }
@@ -244,19 +254,36 @@ function buildRequestBody(
     body.max_output_tokens = request.maxTokens ?? config.maxTokens;
   }
 
-  if (request.tools && request.tools.length > 0) {
-    body.tools = convertTools(request.tools);
-    if (request.toolChoice) body.tool_choice = convertToolChoice(request.toolChoice);
-  }
+  const verbosity = request.verbosity ?? config.verbosity;
+  if (verbosity !== undefined) body.text = { verbosity };
 
+  const serviceTier = request.serviceTier ?? config.serviceTier;
+  if (serviceTier !== undefined) body.service_tier = serviceTier;
+
+  const cacheRetention = request.cacheRetention ?? config.cacheRetention;
+  if (cacheRetention === "long") body.prompt_cache_retention = "24h";
+  else if (cacheRetention === "short") body.prompt_cache_retention = "in_memory";
+
+  const thinkingMode = request.thinkingMode ?? config.thinkingMode;
   const requestedThinkingLevel = request.thinkingLevel ?? config.thinkingLevel;
-  const reasoningEffort = requestedThinkingLevel === "off"
+  const reasoningEffort = thinkingMode === "none" || requestedThinkingLevel === "off"
     ? undefined
     : requestedThinkingLevel ?? config.reasoningEffort;
   if (reasoningEffort) {
     body.reasoning = { effort: openAIReasoningEffort(reasoningEffort), summary: "auto" };
     body.include = ["reasoning.encrypted_content"];
   }
+
+  const topP = request.topP ?? config.topP;
+  if (topP !== undefined && !reasoningEffort) body.top_p = topP;
+
+  if (request.tools && request.tools.length > 0) {
+    body.tools = convertTools(request.tools);
+    if (request.toolChoice) body.tool_choice = convertToolChoice(request.toolChoice);
+  }
+
+  const temperature = request.temperature ?? config.temperature;
+  if (temperature !== undefined && !reasoningEffort) body.temperature = temperature;
 
   return body;
 }
@@ -659,35 +686,11 @@ export function createOpenAICodexResponsesStream(config: OpenAIResponsesConfig):
  * Resolves config from the Model descriptor and environment.
  */
 export const streamOpenAIResponses: ProviderStreamFn = (model, request, ctx) => {
-  const config = resolveOpenAIResponsesConfig({
-    baseUrl: model.baseUrl,
-    model: model.id,
-    apiKey: model.apiKey,
-    auth: model.auth,
-    providerId: model.provider,
-    thinkingLevel: model.thinkingLevel,
-    timeoutMs: model.timeoutMs,
-    maxRetries: model.maxRetries,
-    retryDelayMs: model.retryDelayMs,
-    headers: model.headers,
-    cost: model.cost,
-  });
+  const config = resolveOpenAIResponsesConfig(providerConfigFromModel(model));
   return streamResponses(config, request, ctx, model);
 };
 
 export const streamOpenAICodexResponses: ProviderStreamFn = (model, request, ctx) => {
-  const config = resolveOpenAICodexResponsesConfig({
-    baseUrl: model.baseUrl,
-    model: model.id,
-    apiKey: model.apiKey,
-    auth: model.auth,
-    providerId: model.provider,
-    thinkingLevel: model.thinkingLevel,
-    timeoutMs: model.timeoutMs,
-    maxRetries: model.maxRetries,
-    retryDelayMs: model.retryDelayMs,
-    headers: model.headers,
-    cost: model.cost,
-  });
+  const config = resolveOpenAICodexResponsesConfig(providerConfigFromModel(model));
   return streamResponses(config, request, ctx, model, "codex");
 };

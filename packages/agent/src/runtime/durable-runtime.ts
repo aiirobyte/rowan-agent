@@ -1,108 +1,81 @@
-import type { ToolCallPhase } from "./contracts";
-import { mkdir, chmod, writeFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
-import { join } from "node:path";
-import { createModelStream, isValidToolProgress } from "@rowan-agent/models";
-import type { AgentMessage } from "../protocol/agent";
-import type { ModelRef, StreamFn } from "@rowan-agent/models";
-import { createId, combineSignals, withAbort } from "../utils";
-import { executeOnce } from "./execution";
+import type { ScopeRef } from "@rowan-agent/models";
+import type { AgentId, ConfigToken, ContextConfiguration, JsonObject, JsonValue, Message, MessageId, RunId, UserContent } from "../runtime-events";
+import { createId, deferred, type Deferred } from "../utils";
+import type { AgentDefinition } from "../harness/definitions";
+import { COMPACT_PHASE_ID, DEFAULT_PHASE_ID } from "../harness/phases/core-phases";
+import { preparePhasePayload } from "../harness/phases/input";
+import type { Phase } from "../harness/phases/types";
+import { RunInteractionCancelledError, type RunInteractionRequest } from "../harness/phases/interactions";
+import type { Skill } from "../protocol/agent";
+import { InMemoryExtensionHost } from "../extensions/host";
+import type { ExtensionHost } from "../extensions/types";
 import { ConfigCommandService } from "./config-commands";
 import type {
+  AgentDeletionRequest,
   AgentRecord,
   AgentRun,
   AgentRuntime as AgentRuntimeContract,
   AgentRuntimeOptions,
   AgentSummary,
+  ConfigProvider,
+  ContextStatus,
   DurableConsumer,
   DurableRunEvent,
   EntryPhaseSpec,
   EventCursor,
+  ExecutionToken,
+  HistorySeed,
+  InvocationCatalogEntry,
+  InvocationSource,
+  MessageRevisionResult,
+  OwnedStore,
   Page,
   RunBoundary,
   RunEvent,
+  RunOnceOptions,
+  RunOnceResult,
   RunRecord,
   RunSnapshot,
   RunState,
   RunSummary,
-  BeforeToolCall,
-  BeforeToolCallDecision,
-  AfterToolCall,
-  MessageRevisionResult,
-  HistorySeed,
   Tool as DurableTool,
   UserInput,
-  InvocationCatalogEntry,
-  InvocationSource,
-  ContextCompactionRecord,
-  ContextStatus,
 } from "./contracts";
-import {
-  assertEntryPhases,
-  assertMetadata,
-  assertToolExecutionResult,
-  providerOptionsFromUserInput,
-  thinkingLevelFromUserInput,
-} from "./contracts";
-import type {
-  ContentBlock,
-  LlmToolCall,
-  ScopeRef,
-  StreamBlock,
-  ToolAnnotations,
-  ToolCall as AcpToolCall,
-  ToolCallContent,
-  ToolCallLocation,
-  ToolCallOptions,
-  ToolCallStatus,
-  ToolCallUpdate,
-  ToolKind,
-  ToolProgress,
-  ToolResult,
-} from "@rowan-agent/models";
-import type { AgentId, AssistantMessage, ContextConfiguration, ExecutionId, JsonObject, JsonValue, Message, MessageId, OutcomeId, RunId, RunFailure, ToolCallId, UserContent } from "../runtime-events";
-import { RuntimeError } from "./errors";
-import type { ToolBatchRunner, ToolRunnerInput } from "../loop/types";
-import { pageAgents, pageRuns } from "./read-models";
-import { PARALLEL_PHASE_METADATA_KEY, projectAssistantMessage, projectModelContext, renderInteractionText } from "./model-context";
-import { assembleRegisteredExtensions } from "./extensions";
+import { assertMetadata, assertStartOptions } from "./contracts";
 import { InMemoryConfigProvider } from "./config-provider";
-import { startSessionFilesConsumer } from "./session-files";
-import { CHILD_REPORTS_CONSUMER_ID, childInteractionInput, childOutcomeInput, isSettledChildRun, toolCallOf } from "./child-reports";
-import type { DelegateOptions, DelegateResult } from "../loop/execution";
-import { COMPACT_PHASE_ID, DEFAULT_PHASE_ID } from "../harness/phases/core-phases";
-import { preparePhasePayload } from "../harness/phases/input";
-import { isSchemaParseError, toolErrorMessage } from "../harness/tools";
-import type { PhaseRegistry } from "../harness/phases/types";
-import { RunInteractionBoundary, RunInteractionCancelledError, createRunInteractionDriver, type RunInteractionDriver, type RunInteraction, type RunInteractionRequest } from "../harness/phases/interactions";
-import type { AgentRuntimePort } from "../loop/types";
-import { defaultToolCallContent, hasUserInput, isControlMetadata, isControlRun } from "./durable-store";
-import { assertJsonValue, isJsonValue } from "./json";
 import {
-  mergeToolCall,
-  isValidPresentationOutput,
-  type ToolCallPresentationInput,
-  type ToolCallPresentationOutput,
-  type ToolCallMergeTarget,
-} from "./tool-call-merge";
+  isConfigurationSnapshot,
+  resolveConfigurationSnapshot,
+  type AgentConfiguration,
+  type ConfigurationSnapshot,
+} from "./configuration-snapshot";
+import { DelegationCoordinator } from "./delegation";
+import { DurableToolExecutor } from "./durable-tool-executor";
+import { isControlMetadata, isControlRun } from "./durable-store";
+import { RuntimeError } from "./errors";
+import { assembleRegisteredExtensions } from "./extensions";
+import { RuntimeBootstrapRegistry, RuntimeExtensionLifetime } from "./extension-lifetime";
+import { LiveInteractions } from "./live-interactions";
+import { pageAgents, pageRuns } from "./read-models";
+import type { LoadInput, LoadResult, ResourceKind } from "./resource-registry";
+import {
+  abortError,
+  controlRunPhase,
+  executeDurableRun,
+  isCompactControlRun,
+  isYieldingControlPhaseRun,
+  normalizePhaseRegistry,
+  resolveContextWindowForConfig,
+  runOnceExecution,
+  type ActiveExecution,
+  type DurableRunExecutorHost,
+  type RunOnceHost,
+} from "./run-executor";
+import { startSessionFilesConsumer } from "./session-files";
 import { TransientRunEventHub } from "./transient-run-events";
 import {
-  type LoadInput,
-  type LoadResult,
-  type ResourceKind,
-} from "./resource-registry";
-import { RuntimeBootstrapRegistry, RuntimeExtensionLifetime } from "./extension-lifetime";
-import { InMemoryExtensionHost } from "../extensions/host";
-import type { ExtensionHost } from "../extensions/types";
-import type { AgentDefinition } from "../harness/definitions";
-import type { Phase } from "../harness/phases/types";
-import type { Skill } from "../protocol/agent";
-import { isConfigurationSnapshot, resolveConfigurationSnapshot, type AgentConfiguration, type ConfigurationSnapshot } from "./configuration-snapshot";
-import {
-  configurationDigest,
   configurationView,
   decideContextConfiguration,
-  prefixContextConfiguration,
   type ConfigurationView,
 } from "./turn-configuration";
 
@@ -112,13 +85,6 @@ const MAX_CONSUMER_IDLE_POLL_MS = 250;
 const RUN_STATE_CHECK_INTERVAL_MS = 1_000;
 const OWNER_LEASE_MS = 30_000;
 const OWNER_RENEWAL_MS = 10_000;
-const MAX_INLINE_TOOL_RESULT_BYTES = 16 * 1024;
-
-type Deferred<T = void> = {
-  promise: Promise<T>;
-  resolve(value?: T | PromiseLike<T>): void;
-  reject(error: unknown): void;
-};
 
 type ConsumerSubscription = {
   consumerId: string;
@@ -132,192 +98,9 @@ type ConsumerSubscription = {
   done: Deferred;
 };
 
-type ActiveExecution = Readonly<{
-  controller: AbortController;
-  executionId: ExecutionId;
-  onRevision(revision: number): void;
-  reservedToolCalls: Set<ToolCallId>;
-  startedToolCalls: Set<ToolCallId>;
-  providerToolCalls: Map<string, ToolCallId>;
-}>;
-
-type LiveInteractionWaiter = {
-  interaction: RunInteraction;
-  ready: Promise<void>;
-  markReady(): void;
-  failReady(error: unknown): void;
-  resolve(value: JsonValue): void;
-  reject(error: unknown): void;
-};
-
-type ExecutionToolConfig = Readonly<{
-  tools: readonly DurableTool[];
-  beforeToolCall?: BeforeToolCall;
-  afterToolCall?: AfterToolCall;
-}>;
-
-function combineTurnTools(
-  prefixTools: readonly DurableTool[],
-  turnTools: readonly DurableTool[],
-): DurableTool[] {
-  const turnByName = new Map(turnTools.map((tool) => [tool.name, tool]));
-  const prefixNames = new Set(prefixTools.map(({ name }) => name));
-  return [
-    ...prefixTools.map((tool) => turnByName.get(tool.name) ?? removedTool(tool)),
-    ...turnTools.filter(({ name }) => !prefixNames.has(name)),
-  ];
-}
-
-function removedTool(tool: DurableTool): DurableTool {
-  return {
-    ...tool,
-    execute: async () => ({
-      ok: false,
-      content: null,
-      error: `Tool "${tool.name}" was removed.`,
-    }),
-  };
-}
-
-function createToolInteractionDriver(
-  driver: RunInteractionDriver,
-  input: { toolCallId: ToolCallId; toolCalls: readonly LlmToolCall[]; toolCallIds?: readonly ToolCallId[]; pendingIndex: number; completedResults: readonly ToolResult[] },
-): RunInteractionDriver {
-  const requestedIds = new Set<string>();
-  const stored = driver.checkpoint();
-  const checkpointRecord = stored && typeof stored === "object" && !Array.isArray(stored)
-    ? stored as Record<string, JsonValue>
-    : undefined;
-  const resumed = checkpointRecord?.kind === "tool_call_suspension" && checkpointRecord.toolCallId === input.toolCallId
-    ? checkpointRecord
-    : undefined;
-  return {
-    signal: driver.signal,
-    request(request) {
-      const interaction = driver.request({ ...request, toolCallId: input.toolCallId });
-      requestedIds.add(interaction.id);
-      return interaction;
-    },
-    pending: () => driver.pending(),
-    answers: () => driver.answers(),
-    checkpoint: () => resumed ? resumed.toolCheckpoint : stored,
-    clearCheckpoint: () => driver.clearCheckpoint(),
-    answer: (id, val) => driver.answer?.(id, val),
-    clearAnswer: (id) => driver.clearAnswer?.(id),
-    suspend(options = {}): never {
-      const interactionIds = [...new Set([
-        ...requestedIds,
-        ...driver.pending().filter((interaction) => interaction.toolCallId === input.toolCallId).map(({ id }) => id),
-      ])];
-      const pendingToolCallIds = [...new Set([
-        ...(input.toolCallIds ?? []),
-        ...input.toolCalls.slice(0, input.pendingIndex + 1).map((_, index) => index === input.pendingIndex ? input.toolCallId : undefined),
-      ].filter((id): id is ToolCallId => id !== undefined))];
-      driver.suspend({
-        checkpoint: {
-          kind: "tool_call_suspension",
-          toolCalls: input.toolCalls,
-          pendingIndex: input.pendingIndex,
-          toolCallId: input.toolCallId,
-          toolCallIds: pendingToolCallIds,
-          interactionIds,
-          ...(options.checkpoint === undefined ? {} : { toolCheckpoint: options.checkpoint }),
-          completedResults: input.completedResults,
-        } as unknown as JsonValue,
-      });
-    },
-  };
-}
-
-/** Keep large custom Tool Results out of the model transcript while retaining
- * the complete payload in the per-Agent durable archive. Core read/bash Tools
- * already provide their own richer spill format and are left untouched. */
-async function spillLargeToolResult(
-  result: ToolResult,
-  archiveDir: string | undefined,
-  toolName: string,
-): Promise<ToolResult> {
-  if (!archiveDir) return result;
-  const serialized = typeof result.content === "string"
-    ? result.content
-    : JSON.stringify(result.content, null, 2);
-  if (serialized === undefined) return result;
-  const bytes = new TextEncoder().encode(serialized);
-  if (bytes.byteLength <= MAX_INLINE_TOOL_RESULT_BYTES || /(?:\[Full result:\s+[^\]]+\]|\nFull result:\s+\S+)/.test(serialized)) {
-    return result;
-  }
-  const toolDir = archiveDir;
-  await mkdir(toolDir, { recursive: true, mode: 0o700 });
-  await chmod(toolDir, 0o700).catch(() => undefined);
-  const safeToolName = toolName.replace(/[^a-zA-Z0-9._-]+/g, "_");
-  const path = join(toolDir, `rowan-${safeToolName}-${Date.now()}-${randomUUID()}.log`);
-  await writeFile(path, serialized, { encoding: "utf8", mode: 0o600 });
-  await chmod(path, 0o600).catch(() => undefined);
-  const preview = new TextDecoder().decode(bytes.subarray(0, MAX_INLINE_TOOL_RESULT_BYTES));
-  const truncatedText = `${preview}\n[truncated]\n\n[Full result: ${path}, offset 0]`;
-  if (Array.isArray(result.content)) {
-    return {
-      ...result,
-      content: [{ type: "text", text: truncatedText }],
-    };
-  }
-  if (result.ok) {
-    return {
-      ok: true,
-      content: truncatedText,
-      ...(result.structuredContent !== undefined ? { structuredContent: result.structuredContent } : {}),
-    };
-  }
-  return {
-    ok: false,
-    content: truncatedText,
-    error: (result as { error?: string }).error ?? "Tool execution failed.",
-    ...(result.structuredContent !== undefined ? { structuredContent: result.structuredContent } : {}),
-  };
-}
-
-async function presentToolCall(
-  tool: DurableTool,
-  call: ToolCallPresentationInput,
-): Promise<ToolCallPresentationOutput | undefined> {
-  if (!tool.present) return undefined;
-  try {
-    const res = await tool.present(call);
-    if (!res) return undefined;
-    if (!isValidPresentationOutput(res)) {
-      console.warn(`Tool "${tool.name}" present() returned invalid shape for status "${call.status}":`, res);
-      return undefined;
-    }
-    return res;
-  } catch (err) {
-    console.warn(`Tool "${tool.name}" present() threw for status "${call.status}":`, err);
-    return undefined;
-  }
-}
-
-async function presentToolPending(
-  tool: DurableTool,
-  args: JsonValue,
-): Promise<{
-  title: string;
-  kind: ToolKind;
-  locations?: ToolCallLocation[];
-  content?: ToolCallContent[];
-  _meta?: JsonObject;
-}> {
-  const pres = await presentToolCall(tool, { status: "pending", args });
-  return {
-    title: pres?.title ?? tool.annotations?.title ?? tool.name,
-    kind: tool.kind ?? "other",
-    ...(pres?.locations !== undefined ? { locations: pres.locations } : {}),
-    ...(pres?.content !== undefined ? { content: pres.content } : {}),
-    ...(pres?._meta !== undefined ? { _meta: pres._meta } : {}),
-  };
-}
-
 export class AgentRuntime implements AgentRuntimeContract {
   private readonly concurrency: number;
-  private readonly owned: import("./contracts").OwnedStore;
+  private readonly owned: OwnedStore;
   private readonly commands: ConfigCommandService;
   private readonly storeIncarnation: string;
   private readonly activeAgents = new Set<AgentId>();
@@ -331,18 +114,20 @@ export class AgentRuntime implements AgentRuntimeContract {
   readonly host: ExtensionHost;
   private readonly resources: RuntimeBootstrapRegistry;
   private readonly startedRuns = new Set<string>();
-  private readonly liveInteractions = new Map<
-    RunId,
-    Map<string, LiveInteractionWaiter>
-  >();
+  private readonly liveInteractions: LiveInteractions;
+  private readonly delegation: DelegationCoordinator;
+  private readonly tools: DurableToolExecutor;
+  private readonly ephemeralControllers = new Set<AbortController>();
+  private readonly runOnceHost: RunOnceHost;
+  private readonly durableExecutorHost: DurableRunExecutorHost;
   private heartbeat?: ReturnType<typeof setInterval>;
   private pumping = false;
   private closed = false;
   private readonly retryDelayMs?: number;
 
   private constructor(
-    options: AgentRuntimeOptions & { configs: import("./contracts").ConfigProvider; host: ExtensionHost },
-    owned: import("./contracts").OwnedStore,
+    options: AgentRuntimeOptions & { configs: ConfigProvider; host: ExtensionHost },
+    owned: OwnedStore,
     resources: RuntimeBootstrapRegistry,
   ) {
     this.host = options.host;
@@ -352,6 +137,63 @@ export class AgentRuntime implements AgentRuntimeContract {
     this.concurrency = options.concurrency ?? DEFAULT_CONCURRENCY;
     this.resources = resources;
     this.retryDelayMs = options.retryDelayMs;
+    this.liveInteractions = new LiveInteractions({
+      owned,
+      activeExecutionId: (runId) => this.executions.get(runId)?.executionId,
+    });
+    this.delegation = new DelegationCoordinator({
+      owned,
+      commands: this.commands,
+      assertOpen: () => this.assertOpen(),
+      requireAgent: (agentId) => this.requireAgent(agentId),
+      start: (agentId, input, startOptions) => this.start(agentId, input, startOptions),
+      hasConsumer: (consumerId) => this.consumers.has(consumerId),
+      consume: (input) => this.consume(input),
+    });
+    this.tools = new DurableToolExecutor({
+      owned,
+      executions: this.executions,
+      transientEvents: this.transientEvents,
+      isClosed: () => this.closed,
+      archiveDirFor: (agentId) => this.archiveDirFor(agentId),
+    });
+    this.runOnceHost = {
+      resources: this.resources,
+      assertOpen: () => this.assertOpen(),
+      isClosed: () => this.closed,
+      registerController: (controller) => {
+        this.ephemeralControllers.add(controller);
+        return () => {
+          this.ephemeralControllers.delete(controller);
+        };
+      },
+    };
+    this.durableExecutorHost = {
+      owned,
+      resources: this.resources,
+      commands: this.commands,
+      executions: this.executions,
+      cancellationRequested: this.cancellationRequested,
+      cancellationReasons: this.cancellationReasons,
+      startedRuns: this.startedRuns,
+      transientEvents: this.transientEvents,
+      autoCompactionRuns: this.autoCompactionRuns,
+      ...(this.retryDelayMs === undefined ? {} : { retryDelayMs: this.retryDelayMs }),
+      isClosed: () => this.closed,
+      requireAgent: (agentId) => this.requireAgent(agentId),
+      resolveConfig: (config) => this.resolveConfig(config),
+      configurationAssemblyFor: (agent, token, scope) => this.configurationAssemblyFor(agent, token, scope),
+      archiveDirFor: (agentId) => this.archiveDirFor(agentId),
+      cancelLiveInteractions: (runId, reason) => this.cancelLiveInteractions(runId, reason),
+      handleRunEnd: (runId, agentId, outcome) => this.handleRunEnd(runId, agentId, outcome),
+      liveInteract: (runId, request, signal, execution, expectedRevision, onRevision) =>
+        this.liveInteract(runId, request, signal, execution, expectedRevision, onRevision),
+      delegate: (parentAgentId, delegateOptions) => this.delegation.delegate(parentAgentId, delegateOptions),
+      start: (agentId, input, startOptions) => this.start(agentId, input, startOptions),
+      pump: () => this.pump(),
+      failQueued: (run, message) => this.failQueued(run, message),
+      tools: this.tools,
+    };
   }
 
   static async init(options: AgentRuntimeOptions): Promise<AgentRuntime> {
@@ -373,7 +215,7 @@ export class AgentRuntime implements AgentRuntimeContract {
         await startSessionFilesConsumer(runtime, options.sessionFiles);
       }
       // Children created before a restart still report to their parents.
-      if ((await owned.listAgents()).some((agent) => agent.parentAgentId !== undefined)) runtime.reportChildRuns();
+      if ((await owned.listAgents()).some((agent) => agent.parentAgentId !== undefined)) runtime.delegation.reportChildRuns();
       return runtime;
     } catch (error) {
       await runtime.resources.closeExtensions().catch(() => undefined);
@@ -383,49 +225,18 @@ export class AgentRuntime implements AgentRuntimeContract {
   }
 
   private cancelLiveInteractions(runId: RunId, reason: string): void {
-    const runLive = this.liveInteractions.get(runId);
-    if (!runLive) return;
-    this.liveInteractions.delete(runId);
-    for (const live of runLive.values()) {
-      live.reject(new RunInteractionCancelledError(reason));
-    }
-  }
-
-  private resolveRepliedLiveInteractions(run: RunRecord): void {
-    const runLive = this.liveInteractions.get(run.id);
-    if (!runLive) return;
-    for (const [interactionId, live] of [...runLive]) {
-      const answer = run.interactionAnswers?.[interactionId];
-      if (
-        !answer
-        || typeof answer !== "object"
-        || Array.isArray(answer)
-        || (answer as JsonObject).status !== "replied"
-        || typeof (answer as JsonObject).reply !== "string"
-      ) continue;
-      live.reject(new RunInteractionCancelledError(renderInteractionText({
-        kind: live.interaction.kind,
-        status: "replied",
-        prompt: live.interaction.prompt,
-        reply: (answer as JsonObject).reply as string,
-        result: live.interaction.result,
-      })));
-    }
+    this.liveInteractions.cancel(runId, reason);
   }
 
   private async handleRunEnd(runId: RunId, agentId: AgentId, outcome: unknown): Promise<void> {
     this.cancelLiveInteractions(runId, "Run ended.");
     if (this.startedRuns.has(runId)) {
       this.startedRuns.delete(runId);
-      try {
-        await this.resources.extensionRunner.emitRunEnd({
-          runId,
-          agentId,
-          outcome,
-        });
-      } catch {
-        // A failing extension must not stop the runtime
-      }
+      await this.resources.extensionRunner.emitRunEnd({
+        runId,
+        agentId,
+        outcome,
+      });
     }
     this.resources.extensionRunner.dropRunState(runId);
   }
@@ -478,7 +289,7 @@ export class AgentRuntime implements AgentRuntimeContract {
     await this.commands.updateAgentConfig({ agentId, config, idempotencyKey: options.idempotencyKey });
   }
 
-  async deleteAgent(input: import("./contracts").AgentDeletionRequest): Promise<void> {
+  async deleteAgent(input: AgentDeletionRequest): Promise<void> {
     this.assertOpen();
     const runs = await this.owned.listRuns({ agentId: input.agentId });
     for (const run of runs) {
@@ -487,6 +298,7 @@ export class AgentRuntime implements AgentRuntimeContract {
       }
     }
     await this.owned.deleteAgent(input);
+    await this.commands.deleteAgentConfig({ agentId: input.agentId });
   }
 
   async revise(agentId: AgentId, input: {
@@ -595,12 +407,7 @@ export class AgentRuntime implements AgentRuntimeContract {
     },
   ): Promise<AgentRun> {
     this.assertOpen();
-    if (options.phasePayload !== undefined && options.entryPhases !== undefined) {
-      throw new TypeError("phasePayload and entryPhases are mutually exclusive");
-    }
-    if (options.entryPhases !== undefined) {
-      assertEntryPhases(options.entryPhases);
-    }
+    assertStartOptions(options);
     const agent = await this.requireAgent(agentId);
     if (!agent.activatedAt || !agent.currentConfigToken) throw new RuntimeError("agent_not_found", { agentId });
 
@@ -690,81 +497,9 @@ export class AgentRuntime implements AgentRuntimeContract {
       idempotencyKey: options.idempotencyKey,
     });
     this.executions.get(run.id)?.onRevision(run.revision);
-    this.resolveRepliedLiveInteractions(run);
+    this.liveInteractions.resolveReplied(run);
     void this.pump();
     return new DurableRun(this, run.id);
-  }
-
-  /**
-   * Creates a child of `parentAgentId` and starts its Run, or continues one of
-   * its children. Continuing is a plain `start`: the store resumes a Run that
-   * waits for input, orders a new Run behind a running one, and starts a fresh
-   * Run on a settled child, which keeps its history.
-   */
-  private async delegate(parentAgentId: AgentId, options: DelegateOptions & { idempotencyKey: string }): Promise<DelegateResult> {
-    const metadata = options.metadata === undefined ? {} : { metadata: options.metadata };
-    const start = (agentId: AgentId) =>
-      this.start(agentId, options.input, { idempotencyKey: `delegate:${options.idempotencyKey}`, ...metadata });
-    if (options.agentId !== undefined) {
-      const child = await this.requireAgent(options.agentId);
-      if (child.parentAgentId !== parentAgentId) throw new RuntimeError("not_child_agent", { agentId: child.id, parentAgentId });
-      return { agentId: child.id, runId: (await start(child.id)).id, created: false };
-    }
-    this.assertOpen();
-    const agentId = await this.commands.createAgent({
-      config: await options.create(),
-      ...metadata,
-      parentAgentId,
-      idempotencyKey: `delegate:${parentAgentId}:${options.idempotencyKey}`,
-    });
-    this.reportChildRuns();
-    return { agentId, runId: (await start(agentId)).id, created: true };
-  }
-
-  /** Starts the durable consumer that tells a parent what its children's Runs did. */
-  private reportChildRuns(): void {
-    if (this.consumers.has(CHILD_REPORTS_CONSUMER_ID)) return;
-    void this.consume({
-      consumerId: CHILD_REPORTS_CONSUMER_ID,
-      signal: new AbortController().signal,
-      onEvent: (event) => this.reportChildEvent(event),
-    }).then((consumer) => consumer.caughtUp.catch(() => undefined), () => undefined);
-  }
-
-  /**
-   * Each report is a Run on the parent, keyed by the event (or the Interaction)
-   * it reports, so a redelivered event finds the Run it already started.
-   */
-  private async reportChildEvent(event: DurableRunEvent): Promise<void> {
-    if (event.kind !== "run_state_changed" || isControlMetadata(event.metadata)) return;
-    if (!isSettledChildRun(event) && event.to !== "input_required") return;
-    const parentAgentId = (await this.owned.listAgents()).find(({ id }) => id === event.agentId)?.parentAgentId;
-    if (parentAgentId === undefined) return;
-    try {
-      if (isSettledChildRun(event)) {
-        await this.start(parentAgentId, childOutcomeInput(event), { idempotencyKey: `child-outcome:${event.id}` });
-        return;
-      }
-      await this.reportChildInteractions(parentAgentId, event, event.interactions);
-    } catch (error) {
-      // A deleted parent has nobody left to tell.
-      if (!(error instanceof RuntimeError && error.code === "agent_not_found")) throw error;
-    }
-  }
-
-  /** One Run on the parent per pending Interaction; the key makes a repeated report find the Run it already started. */
-  private async reportChildInteractions(
-    parentAgentId: AgentId,
-    child: Readonly<{ agentId: AgentId; runId: RunId }>,
-    interactions: readonly RunInteraction[],
-  ): Promise<void> {
-    const pending = interactions.filter(({ status }) => status === "pending");
-    const history = pending.some(({ toolCallId }) => toolCallId !== undefined) ? await this.owned.history(child.agentId) : [];
-    for (const interaction of pending) {
-      await this.start(parentAgentId, childInteractionInput(child, interaction, toolCallOf(history, interaction)), {
-        idempotencyKey: `child-interaction:${child.runId}:${interaction.id}`,
-      });
-    }
   }
 
   run(runId: RunId): AgentRun {
@@ -850,98 +585,15 @@ export class AgentRuntime implements AgentRuntimeContract {
     return { caughtUp: subscription.caughtUp.promise, done: subscription.done.promise, stop: () => controller.abort() };
   }
 
-  private async liveInteract(
+  private liveInteract(
     runId: RunId,
     request: RunInteractionRequest,
     signal: AbortSignal,
-    execution: import("./contracts").ExecutionToken,
+    execution: ExecutionToken,
     expectedRevision: number,
     onRevision: (revision: number) => void,
   ): Promise<JsonValue> {
-    if (signal.aborted) throw signal.reason ?? new Error("Run aborted");
-    const active = this.executions.get(runId);
-    if (!active || active.executionId !== execution.executionId) {
-      throw new RuntimeError("runtime_ownership_lost", {
-        reason: "epoch_advanced",
-        expectedEpoch: execution.ownerEpoch,
-        actualEpoch: execution.ownerEpoch,
-      });
-    }
-
-    const interactionId = request.id ?? (createId("interaction") as string);
-    let interaction: RunInteraction = {
-      id: interactionId,
-      phase: "default",
-      kind: request.kind,
-      prompt: request.prompt,
-      payload: request.payload,
-      toolCallId: request.toolCallId,
-      createdAt: new Date().toISOString(),
-      status: "pending",
-      result: request.result,
-    };
-    let runLive = this.liveInteractions.get(runId);
-    if (!runLive) {
-      runLive = new Map();
-      this.liveInteractions.set(runId, runLive);
-    }
-
-    const ready = deferred();
-    const answer = deferred<JsonValue>();
-    let settled = false;
-    const remove = () => {
-      runLive?.delete(interactionId);
-      if (runLive && runLive.size === 0) this.liveInteractions.delete(runId);
-    };
-    const settle = (fn: () => void) => {
-      if (settled) return;
-      settled = true;
-      signal.removeEventListener("abort", onAbort);
-      remove();
-      fn();
-    };
-    const onAbort = () => {
-      ready.reject(signal.reason ?? new Error("Run aborted"));
-      settle(() => answer.reject(signal.reason ?? new Error("Run aborted")));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    runLive.set(interactionId, {
-      get interaction() {
-        return interaction;
-      },
-      ready: ready.promise,
-      markReady: () => ready.resolve(),
-      failReady: (error) => ready.reject(error),
-      resolve: (value) => settle(() => answer.resolve(value)),
-      reject: (error) => settle(() => answer.reject(error)),
-    });
-
-    try {
-      let revision = expectedRevision;
-      let raised: import("./contracts").InteractionRaise | undefined;
-      for (;;) {
-        try {
-          raised = await this.owned.raiseInteraction({
-            runId,
-            execution,
-            expectedRevision: revision,
-            interaction,
-          });
-          break;
-        } catch (error) {
-          if (!(error instanceof RuntimeError) || error.code !== "run_state_conflict") throw error;
-          revision = (await this.owned.snapshotRun(runId)).revision;
-        }
-      }
-      interaction = raised.interaction;
-      onRevision(raised.run.revision);
-      ready.resolve();
-    } catch (error) {
-      ready.reject(error);
-      settle(() => answer.reject(error));
-      throw error;
-    }
-    return answer.promise;
+    return this.liveInteractions.wait(runId, request, signal, execution, expectedRevision, onRevision);
   }
 
   onProvidersChanged(listener: () => void): () => void {
@@ -952,9 +604,13 @@ export class AgentRuntime implements AgentRuntimeContract {
     if (this.closed) return;
     this.closed = true;
     if (this.heartbeat) clearInterval(this.heartbeat);
+    for (const controller of this.ephemeralControllers) {
+      controller.abort(new RuntimeError("runtime_closed", null));
+    }
+    this.ephemeralControllers.clear();
     for (const execution of this.executions.values()) execution.controller.abort();
     this.executions.clear();
-    for (const runId of [...this.liveInteractions.keys()]) {
+    for (const runId of this.liveInteractions.runIds()) {
       this.cancelLiveInteractions(runId, "Runtime closed.");
     }
     this.transientEvents.close();
@@ -968,7 +624,7 @@ export class AgentRuntime implements AgentRuntimeContract {
     return this.owned.snapshotRun(runId);
   }
 
-  async history(agentId: AgentId): Promise<readonly import("../runtime-events").Message[]> {
+  async history(agentId: AgentId): Promise<readonly Message[]> {
     this.assertOpen();
     return this.owned.history(agentId);
   }
@@ -976,8 +632,7 @@ export class AgentRuntime implements AgentRuntimeContract {
   async respondInteraction(runId: RunId, input: { interactionId: string; input?: JsonValue; cancel?: boolean; metadata?: JsonObject }): Promise<void> {
     this.assertOpen();
     if (input.metadata !== undefined) assertMetadata(input.metadata, "input.metadata");
-    const runLive = this.liveInteractions.get(runId);
-    const live = runLive?.get(input.interactionId);
+    const live = this.liveInteractions.get(runId, input.interactionId);
     if (live) await live.ready;
     if (!input.cancel && input.input === undefined) {
       const error = new TypeError("respondInteraction requires input or cancel: true");
@@ -989,7 +644,7 @@ export class AgentRuntime implements AgentRuntimeContract {
       throw new RuntimeError("input_request_conflict", { runId, interactionId: input.interactionId, reason: "not_found" });
     }
     const target = snapshot.interactions.find((interaction) => interaction.id === input.interactionId);
-    let pinnedConfigToken: import("../runtime-events").ConfigToken | undefined;
+    let pinnedConfigToken: ConfigToken | undefined;
     let configuration: ContextConfiguration | undefined;
     if (!input.cancel && target?.kind === "user_input" && target.turnBoundary === true) {
       const run = (await this.owned.listRuns({ agentId: snapshot.agentId })).find(({ id }) => id === runId);
@@ -1077,7 +732,7 @@ export class AgentRuntime implements AgentRuntimeContract {
           .sort((left, right) => Number(isCompactControlRun(right)) - Number(isCompactControlRun(left)))[0];
         if (!next) return;
         this.activeAgents.add(next.agentId);
-        const task = this.execute(next).finally(() => {
+        const task = executeDurableRun(this.durableExecutorHost, next).finally(() => {
           const execution = this.executions.get(next.id);
           if (execution) this.transientEvents.clear(next.id, execution.executionId, true);
           this.activeAgents.delete(next.agentId);
@@ -1102,1689 +757,6 @@ export class AgentRuntime implements AgentRuntimeContract {
     } finally {
       this.pumping = false;
     }
-  }
-
-  private async execute(run: RunRecord): Promise<void> {
-    let claim: import("./contracts").RunClaim | undefined;
-    let executionRevision = run.revision;
-    let toolQueue = Promise.resolve();
-    try {
-      const agent = await this.requireAgent(run.agentId);
-      let token = run.pinnedConfigToken ?? agent.currentConfigToken;
-      if (!token) {
-        await this.failQueued(run, "Agent has no Config Token.");
-        return;
-      }
-      let resolution;
-      try {
-        resolution = await this.commands.resolve({ agent, token });
-      } catch (error) {
-        await this.failQueued(run, error instanceof Error ? error.message : "Config Provider failed.");
-        return;
-      }
-      if (resolution.kind === "deferred") {
-        setTimeout(() => void this.pump(), Math.min(1_000, Math.max(0, resolution.retryAfterMs ?? DEFAULT_POLL_MS)));
-        return;
-      }
-      if (resolution.kind === "unavailable") {
-        await this.failQueued(run, resolution.reason);
-        return;
-      }
-      let resolvedConfig = resolution.config;
-      if (!isConfigurationSnapshot(resolvedConfig)) {
-        try {
-          const snapshot = this.resolveConfig(resolvedConfig);
-          token = await this.commands.storeSnapshot({
-            agent,
-            config: snapshot,
-            operationId: `run-snapshot:${run.id}`,
-          });
-          resolvedConfig = snapshot;
-        } catch (error) {
-          await this.failQueued(run, error instanceof Error ? error.message : "Configuration Snapshot failed.");
-          return;
-        }
-      }
-      const config = this.resolveConfig(resolvedConfig);
-      const controlPhase = controlRunPhase(run);
-      const controlPayload = controlRunPayload(run);
-      if (!controlPhase
-        && config.resources.phases?.phases.has(COMPACT_PHASE_ID)
-        && !this.autoCompactionRuns.has(run.id)) {
-        const contextWindow = await resolveContextWindowForConfig(config);
-        const status = await this.owned.contextStatus(run.agentId, contextWindow);
-        const inputTokens = estimateRunInputTokens(run.input);
-        if (status.thresholdTokens > 0 && status.tokens + inputTokens >= status.thresholdTokens) {
-          this.autoCompactionRuns.add(run.id);
-          await this.owned.createRun({
-            agentId: run.agentId,
-            input: "",
-            metadata: {
-              rowan: {
-                kind: "phase",
-                phase: "compact",
-                payload: {
-                  trigger: "auto",
-                  sourceRunId: String(run.id),
-                },
-              },
-            },
-            idempotencyKey: `auto-compact:${run.id}`,
-          });
-          return;
-        }
-      }
-      const assembly = assembleRegisteredExtensions(config, this.resources.extensionRunner, {
-        toolArchiveDir: this.archiveDirFor(run.agentId),
-        scope: run.scope,
-      });
-      const turnView = configurationView(assembly.context);
-      let configuration: ContextConfiguration | undefined;
-      if ((!controlPhase || hasUserInput(run.input)) && !run.checkpoint && !run.initialMessageId) {
-        const previousMessages = await this.owned.contextMessages(run.agentId);
-        configuration = await decideContextConfiguration({
-          messages: previousMessages,
-          token,
-          view: turnView,
-          resolveView: async (configToken) =>
-            (await this.configurationAssemblyFor(agent, configToken, run.scope))?.view,
-        });
-      }
-      const executionId = createId("exec") as import("../runtime-events").ExecutionId;
-      claim = await this.owned.claimRun({
-        runId: run.id,
-        expectedRevision: run.revision,
-        executionId,
-        configToken: token,
-        ...(configuration === undefined ? {} : { configuration }),
-        ...(config.additionalContexts && config.additionalContexts.length > 0
-          ? { additionalContexts: config.additionalContexts }
-          : {}),
-      });
-      executionRevision = claim.run.revision;
-      const controller = new AbortController();
-      this.executions.set(run.id, {
-        controller,
-        executionId,
-        onRevision: (revision) => { if (revision > executionRevision) executionRevision = revision; },
-        reservedToolCalls: new Set(),
-        startedToolCalls: new Set(),
-        providerToolCalls: new Map(),
-      });
-      if (this.cancellationRequested.has(run.id)) controller.abort();
-      if (!this.startedRuns.has(run.id)) {
-        this.startedRuns.add(run.id);
-        const turn: JsonObject =
-          typeof run.input === "object" && run.input !== null && !Array.isArray(run.input)
-            ? (run.input as JsonObject)
-            : {};
-        try {
-          await this.resources.extensionRunner.emitRunStart({
-            runId: run.id,
-            agentId: run.agentId,
-            metadata: (run.metadata ?? {}) as Readonly<Record<string, unknown>>,
-            turn,
-          });
-        } catch {
-          // Extension failures must not stop the run
-        }
-      }
-      toolQueue = Promise.resolve();
-      const model = "stream" in config && config.stream
-        ? config.model as ModelRef
-        : { provider: config.model.provider, id: config.model.id } satisfies ModelRef;
-      const stream = "stream" in config && config.stream ? config.stream as StreamFn : createModelStream(config.model as never);
-      const phaseRegistry = normalizePhaseRegistry(assembly.context.phases);
-      if (controlPhase && !phaseRegistry.phases.has(controlPhase)) {
-        const failure: RunFailure = {
-          code: "execution_failed",
-          message: `Phase "${controlPhase}" not found in Configuration Snapshot.`,
-        };
-        const committed = await this.owned.commitOutcome({
-          runId: run.id,
-          execution: claim.execution,
-          expectedRevision: executionRevision,
-          failure,
-        });
-        this.transientEvents.clear(run.id, claim.execution.executionId);
-        await this.handleRunEnd(run.id, run.agentId, {
-          id: createId("out"),
-          status: "failed",
-          message: failure.message,
-          error: committed.failure ?? failure,
-        });
-        return;
-      }
-      let modelMessages = await this.owned.contextMessages(run.agentId);
-      const turnDigest = configurationDigest(turnView);
-      let executionTools: ExecutionToolConfig = {
-        tools: assembly.context.tools,
-        beforeToolCall: assembly.beforeToolCall,
-        afterToolCall: assembly.afterToolCall,
-      };
-      const buildExecutionContext = async (messages: readonly Message[], phaseId?: string) => {
-        const prefix = await this.prefixAssemblyFor({
-          messages,
-          agent,
-          turnToken: claim!.run.pinnedConfigToken ?? token,
-          scope: run.scope,
-        });
-        const prefixContext = prefix?.context ?? assembly.context;
-        const combinedTools = prefix
-          ? combineTurnTools(prefixContext.tools, assembly.context.tools)
-          : [...assembly.context.tools];
-        const executionContext = projectModelContext({
-          context: {
-            ...assembly.context,
-            systemPrompt: prefixContext.systemPrompt,
-            tools: combinedTools,
-            phases: phaseRegistry,
-          },
-          messages,
-          agentId: run.agentId,
-          runId: run.id,
-        });
-        if (prefix) {
-          executionContext.prefix = {
-            systemPrompt: prefixContext.systemPrompt,
-            tools: [...prefixContext.tools],
-            skills: [...prefixContext.skills],
-            phases: normalizePhaseRegistry(prefixContext.phases),
-          };
-        }
-        executionTools = {
-          tools: combinedTools,
-          beforeToolCall: assembly.beforeToolCall,
-          afterToolCall: assembly.afterToolCall,
-        };
-        const targetPhase = phaseId ?? controlPhase;
-        if (targetPhase !== undefined) {
-          executionContext.phases = {
-            ...executionContext.phases!,
-            entryPhaseId: targetPhase,
-          };
-        }
-        return executionContext;
-      };
-      let executionContext = await buildExecutionContext(modelMessages);
-      let phaseVisit = (await this.owned.listEvents())
-        .filter((event) => event.runId === run.id && event.kind === "phase_entered").length;
-      const executeModel = (context: Awaited<ReturnType<typeof buildExecutionContext>>) => executeOnce({
-        canonicalMessages: context.messages,
-        context,
-        execution: {
-          agentId: run.agentId,
-          runId: run.id,
-          executionId: claim!.execution.executionId,
-          input: typeof run.input === "string" ? run.input : run.input.content,
-          ...(agent.metadata === undefined ? {} : { agentMetadata: agent.metadata }),
-          ...(run.metadata === undefined ? {} : { runMetadata: run.metadata }),
-          ...(run.scope === undefined ? {} : { scope: run.scope }),
-          ...(run.cwd === undefined ? {} : { cwd: run.cwd }),
-        },
-        model,
-        thinkingLevel: thinkingLevelFromUserInput(run.input),
-        providerOptions: providerOptionsFromUserInput(run.input),
-        stream,
-        maxAttempts: config.maxAttempts,
-        checkpoint: claim!.run.checkpoint,
-        ...(claim!.run.phasePayload !== undefined || controlPayload !== undefined
-          ? { initialPhasePayload: claim!.run.phasePayload ?? controlPayload }
-          : {}),
-        ...(claim!.run.entryPhases === undefined ? {} : { entryPhases: claim!.run.entryPhases }),
-        interactionAnswers: claim!.run.interactionAnswers,
-        signal: controller.signal,
-        beforePhase: assembly.beforePhase,
-        afterPhase: async (phaseId, output) => {
-          const extAfter = assembly.afterPhase ? await assembly.afterPhase(phaseId, output) : {};
-          const effectiveOutput = extAfter.output ?? output;
-          if (
-            !extAfter.abort
-            && (phaseId === COMPACT_PHASE_ID || isCompactionOutcome(effectiveOutput.payload))
-          ) {
-            const active = this.executions.get(run.id);
-            if (
-              active?.executionId === claim!.execution.executionId
-              && !this.cancellationRequested.has(run.id)
-              && !controller.signal.aborted
-            ) {
-              const summary = compactSummary(effectiveOutput.payload);
-              const instructions = compactOutputInstructions(effectiveOutput.payload);
-              if (summary) {
-                const covered = claim!.history.at(-1);
-                const record: ContextCompactionRecord = {
-                  id: createId("compact"),
-                  agentId: run.agentId,
-                  summary,
-                  ...(covered ? { coveredThrough: { messageId: covered.id, sequence: covered.sequenceWithinRun } } : {}),
-                  ...(instructions ? { instructions } : {}),
-                  ...(claim!.run.pinnedConfigToken === undefined
-                    ? {}
-                    : { configuration: { token: claim!.run.pinnedConfigToken, digest: turnDigest } }),
-                  createdAt: new Date().toISOString(),
-                };
-                await this.owned.commitContextCompaction(record);
-              }
-            }
-          }
-          return extAfter;
-        },
-        beforePrompt: assembly.beforePrompt,
-        onPhaseEntered: async (phaseId) => {
-          const active = this.executions.get(run.id);
-          if (active?.executionId !== claim!.execution.executionId) return;
-          const entered = await this.owned.commitPhaseEntered({
-            runId: run.id,
-            execution: claim!.execution,
-            expectedRevision: executionRevision,
-            phaseId,
-            visit: ++phaseVisit,
-          });
-          executionRevision = entered.revision;
-        },
-        onPhaseStatus: (phaseId, status) => {
-          const active = this.executions.get(run.id);
-          if (active?.executionId !== claim!.execution.executionId) return;
-          this.transientEvents.publish({
-            kind: "phase_status",
-            durability: "transient",
-            runId: run.id,
-            executionId: claim!.execution.executionId,
-            phaseId,
-            status,
-          });
-        },
-        onParallelPhaseOutput: (message, invocation) => {
-          // Serialised with Tool commits: concurrent Phases share one execution revision.
-          const task = toolQueue.then(async () => {
-            const active = this.executions.get(run.id);
-            if (
-              this.closed
-              || controller.signal.aborted
-              || active?.executionId !== claim!.execution.executionId
-            ) return;
-            const projected = projectAssistantMessage(message, run.agentId, run.id, 0);
-            const committed = await this.owned.commitPhaseOutput({
-              runId: run.id,
-              execution: claim!.execution,
-              expectedRevision: executionRevision,
-              message: {
-                ...projected,
-                metadata: {
-                  ...projected.metadata,
-                  [PARALLEL_PHASE_METADATA_KEY]: {
-                    groupId: invocation.groupId,
-                    instanceId: invocation.instanceId,
-                    index: invocation.index,
-                    count: invocation.count,
-                  },
-                },
-              },
-            });
-            executionRevision = committed.revision;
-          });
-          toolQueue = task.then(() => undefined, () => undefined);
-          return task;
-        },
-        onMessageDelta: (event) => {
-          const active = this.executions.get(run.id);
-          if (
-            this.closed
-            || controller.signal.aborted
-            || active?.executionId !== claim!.execution.executionId
-          ) return;
-          this.transientEvents.publish({
-            kind: "message_delta",
-            durability: "transient",
-            runId: run.id,
-            executionId: claim!.execution.executionId,
-            messageId: event.messageId as MessageId,
-            offset: event.offset,
-            text: event.text,
-          });
-        },
-        onThinkingDelta: (event) => {
-          const active = this.executions.get(run.id);
-          if (
-            this.closed
-            || controller.signal.aborted
-            || active?.executionId !== claim!.execution.executionId
-          ) return;
-          this.transientEvents.publish({
-            kind: "thinking_delta",
-            durability: "transient",
-            runId: run.id,
-            executionId: claim!.execution.executionId,
-            messageId: event.messageId as MessageId,
-            blockIndex: event.blockIndex,
-            offset: event.offset,
-            text: event.text,
-          });
-        },
-        onToolCallDelta: (event) => {
-          const active = this.executions.get(run.id);
-          if (
-            this.closed
-            || controller.signal.aborted
-            || active?.executionId !== claim!.execution.executionId
-          ) return;
-          this.transientEvents.publish({
-            kind: "tool_call_delta",
-            durability: "transient",
-            runId: run.id,
-            executionId: claim!.execution.executionId,
-            messageId: event.messageId as MessageId,
-            providerToolCallId: event.providerToolCallId,
-            toolName: event.toolName,
-            arguments: event.arguments,
-            args: event.args,
-          });
-        },
-        onModelRetry: (event) => {
-          const active = this.executions.get(run.id);
-          if (
-            this.closed
-            || controller.signal.aborted
-            || active?.executionId !== claim!.execution.executionId
-          ) return;
-          this.transientEvents.publish({
-            kind: "model_retry",
-            durability: "transient",
-            runId: run.id,
-            executionId: claim!.execution.executionId,
-            attempt: event.attempt,
-            maxRetries: event.maxRetries,
-            delayMs: event.delayMs,
-            error: event.error,
-          });
-        },
-        onToolReport: (event) => {
-          const active = this.executions.get(run.id);
-          if (
-            this.closed
-            || controller.signal.aborted
-            || active?.executionId !== claim!.execution.executionId
-          ) return;
-          this.transientEvents.publish({
-            kind: "tool_state_changed",
-            durability: "transient",
-            runId: event.runId,
-            executionId: claim!.execution.executionId,
-            transition: { from: null, to: event.update.status ?? "in_progress" },
-            toolCall: event.update,
-            external: true,
-            ...(event.contentIndex === undefined ? {} : { contentIndex: event.contentIndex }),
-          });
-          const task = toolQueue.then(async () => {
-            const active = this.executions.get(run.id);
-            if (
-              this.closed
-              || controller.signal.aborted
-              || active?.executionId !== claim!.execution.executionId
-            ) return;
-            const recorded = await this.owned.recordToolCall({
-              runId: run.id,
-              execution: claim!.execution,
-              update: event.update,
-              external: true,
-              ...(event.contentIndex === undefined ? {} : { contentIndex: event.contentIndex }),
-            });
-            executionRevision = recorded.runRevision;
-          });
-          toolQueue = task.then(() => undefined, () => undefined);
-        },
-        retryDelayMs: this.retryDelayMs,
-        onContext: assembly.setContext,
-        runtime: {
-          interact: (request) => this.liveInteract(
-            run.id,
-            request,
-            controller.signal,
-            claim!.execution,
-            executionRevision,
-            (revision) => { if (revision > executionRevision) executionRevision = revision; },
-          ),
-          delegate: (options) => this.delegate(run.agentId, options),
-          tools: ({ toolCall, contentBlocks, driver, options, providerInitiated, model: callModel, usage: callUsage, phase: callPhase }: ToolRunnerInput) => {
-            const task = toolQueue.then(async () => {
-              if (!providerInitiated) {
-                const execution = await this.executeToolBatch({
-                  run,
-                  agentMetadata: agent.metadata,
-                  execution: claim!.execution,
-                  expectedRevision: executionRevision,
-                  toolConfig: executionTools,
-                  toolCalls: [toolCall],
-                  contentBlocks,
-                  signal: controller.signal,
-                  driver,
-                  options,
-                  model: callModel ?? model,
-                  usage: callUsage,
-                  phase: callPhase,
-                  onRevision: (rev) => { executionRevision = rev; },
-                });
-                executionRevision = execution.revision;
-                return execution.results[0]!;
-              }
-
-              const interactionIds: string[] = [];
-              try {
-                while (true) {
-                  try {
-                    const execution = await this.executeToolBatch({
-                      run,
-                      agentMetadata: agent.metadata,
-                      execution: claim!.execution,
-                      expectedRevision: executionRevision,
-                      toolConfig: executionTools,
-                      toolCalls: [toolCall],
-                      contentBlocks,
-                      signal: controller.signal,
-                      driver,
-                      options,
-                      providerInitiated: true,
-                      interactionIds,
-                      model: callModel ?? model,
-                      usage: callUsage,
-                      phase: callPhase,
-                      onRevision: (rev) => { executionRevision = rev; },
-                    });
-                    executionRevision = execution.revision;
-                    return execution.results[0]!;
-                  } catch (error) {
-                    if (error instanceof RunInteractionBoundary) {
-                      try {
-                        for (const interaction of error.interactions) {
-                          interactionIds.push(interaction.id);
-                          const answer = await this.liveInteract(
-                            run.id,
-                            interaction,
-                            controller.signal,
-                            claim!.execution,
-                            executionRevision,
-                            (revision) => { if (revision > executionRevision) executionRevision = revision; },
-                          );
-                          driver?.answer?.(interaction.id, answer);
-                        }
-                        driver?.clearCheckpoint();
-                        continue;
-                      } catch (waitError) {
-                        const active = this.executions.get(run.id);
-                        const toolCallId = active?.providerToolCalls.get(toolCall.id) ?? (error.interactions[0]?.toolCallId as ToolCallId);
-                        const isCancel = waitError instanceof RunInteractionCancelledError;
-                        const reason = isCancel ? waitError.message : "Tool execution aborted.";
-                        if (toolCallId) {
-                          const committed = await this.owned.commitToolResult({
-                            runId: run.id,
-                            execution: claim!.execution,
-                            expectedRevision: executionRevision,
-                            toolCallId,
-                            state: "failed",
-                            result: { ok: false, content: null, error: reason },
-                            title: toolCall.name,
-                            kind: "other",
-                          });
-                          executionRevision = committed.run.revision;
-                          if (options?.onUpdate) {
-                            try {
-                              options.onUpdate(createMergedToolCall(
-                                toolCallId,
-                                "failed",
-                                { rawInput: toolCallArgs(toolCall) },
-                                toolCall.name,
-                                "other",
-                              ));
-                            } catch (err) {
-                              console.warn("Error in tool call onUpdate callback:", err);
-                            }
-                          }
-                        }
-                        if (!controller.signal.aborted && isCancel) {
-                          return {
-                            ok: false as const,
-                            content: null,
-                            error: reason,
-                          };
-                        }
-                        throw waitError;
-                      }
-                    }
-                    const active = this.executions.get(run.id);
-                    const toolCallId = active?.providerToolCalls.get(toolCall.id);
-                    if (toolCallId && (active?.reservedToolCalls.has(toolCallId) || active?.startedToolCalls.has(toolCallId))) {
-                      try {
-                        const committed = await this.owned.commitToolResult({
-                          runId: run.id,
-                          execution: claim!.execution,
-                          expectedRevision: executionRevision,
-                          toolCallId,
-                          state: "failed",
-                          result: { ok: false, content: null, error: error instanceof Error ? error.message : "Tool execution failed." },
-                          title: toolCall.name,
-                          kind: "other",
-                        });
-                        executionRevision = committed.run.revision;
-                      } catch {}
-                    }
-                    throw error;
-                  }
-                }
-              } finally {
-                driver?.clearCheckpoint();
-                for (const id of interactionIds) driver?.clearAnswer?.(id);
-                const active = this.executions.get(run.id);
-                active?.providerToolCalls.delete(toolCall.id);
-              }
-            });
-            toolQueue = task.then(() => undefined, () => undefined);
-            return task;
-          },
-          toolsBatch: ({ toolCalls, contentBlocks, driver, options, model: batchModel, usage: batchUsage, phase: batchPhase }: Parameters<ToolBatchRunner>[0]) => {
-            const task = toolQueue.then(async () => {
-              const execution = await this.executeToolBatch({
-                run,
-                agentMetadata: agent.metadata,
-                execution: claim!.execution,
-                expectedRevision: executionRevision,
-                toolConfig: executionTools,
-                toolCalls,
-                contentBlocks,
-                signal: controller.signal,
-                driver,
-                options,
-                model: batchModel ?? model,
-                usage: batchUsage,
-                phase: batchPhase,
-                onRevision: (rev) => { executionRevision = rev; },
-              });
-              executionRevision = execution.revision;
-              return execution.results;
-            });
-            toolQueue = task.then(() => undefined, () => undefined);
-            return task;
-          },
-        } satisfies AgentRuntimePort,
-      });
-      let result = await executeModel(executionContext);
-      if (!controlPhase
-        && config.resources.phases?.phases.has(COMPACT_PHASE_ID)
-        && result.type === "failed"
-        && isContextOverflowError(result.error)) {
-        const compactContext = await buildExecutionContext(await this.owned.contextMessages(run.agentId), COMPACT_PHASE_ID);
-        const compactResult = await executeModel(compactContext);
-        const summary = compactResult.type === "completed" ? compactSummary(compactResult.outcome.payload) : undefined;
-        if (summary) {
-          modelMessages = await this.owned.contextMessages(run.agentId);
-          executionContext = await buildExecutionContext(modelMessages);
-          result = await executeModel(executionContext);
-        }
-      }
-      if (result.type !== "input_required") {
-        this.cancelLiveInteractions(run.id, result.type === "failed" ? (result.error instanceof Error ? result.error.message : "Model execution failed.") : "Run ended.");
-      }
-      await toolQueue;
-      if (this.cancellationRequested.has(run.id) || controller.signal.aborted) {
-        const output = latestAssistant(run, result.messages, executionContext.messages.length, true);
-        const reason = this.cancellationReasons.get(run.id) ?? "Agent run stopped.";
-        await this.owned.cancelRun({
-          runId: run.id,
-          expectedRevision: executionRevision,
-          reason,
-          ...(output && hasVisibleAssistantText(output) ? { output } : {}),
-        });
-        this.transientEvents.clear(run.id, claim.execution.executionId);
-        await this.handleRunEnd(run.id, run.agentId, {
-          id: createId("out"),
-          status: "cancelled",
-          message: reason,
-        });
-        return;
-      }
-      if (result.type === "input_required") {
-        const resultData = result.checkpoint.data && typeof result.checkpoint.data === "object" && !Array.isArray(result.checkpoint.data)
-          ? result.checkpoint.data as Record<string, JsonValue>
-          : undefined;
-        const interactionData = resultData?.runInteractions && typeof resultData.runInteractions === "object" && !Array.isArray(resultData.runInteractions)
-          ? resultData.runInteractions as Record<string, JsonValue>
-          : undefined;
-        const interactionCheckpoint = interactionData?.checkpoint && typeof interactionData.checkpoint === "object" && !Array.isArray(interactionData.checkpoint)
-          ? interactionData.checkpoint as Record<string, JsonValue>
-          : undefined;
-        let pendingToolCallIds = Array.isArray(interactionCheckpoint?.toolCallIds)
-          ? interactionCheckpoint.toolCallIds as ToolCallId[]
-          : [];
-        if (pendingToolCallIds.length === 0 && result.interactions.length > 0 && result.interactions.every(({ toolCallId }) => toolCallId !== undefined)) {
-          pendingToolCallIds = result.interactions.map(({ toolCallId }) => toolCallId as ToolCallId);
-        }
-        const isToolCallInteraction = result.interactions?.some((i) => i.toolCallId !== undefined);
-        const output = isToolCallInteraction
-          ? undefined
-          : latestAssistant(
-              run,
-              result.messages,
-              executionContext.messages.length,
-            );
-        const prompt = isToolCallInteraction
-          ? undefined
-          : (output ?? (result.interactions[0]?.prompt ? promptMessage(run, result.interactions[0].prompt, result.messages.length) : undefined));
-        await this.owned.commitInputRequired({
-          runId: run.id,
-          execution: claim.execution,
-          expectedRevision: executionRevision,
-          phase: result.interactions[0]?.phase ?? "default",
-          ...(prompt ? { prompt } : {}),
-          checkpoint: result.checkpoint,
-          interactions: result.interactions,
-          interactionAnswers: claim.run.interactionAnswers,
-          ...(pendingToolCallIds.length === 0 ? {} : { pendingToolCallIds }),
-        });
-        this.transientEvents.clear(run.id, claim.execution.executionId);
-        return;
-      }
-      if (result.type === "completed") {
-        const output = latestAssistant(run, result.messages, executionContext.messages.length);
-        await this.owned.commitOutcome({ runId: run.id, execution: claim.execution, expectedRevision: executionRevision, outcome: result.outcome, ...(output ? { output } : {}) });
-        this.transientEvents.clear(run.id, claim.execution.executionId, true);
-        await this.handleRunEnd(run.id, run.agentId, result.outcome);
-        return;
-      }
-      const output = latestAssistant(run, result.messages, executionContext.messages.length);
-      const failure: RunFailure = { code: "execution_failed", message: result.error instanceof Error ? result.error.message : "Execution failed." };
-      const committed = await this.owned.commitOutcome({
-        runId: run.id,
-        execution: claim.execution,
-        expectedRevision: executionRevision,
-        failure,
-        ...(output ? { output } : {}),
-      });
-      this.transientEvents.clear(run.id, claim.execution.executionId);
-      await this.handleRunEnd(run.id, run.agentId, {
-        id: createId("out"),
-        status: "failed",
-        message: failure.message,
-        error: committed.failure ?? failure,
-      });
-    } catch (error) {
-      if (!claim && error instanceof RuntimeError && ["run_state_conflict", "runtime_ownership_lost", "run_not_found"].includes(error.code)) return;
-      if (claim) {
-        this.cancelLiveInteractions(run.id, error instanceof Error ? error.message : "Execution failed.");
-        await toolQueue;
-        if (this.cancellationRequested.has(run.id)) {
-          const reason = this.cancellationReasons.get(run.id) ?? "Agent run stopped.";
-          await this.owned.cancelRun({
-            runId: run.id,
-            expectedRevision: executionRevision,
-            reason,
-          }).catch(() => undefined);
-          await this.handleRunEnd(run.id, run.agentId, {
-            id: createId("out"),
-            status: "cancelled",
-            message: reason,
-          });
-          return;
-        }
-        const failureMessage = error instanceof Error ? error.message : "Execution failed.";
-        const committed = await this.owned.commitOutcome({
-          runId: run.id,
-          execution: claim.execution,
-          expectedRevision: executionRevision,
-          failure: { code: "execution_failed", message: failureMessage },
-        }).catch(async (commitError) => {
-          await this.owned.cancelRun({
-            runId: run.id,
-            reason: commitError instanceof Error ? commitError.message : "Run failure could not be committed.",
-          }).catch(() => undefined);
-          return undefined;
-        });
-        await this.handleRunEnd(run.id, run.agentId, {
-          id: createId("out"),
-          status: "failed",
-          message: failureMessage,
-          error: committed?.failure ?? { code: "execution_failed", message: failureMessage },
-        });
-        return;
-      }
-      throw error;
-    }
-  }
-
-  private async failQueued(run: RunRecord, message: string): Promise<void> {
-    await this.owned.failQueuedRun({ runId: run.id, expectedRevision: run.revision, failure: { code: "configuration_unavailable", message } }).catch((error) => {
-      if (!(error instanceof RuntimeError) || !["run_state_conflict", "runtime_ownership_lost", "run_not_found"].includes(error.code)) throw error;
-    });
-  }
-
-  private async resolveContextWindow(agent: AgentRecord): Promise<number> {
-    if (!agent.currentConfigToken) return 128_000;
-    const resolution = await this.commands.resolve({ agent, token: agent.currentConfigToken });
-    if (resolution.kind !== "available") return 128_000;
-    const config = this.resolveConfig(resolution.config);
-    return resolveContextWindowForConfig(config);
-  }
-
-  private async executeTool(input: {
-    run: RunRecord;
-    agentMetadata?: JsonObject;
-    execution: import("./contracts").ExecutionToken;
-    expectedRevision: number;
-    toolConfig: ExecutionToolConfig;
-    toolCall: LlmToolCall;
-    contentBlocks?: readonly StreamBlock[];
-    signal: AbortSignal;
-    driver?: RunInteractionDriver;
-    model?: import("@rowan-agent/models").ModelRef;
-    usage?: import("@rowan-agent/models").LlmTokenUsage;
-    phase?: ToolCallPhase;
-  }): Promise<{ result: ToolResult; revision: number }> {
-    const batch = await this.executeToolBatch({ ...input, toolCalls: [input.toolCall] });
-    return { result: batch.results[0]!, revision: batch.revision };
-  }
-
-  private async executeToolBatch(input: {
-    run: RunRecord;
-    agentMetadata?: JsonObject;
-    execution: import("./contracts").ExecutionToken;
-    expectedRevision: number;
-    toolConfig: ExecutionToolConfig;
-    toolCalls: readonly LlmToolCall[];
-    contentBlocks?: readonly StreamBlock[];
-    signal: AbortSignal;
-    driver?: RunInteractionDriver;
-    options?: ToolCallOptions;
-    providerInitiated?: boolean;
-    interactionIds?: readonly string[];
-    model?: import("@rowan-agent/models").ModelRef;
-    usage?: import("@rowan-agent/models").LlmTokenUsage;
-    phase?: ToolCallPhase;
-    onRevision?: (revision: number) => void;
-  }): Promise<{ results: readonly ToolResult[]; revision: number }> {
-    const scope = input.run.scope ?? [];
-    const cwd = input.run.cwd;
-    const turn: JsonObject =
-      typeof input.run.input === "object" && input.run.input !== null && !Array.isArray(input.run.input)
-        ? (input.run.input as JsonObject)
-        : {};
-    const checkpoint = input.driver?.checkpoint();
-    const isSuspensionResume = checkpoint && typeof checkpoint === "object" && (checkpoint as any).kind === "tool_call_suspension";
-    const suspension = isSuspensionResume ? (checkpoint as {
-      kind: "tool_call_suspension";
-      toolCalls: readonly LlmToolCall[];
-      pendingIndex: number;
-      toolCallId?: ToolCallId;
-      toolCallIds?: readonly ToolCallId[];
-      interactionIds?: readonly string[];
-      toolCheckpoint?: JsonValue;
-      completedResults: readonly ToolResult[];
-    }) : undefined;
-
-    let revision = input.expectedRevision;
-    const setRevision = (newRevision: number) => {
-      revision = newRevision;
-      input.onRevision?.(revision);
-    };
-
-    // If not resuming and more than 1 tool call, check if we can reserve all tools atomically in one message
-    if (!suspension && input.toolCalls.length > 1) {
-      let hasInteraction = false;
-      const preDecisions: BeforeToolCallDecision[] = [];
-      const toolCallIds: ToolCallId[] = input.toolCalls.map(() => createId("tool") as ToolCallId);
-
-      for (let i = 0; i < input.toolCalls.length; i++) {
-        const toolCall = input.toolCalls[i]!;
-        const durableTool = input.toolConfig.tools.find((c) => c.name === toolCall.name);
-        if (!durableTool || !input.toolConfig.beforeToolCall) {
-          preDecisions.push({ allow: true });
-          continue;
-        }
-        const toolCallId = toolCallIds[i]!;
-        const context = {
-          agentId: input.run.agentId,
-          runId: input.run.id,
-          ...(input.agentMetadata === undefined ? {} : { agentMetadata: input.agentMetadata }),
-          ...(input.run.metadata === undefined ? {} : { runMetadata: input.run.metadata }),
-          toolCallId,
-          providerToolCallId: toolCall.id,
-          scope,
-          ...(cwd ? { cwd } : {}),
-          turn,
-          ...(input.phase === undefined ? {} : { phase: input.phase }),
-          interaction: createRunInteractionDriver({
-            currentPhase: "default",
-            attempt: 0,
-            status: "running",
-            metrics: { iterations: 0, phaseTransitions: [], compactionCount: 0, retryCount: 0, startedAt: new Date().toISOString(), startedAtMs: Date.now() },
-          }, "default", input.signal),
-          reportProgress: () => {},
-        };
-        try {
-          const decision = await input.toolConfig.beforeToolCall({
-            tool: durableTool,
-            args: toolCallArgs(toolCall),
-            context,
-            signal: input.signal,
-          });
-          if ("interaction" in decision && decision.interaction !== undefined) {
-            hasInteraction = true;
-            break;
-          }
-          preDecisions.push(decision);
-        } catch {
-          preDecisions.push({ allow: true });
-        }
-      }
-
-      if (!hasInteraction) {
-        const startPresentations = await Promise.all(
-          input.toolCalls.map(async (tc) => {
-            const t = input.toolConfig.tools.find((c) => c.name === tc.name);
-            return t ? presentToolPending(t, toolCallArgs(tc)) : undefined;
-          }),
-        );
-        const reserved = await this.owned.reserveToolCalls({
-          runId: input.run.id,
-          execution: input.execution,
-          expectedRevision: revision,
-          requestMessageId: createId("msg") as MessageId,
-          contentBlocks: input.contentBlocks,
-          ...(input.model ? { model: input.model } : {}),
-          ...(input.usage ? { usage: input.usage } : {}),
-          calls: input.toolCalls.map((tc, i) => ({
-            toolCallId: toolCallIds[i]!,
-            providerToolCallId: tc.id,
-            name: tc.name,
-            args: toolCallArgs(tc),
-            ...(startPresentations[i] ?? {}),
-          })),
-        });
-        setRevision(reserved.run.revision);
-
-        const results: ToolResult[] = [];
-        for (let i = 0; i < input.toolCalls.length; i++) {
-          const toolCall = input.toolCalls[i]!;
-          const durableTool = input.toolConfig.tools.find((c) => c.name === toolCall.name);
-          const providerToolCallId = toolCall.id;
-          const toolCallId = toolCallIds[i]!;
-          const protocolFailure = (error: string): ToolResult => ({
-            ok: false,
-            content: null,
-            error,
-          });
-
-          if (!durableTool) {
-            const failed = await this.owned.commitToolResult({
-              runId: input.run.id,
-              execution: input.execution,
-              expectedRevision: revision,
-              toolCallId,
-              state: "failed",
-              result: { ok: false, content: null, error: `Tool ${toolCall.name} is not available. Available tools: ${input.toolConfig.tools.map(({ name }) => name).join(", ")}.` },
-              title: toolCall.name,
-              kind: "other",
-            });
-            setRevision(failed.run.revision);
-            results.push(protocolFailure(`Tool ${toolCall.name} is not available. Available tools: ${input.toolConfig.tools.map(({ name }) => name).join(", ")}.`));
-            continue;
-          }
-
-          const decision = preDecisions[i] ?? { allow: true };
-          if ("allow" in decision && !decision.allow) {
-            const failed = await this.owned.commitToolResult({
-              runId: input.run.id,
-              execution: input.execution,
-              expectedRevision: revision,
-              toolCallId,
-              state: "failed",
-              result: { ok: false, content: null, error: decision.reason },
-              title: durableTool.annotations?.title ?? durableTool.name,
-              kind: durableTool.kind ?? "other",
-            });
-            setRevision(failed.run.revision);
-            results.push(protocolFailure(decision.reason));
-            continue;
-          }
-
-          const currentToolState: ToolCallMergeTarget = {
-            ...(startPresentations[i] ?? {
-              title: durableTool.annotations?.title ?? durableTool.name,
-              kind: durableTool.kind ?? "other",
-            }),
-            rawInput: toolCallArgs(toolCall),
-          };
-
-          const inProgressPres = await presentToolCall(durableTool, {
-            status: "in_progress",
-            args: toolCallArgs(toolCall),
-          });
-          if (inProgressPres) mergeToolCall(currentToolState, inProgressPres);
-
-          const started = await this.owned.startToolCall({
-            runId: input.run.id,
-            execution: input.execution,
-            expectedRevision: revision,
-            toolCallId,
-            title: currentToolState.title ?? durableTool.annotations?.title ?? durableTool.name,
-            kind: currentToolState.kind ?? durableTool.kind ?? "other",
-            ...(currentToolState.locations !== undefined ? { locations: currentToolState.locations } : {}),
-            ...(currentToolState.content !== undefined ? { content: currentToolState.content } : {}),
-            ...(currentToolState._meta !== undefined ? { _meta: currentToolState._meta } : {}),
-          });
-          setRevision(started.run.revision);
-
-          const toolResult = await this.executeAndCommitTool({
-            runId: input.run.id,
-            agentId: input.run.agentId,
-            agentMetadata: input.agentMetadata,
-            runMetadata: input.run.metadata,
-            execution: input.execution,
-            revision,
-            setRevision,
-            toolCall,
-            durableTool,
-            toolCallId,
-            providerToolCallId,
-            scope,
-            cwd,
-            turn,
-            driver: input.driver,
-            toolCalls: input.toolCalls,
-            toolCallIds,
-            pendingIndex: i,
-            completedResults: results,
-            signal: input.signal,
-            afterToolCall: input.toolConfig.afterToolCall,
-            currentToolState,
-            options: input.options,
-            ...(input.phase === undefined ? {} : { phase: input.phase }),
-          });
-          results.push(toolResult);
-        }
-
-        return { results, revision };
-      }
-    }
-
-    const results: ToolResult[] = suspension ? [...suspension.completedResults] : [];
-    const startIndex = suspension ? suspension.pendingIndex : 0;
-    const active = this.executions.get(input.run.id);
-
-    for (let index = startIndex; index < input.toolCalls.length; index += 1) {
-      const toolCall = input.toolCalls[index]!;
-      const durableTool = input.toolConfig.tools.find((candidate) => candidate.name === toolCall.name);
-      const providerToolCallId = toolCall.id;
-      const toolCallId: ToolCallId = (input.providerInitiated && active?.providerToolCalls.has(providerToolCallId))
-        ? active.providerToolCalls.get(providerToolCallId)!
-        : (suspension && index >= suspension.pendingIndex && suspension.toolCallIds?.[index])
-          ? suspension.toolCallIds[index]!
-          : (suspension && index === suspension.pendingIndex && suspension.toolCallId)
-            ? suspension.toolCallId
-            : (createId("tool") as ToolCallId);
-      if (input.providerInitiated && !active?.providerToolCalls.has(providerToolCallId)) {
-        active?.providerToolCalls.set(providerToolCallId, toolCallId);
-      }
-      const isReserved = Boolean(active?.reservedToolCalls.has(toolCallId));
-      const isStarted = Boolean(active?.startedToolCalls.has(toolCallId));
-
-      const protocolFailure = (error: string): ToolResult => ({
-        ok: false,
-        content: null,
-        error,
-      });
-
-      if (!durableTool) {
-        if (!isReserved) {
-          const reserved = await this.owned.reserveToolCalls({
-            runId: input.run.id,
-            execution: input.execution,
-            expectedRevision: revision,
-            requestMessageId: createId("msg") as MessageId,
-            contentBlocks: input.contentBlocks,
-            ...(input.model ? { model: input.model } : {}),
-            ...(input.usage ? { usage: input.usage } : {}),
-            calls: [{
-              toolCallId,
-              providerToolCallId,
-              name: toolCall.name,
-              args: toolCallArgs(toolCall),
-            }],
-          });
-          setRevision(reserved.run.revision);
-          active?.reservedToolCalls.add(toolCallId);
-        }
-        const failed = await this.owned.commitToolResult({
-          runId: input.run.id,
-          execution: input.execution,
-          expectedRevision: revision,
-          toolCallId,
-          state: "failed",
-          result: { ok: false, content: null, error: `Tool ${toolCall.name} is not available. Available tools: ${input.toolConfig.tools.map(({ name }) => name).join(", ")}.` },
-          title: toolCall.name,
-          kind: "other",
-        });
-        setRevision(failed.run.revision);
-        results.push(protocolFailure(`Tool ${toolCall.name} is not available. Available tools: ${input.toolConfig.tools.map(({ name }) => name).join(", ")}.`));
-        continue;
-      }
-
-      const pendingPres = await presentToolPending(durableTool, toolCallArgs(toolCall));
-      const currentToolState: ToolCallMergeTarget = {
-        ...pendingPres,
-        rawInput: toolCallArgs(toolCall),
-      };
-
-      const resumedStart = suspension && index === suspension.pendingIndex
-        ? await (async () => {
-            const inProgressPres = await presentToolCall(durableTool, {
-              status: "in_progress",
-              args: toolCallArgs(toolCall),
-            });
-            if (inProgressPres) mergeToolCall(currentToolState, inProgressPres);
-            return this.owned.startToolCall({
-              runId: input.run.id,
-              execution: input.execution,
-              expectedRevision: revision,
-              toolCallId,
-              title: currentToolState.title ?? durableTool.annotations?.title ?? durableTool.name,
-              kind: currentToolState.kind ?? durableTool.kind ?? "other",
-              ...(currentToolState.locations !== undefined ? { locations: currentToolState.locations } : {}),
-              ...(currentToolState.content !== undefined ? { content: currentToolState.content } : {}),
-              ...(currentToolState._meta !== undefined ? { _meta: currentToolState._meta } : {}),
-            });
-          })()
-        : undefined;
-      if (resumedStart) setRevision(resumedStart.run.revision);
-
-      const baseDriver = input.driver ?? createRunInteractionDriver({
-        currentPhase: "default",
-        attempt: 0,
-        status: "running",
-        metrics: { iterations: 0, phaseTransitions: [], compactionCount: 0, retryCount: 0, startedAt: new Date().toISOString(), startedAtMs: Date.now() },
-      }, "default", input.signal);
-
-      const interactionDriver = createToolInteractionDriver(baseDriver, {
-        toolCallId,
-        ...(suspension?.toolCallIds === undefined ? {} : { toolCallIds: suspension.toolCallIds }),
-        toolCalls: input.toolCalls,
-        pendingIndex: index,
-        completedResults: results,
-      });
-
-      const context = {
-        agentId: input.run.agentId,
-        runId: input.run.id,
-        ...(input.agentMetadata === undefined ? {} : { agentMetadata: input.agentMetadata }),
-        ...(input.run.metadata === undefined ? {} : { runMetadata: input.run.metadata }),
-        toolCallId,
-        providerToolCallId,
-        scope,
-        ...(cwd ? { cwd } : {}),
-        turn,
-        ...(input.phase === undefined ? {} : { phase: input.phase }),
-        interaction: interactionDriver,
-        reportProgress: () => {},
-      } as const;
-
-      const answer = (suspension && index === suspension.pendingIndex)
-        ? suspension.interactionIds?.map((id) => input.driver?.answers().get(id)).find((value) => value !== undefined)
-        : (input.providerInitiated && input.interactionIds
-          ? input.interactionIds.map((id) => input.driver?.answers().get(id)).find((value) => value !== undefined)
-          : undefined);
-
-      try {
-        if (input.toolConfig.beforeToolCall) {
-          const decision = await input.toolConfig.beforeToolCall({
-            tool: durableTool,
-            args: toolCallArgs(toolCall),
-            context,
-            signal: input.signal,
-            answer,
-          });
-
-          if ("interaction" in decision && decision.interaction !== undefined) {
-            if (!input.driver) {
-              throw new Error("Tool call requested interaction but no interaction driver is active.");
-            }
-            interactionDriver.request(decision.interaction);
-            if (!resumedStart && !isReserved) {
-              const reserved = await this.owned.reserveToolCalls({
-                runId: input.run.id,
-                execution: input.execution,
-                expectedRevision: revision,
-                requestMessageId: createId("msg") as MessageId,
-                contentBlocks: input.contentBlocks,
-                ...(input.model ? { model: input.model } : {}),
-                ...(input.usage ? { usage: input.usage } : {}),
-                calls: [{
-                  toolCallId,
-                  providerToolCallId,
-                  name: toolCall.name,
-                  args: toolCallArgs(toolCall),
-                  ...pendingPres,
-                }],
-              });
-              setRevision(reserved.run.revision);
-              active?.reservedToolCalls.add(toolCallId);
-            }
-            interactionDriver.suspend();
-          }
-
-          if ("allow" in decision && !decision.allow) {
-            if (!resumedStart && !isReserved) {
-              const reserved = await this.owned.reserveToolCalls({
-                runId: input.run.id,
-                execution: input.execution,
-                expectedRevision: revision,
-                requestMessageId: createId("msg") as MessageId,
-                contentBlocks: input.contentBlocks,
-                ...(input.model ? { model: input.model } : {}),
-                ...(input.usage ? { usage: input.usage } : {}),
-                calls: [{
-                  toolCallId,
-                  providerToolCallId,
-                  name: toolCall.name,
-                  args: toolCallArgs(toolCall),
-                  ...pendingPres,
-                }],
-              });
-              setRevision(reserved.run.revision);
-              active?.reservedToolCalls.add(toolCallId);
-            }
-            const failed = await this.owned.commitToolResult({
-              runId: input.run.id,
-              execution: input.execution,
-              expectedRevision: revision,
-              toolCallId,
-              state: "failed",
-              result: { ok: false, content: null, error: decision.reason },
-              title: currentToolState.title ?? durableTool.annotations?.title ?? durableTool.name,
-              kind: currentToolState.kind ?? durableTool.kind ?? "other",
-              locations: currentToolState.locations,
-              content: currentToolState.content,
-              _meta: currentToolState._meta,
-            });
-            setRevision(failed.run.revision);
-            if (input.options?.onUpdate) {
-              try {
-                input.options.onUpdate(createMergedToolCall(
-                  toolCallId,
-                  "failed",
-                  currentToolState,
-                  durableTool.annotations?.title ?? durableTool.name,
-                  durableTool.kind ?? "other",
-                ));
-              } catch (err) {
-                console.warn(`Error in tool call onUpdate callback:`, err);
-              }
-            }
-            results.push(protocolFailure(decision.reason));
-            continue;
-          }
-        }
-      } catch (error) {
-        if (error instanceof RunInteractionBoundary || error instanceof RunInteractionCancelledError) {
-          throw error;
-        }
-        const reason = error instanceof Error ? error.message : "Tool policy rejected the call.";
-        if (!resumedStart && !isReserved) {
-          const reserved = await this.owned.reserveToolCalls({
-            runId: input.run.id,
-            execution: input.execution,
-            expectedRevision: revision,
-            requestMessageId: createId("msg") as MessageId,
-            contentBlocks: input.contentBlocks,
-            ...(input.model ? { model: input.model } : {}),
-            ...(input.usage ? { usage: input.usage } : {}),
-            calls: [{
-              toolCallId,
-              providerToolCallId,
-              name: toolCall.name,
-              args: toolCallArgs(toolCall),
-              ...pendingPres,
-            }],
-          });
-          setRevision(reserved.run.revision);
-          active?.reservedToolCalls.add(toolCallId);
-        }
-        const failed = await this.owned.commitToolResult({
-          runId: input.run.id,
-          execution: input.execution,
-          expectedRevision: revision,
-          toolCallId,
-          state: "failed",
-          result: { ok: false, content: null, error: reason },
-          title: currentToolState.title ?? durableTool.annotations?.title ?? durableTool.name,
-          kind: currentToolState.kind ?? durableTool.kind ?? "other",
-          locations: currentToolState.locations,
-          content: currentToolState.content,
-          _meta: currentToolState._meta,
-        });
-        setRevision(failed.run.revision);
-        if (input.options?.onUpdate) {
-          try {
-            input.options.onUpdate(createMergedToolCall(
-              toolCallId,
-              "failed",
-              currentToolState,
-              durableTool.annotations?.title ?? durableTool.name,
-              durableTool.kind ?? "other",
-            ));
-          } catch (err) {
-            console.warn(`Error in tool call onUpdate callback:`, err);
-          }
-        }
-        results.push(protocolFailure(reason));
-        continue;
-      }
-
-      if (!resumedStart && !isStarted) {
-        if (!isReserved) {
-          const reserved = await this.owned.reserveToolCalls({
-            runId: input.run.id,
-            execution: input.execution,
-            expectedRevision: revision,
-            requestMessageId: createId("msg") as MessageId,
-            contentBlocks: input.contentBlocks,
-            ...(input.model ? { model: input.model } : {}),
-            ...(input.usage ? { usage: input.usage } : {}),
-            calls: [{
-              toolCallId,
-              providerToolCallId,
-              name: toolCall.name,
-              args: toolCallArgs(toolCall),
-              ...pendingPres,
-            }],
-          });
-          setRevision(reserved.run.revision);
-          active?.reservedToolCalls.add(toolCallId);
-        }
-
-        const inProgressPres = await presentToolCall(durableTool, {
-          status: "in_progress",
-          args: toolCallArgs(toolCall),
-        });
-        if (inProgressPres) mergeToolCall(currentToolState, inProgressPres);
-
-        const started = await this.owned.startToolCall({
-          runId: input.run.id,
-          execution: input.execution,
-          expectedRevision: revision,
-          toolCallId,
-          title: currentToolState.title ?? durableTool.annotations?.title ?? durableTool.name,
-          kind: currentToolState.kind ?? durableTool.kind ?? "other",
-          ...(currentToolState.locations !== undefined ? { locations: currentToolState.locations } : {}),
-          ...(currentToolState.content !== undefined ? { content: currentToolState.content } : {}),
-          ...(currentToolState._meta !== undefined ? { _meta: currentToolState._meta } : {}),
-        });
-        setRevision(started.run.revision);
-        active?.startedToolCalls.add(toolCallId);
-      }
-
-      const toolResult = await this.executeAndCommitTool({
-        runId: input.run.id,
-        agentId: input.run.agentId,
-        agentMetadata: input.agentMetadata,
-        runMetadata: input.run.metadata,
-        execution: input.execution,
-        revision,
-        setRevision,
-        toolCall,
-        durableTool,
-        toolCallId,
-        providerToolCallId,
-        scope,
-        cwd,
-        turn,
-        driver: input.driver,
-        toolCalls: input.toolCalls,
-        toolCallIds: suspension?.toolCallIds,
-        pendingIndex: index,
-        completedResults: results,
-        signal: input.signal,
-        afterToolCall: input.toolConfig.afterToolCall,
-        currentToolState,
-        options: input.options,
-        providerInitiated: input.providerInitiated,
-        ...(input.phase === undefined ? {} : { phase: input.phase }),
-      });
-      results.push(toolResult);
-    }
-
-    input.driver?.clearCheckpoint();
-    return { results, revision };
-  }
-
-  private async executeAndCommitTool(input: {
-    runId: RunId;
-    agentId: AgentId;
-    agentMetadata?: JsonObject;
-    runMetadata?: JsonObject;
-    execution: import("./contracts").ExecutionToken;
-    revision: number;
-    setRevision: (rev: number) => void;
-    toolCall: LlmToolCall;
-    durableTool: DurableTool;
-    toolCallId: ToolCallId;
-    providerToolCallId: string;
-    scope?: ScopeRef;
-    cwd?: string;
-    turn?: JsonObject;
-    driver?: RunInteractionDriver;
-    toolCalls: readonly LlmToolCall[];
-    toolCallIds?: readonly ToolCallId[];
-    pendingIndex: number;
-    completedResults: readonly ToolResult[];
-    signal: AbortSignal;
-    afterToolCall?: AfterToolCall;
-    currentToolState: ToolCallMergeTarget;
-    options?: ToolCallOptions;
-    providerInitiated?: boolean;
-    phase?: ToolCallPhase;
-  }): Promise<ToolResult> {
-    let progressActive = true;
-    let progressQueue: Promise<void> = Promise.resolve();
-
-    const notifyUpdate = (toolCall: AcpToolCall, progress?: ToolProgress) => {
-      if (input.options?.onUpdate) {
-        try {
-          input.options.onUpdate(toolCall, progress);
-        } catch (err) {
-          console.warn(`Error in tool call onUpdate callback:`, err);
-        }
-      }
-    };
-
-    // 1. Notify start update
-    const startToolCall = createMergedToolCall(
-      input.toolCallId,
-      "in_progress",
-      input.currentToolState,
-      input.durableTool.annotations?.title ?? input.durableTool.name,
-      input.durableTool.kind ?? "other",
-    );
-    notifyUpdate(startToolCall);
-
-    const effectiveSignal = combineSignals(input.signal, input.options?.signal);
-
-    const baseDriver = input.driver ?? createRunInteractionDriver({
-      currentPhase: "default",
-      attempt: 0,
-      status: "running",
-      metrics: { iterations: 0, phaseTransitions: [], compactionCount: 0, retryCount: 0, startedAt: new Date().toISOString(), startedAtMs: Date.now() },
-    }, "default", effectiveSignal);
-    const interactionDriver = createToolInteractionDriver(baseDriver, {
-      toolCallId: input.toolCallId,
-      ...(input.toolCallIds === undefined ? {} : { toolCallIds: input.toolCallIds }),
-      toolCalls: input.toolCalls,
-      pendingIndex: input.pendingIndex,
-      completedResults: input.completedResults,
-    });
-
-    const context = {
-      agentId: input.agentId,
-      runId: input.runId,
-      ...(input.agentMetadata === undefined ? {} : { agentMetadata: input.agentMetadata }),
-      ...(input.runMetadata === undefined ? {} : { runMetadata: input.runMetadata }),
-      toolCallId: input.toolCallId,
-      providerToolCallId: input.providerToolCallId,
-      scope: input.scope,
-      ...(input.cwd ? { cwd: input.cwd } : {}),
-      turn: input.turn,
-      ...(input.phase === undefined ? {} : { phase: input.phase }),
-      interaction: interactionDriver,
-      reportProgress: (progress: ToolProgress) => {
-        const active = this.executions.get(input.runId);
-        if (
-          !progressActive
-          || this.closed
-          || effectiveSignal.aborted
-          || active?.executionId !== input.execution.executionId
-        ) return;
-        if (!isValidToolProgress(progress)) {
-          console.warn(`Invalid progress report for tool "${input.durableTool.name}": expected valid ToolProgress shape with finite numbers.`);
-          return;
-        }
-        let copy: ToolProgress;
-        try {
-          if (JSON.stringify(progress).length > 64 * 1024) return;
-          copy = structuredClone(progress);
-        } catch {
-          return;
-        }
-        progressQueue = progressQueue.then(async () => {
-          if (!progressActive || this.closed || effectiveSignal.aborted) return;
-          const pres = await presentToolCall(input.durableTool, {
-            status: "in_progress",
-            args: toolCallArgs(input.toolCall),
-            progress: copy,
-          });
-          if (pres) {
-            mergeToolCall(input.currentToolState, pres);
-            const progressToolCall = createMergedToolCall(
-              input.toolCallId,
-              "in_progress",
-              input.currentToolState,
-              input.durableTool.annotations?.title ?? input.durableTool.name,
-              input.durableTool.kind ?? "other",
-            );
-            this.transientEvents.publish({
-              kind: "tool_state_changed",
-              durability: "transient",
-              runId: input.runId,
-              executionId: input.execution.executionId,
-              transition: { from: "in_progress", to: "in_progress" },
-              toolCall: progressToolCall,
-            });
-            notifyUpdate(progressToolCall, copy);
-          }
-        }).catch((err) => {
-          console.warn(`Error handling progress report for tool "${input.durableTool.name}":`, err);
-        });
-      },
-    } as const;
-
-    try {
-      if (input.options?.signal?.aborted) {
-        const error = input.options.signal.reason instanceof Error
-          ? input.options.signal.reason
-          : new DOMException(
-              typeof input.options.signal.reason === "string" ? input.options.signal.reason : "Tool execution aborted.",
-              "AbortError",
-            );
-        throw error;
-      }
-      let result = await withAbort(
-        // Invalid arguments are the model's to fix: a result it can read, not an indeterminate outcome.
-        Promise.resolve(input.durableTool.execute(toolCallArgs(input.toolCall), context, effectiveSignal)).catch((error: unknown) => {
-          if (isSchemaParseError(error)) return { ok: false as const, content: null, error: toolErrorMessage(error) };
-          throw error;
-        }),
-        input.options?.signal,
-      );
-      if (!("ok" in result)) {
-        result = { ok: !result.isError, ...result };
-      }
-      assertToolExecutionResult(result);
-      if (input.afterToolCall) {
-        result = await input.afterToolCall({
-          tool: input.durableTool,
-          result,
-          context,
-          signal: effectiveSignal,
-        });
-        if (!("ok" in result)) {
-          result = { ok: !result.isError, ...result };
-        }
-      }
-      assertToolExecutionResult(result);
-      result = await spillLargeToolResult(
-        result,
-        this.archiveDirFor(input.agentId),
-        input.toolCall.name,
-      );
-
-      await progressQueue.catch(() => {});
-
-      const finalState = ("ok" in result ? result.ok : !result.isError) ? "completed" : "failed";
-      const completionPres = await presentToolCall(input.durableTool, {
-        status: finalState,
-        args: toolCallArgs(input.toolCall),
-        result,
-      });
-      if (completionPres) {
-        mergeToolCall(input.currentToolState, completionPres);
-      }
-
-      const rawOutput = "structuredContent" in result && result.structuredContent !== undefined
-        ? toJsonValue(result.structuredContent)
-        : toJsonValue(result.content);
-      if (input.currentToolState.rawOutput === undefined) {
-        input.currentToolState.rawOutput = rawOutput;
-      }
-
-      const committed = await this.owned.commitToolResult({
-        runId: input.runId,
-        execution: input.execution,
-        expectedRevision: input.revision,
-        toolCallId: input.toolCallId,
-        state: finalState,
-        result,
-        title: input.currentToolState.title ?? input.durableTool.annotations?.title ?? input.durableTool.name,
-        kind: input.currentToolState.kind ?? input.durableTool.kind ?? "other",
-        locations: input.currentToolState.locations,
-        content: input.currentToolState.content,
-        rawOutput: input.currentToolState.rawOutput,
-        _meta: input.currentToolState._meta,
-      });
-      input.setRevision(committed.run.revision);
-
-      const finalToolCall = createMergedToolCall(
-        input.toolCallId,
-        finalState,
-        input.currentToolState,
-        input.durableTool.annotations?.title ?? input.durableTool.name,
-        input.durableTool.kind ?? "other",
-      );
-      notifyUpdate(finalToolCall);
-
-      const projectedResult = await this.foldToolInteractionRecords(result, input.toolCallId, input.agentId);
-      return projectedResult;
-    } catch (error) {
-      if (error instanceof RunInteractionBoundary) {
-        if (!input.providerInitiated) {
-          const suspended = await this.owned.suspendToolCall({
-            runId: input.runId,
-            execution: input.execution,
-            expectedRevision: input.revision,
-            toolCallId: input.toolCallId,
-          });
-          input.setRevision(suspended.run.revision);
-        }
-        throw error;
-      }
-      if (error instanceof RunInteractionCancelledError) throw error;
-
-      const isPerCallAbort = Boolean(input.options?.signal?.aborted && !input.signal.aborted);
-      const reason = error instanceof Error
-        ? error.message
-        : (isPerCallAbort ? "Tool execution aborted." : "Tool execution outcome is indeterminate.");
-
-      await progressQueue.catch(() => {});
-      const failurePres = await presentToolCall(input.durableTool, {
-        status: "failed",
-        args: toolCallArgs(input.toolCall),
-        result: { ok: false, content: null, error: reason },
-      });
-      if (failurePres) {
-        mergeToolCall(input.currentToolState, failurePres);
-      }
-
-      const commitState = isPerCallAbort ? "failed" : "indeterminate";
-      const committed = await this.owned.commitToolResult({
-        runId: input.runId,
-        execution: input.execution,
-        expectedRevision: input.revision,
-        toolCallId: input.toolCallId,
-        state: commitState,
-        ...(isPerCallAbort ? {} : { reason }),
-        result: { ok: false, content: null, error: reason },
-        title: input.currentToolState.title ?? input.durableTool.annotations?.title ?? input.durableTool.name,
-        kind: input.currentToolState.kind ?? input.durableTool.kind ?? "other",
-        locations: input.currentToolState.locations,
-        content: input.currentToolState.content,
-        _meta: input.currentToolState._meta,
-      });
-      input.setRevision(committed.run.revision);
-
-      const finalToolCall = createMergedToolCall(
-        input.toolCallId,
-        "failed",
-        input.currentToolState,
-        input.durableTool.annotations?.title ?? input.durableTool.name,
-        input.durableTool.kind ?? "other",
-      );
-      notifyUpdate(finalToolCall);
-
-      return {
-        ok: false,
-        content: null,
-        error: reason,
-      };
-    } finally {
-      progressActive = false;
-      this.transientEvents.clearTool(input.runId, input.toolCallId);
-    }
-  }
-
-  private async foldToolInteractionRecords(
-    result: ToolResult,
-    toolCallId: ToolCallId,
-    agentId: AgentId,
-  ): Promise<ToolResult> {
-    const interactionMessages = (await this.owned.history(agentId)).filter((message) =>
-      message.role === "interaction" && message.toolCallId === toolCallId,
-    );
-    if (interactionMessages.length === 0) return result;
-    const interactionText = interactionMessages
-      .filter((message): message is Extract<typeof message, { role: "interaction" }> => message.role === "interaction")
-      .map(renderInteractionText)
-      .join("\n\n");
-    const content = typeof result.content === "string"
-      ? result.content
-      : JSON.stringify(result.content) ?? "null";
-    const appendedText = content === "null" || content.length === 0
-      ? interactionText
-      : `${interactionText}\n\n${content}`;
-    if (Array.isArray(result.content)) {
-      return {
-        ...result,
-        content: [{ type: "text", text: appendedText }],
-      };
-    }
-    if (result.ok) {
-      return {
-        ok: true,
-        content: appendedText,
-        ...(result.structuredContent !== undefined ? { structuredContent: result.structuredContent } : {}),
-      };
-    }
-    return {
-      ok: false,
-      content: appendedText,
-      error: (result as { error?: string }).error ?? "Tool execution failed.",
-      ...(result.structuredContent !== undefined ? { structuredContent: result.structuredContent } : {}),
-    };
-  }
-
-  private async requireAgent(agentId: AgentId): Promise<AgentRecord> {
-    const agent = (await this.owned.listAgents()).find((candidate) => candidate.id === agentId);
-    if (!agent) throw new RuntimeError("agent_not_found", { agentId });
-    return agent;
-  }
-
-  private archiveDirFor(agentId: AgentId): string | undefined {
-    const store = this.owned as unknown as { contextArchiveDir?: (id: AgentId) => string };
-    const archiveDir = store.contextArchiveDir?.(agentId);
-    return archiveDir ? join(archiveDir, "tool-results") : undefined;
   }
 
   private async runConsumer(subscription: ConsumerSubscription): Promise<void> {
@@ -2912,6 +884,14 @@ export class AgentRuntime implements AgentRuntimeContract {
     }
   }
 
+  async runOnce(
+    config: AgentConfiguration,
+    input: UserInput,
+    options: RunOnceOptions = {},
+  ): Promise<RunOnceResult> {
+    return runOnceExecution(this.runOnceHost, config, input, options);
+  }
+
   private assertOpen(): void {
     if (this.closed) throw new RuntimeError("runtime_closed", null);
   }
@@ -2922,9 +902,34 @@ export class AgentRuntime implements AgentRuntimeContract {
     return isConfigurationSnapshot(config) ? config : resolveConfigurationSnapshot(this.resources, config);
   }
 
+  private async resolveContextWindow(agent: AgentRecord): Promise<number> {
+    if (!agent.currentConfigToken) return 128_000;
+    const resolution = await this.commands.resolve({ agent, token: agent.currentConfigToken });
+    if (resolution.kind !== "available") return 128_000;
+    return resolveContextWindowForConfig(this.resolveConfig(resolution.config));
+  }
+
+  private async requireAgent(agentId: AgentId): Promise<AgentRecord> {
+    const agent = (await this.owned.listAgents()).find((candidate) => candidate.id === agentId);
+    if (!agent) throw new RuntimeError("agent_not_found", { agentId });
+    return agent;
+  }
+
+  private archiveDirFor(agentId: AgentId): string | undefined {
+    const store = this.owned as unknown as { contextArchiveDir?: (id: AgentId) => string };
+    const archiveDir = store.contextArchiveDir?.(agentId);
+    return archiveDir === undefined ? undefined : archiveDir;
+  }
+
+  private async failQueued(run: RunRecord, message: string): Promise<void> {
+    await this.owned.failQueuedRun({ runId: run.id, expectedRevision: run.revision, failure: { code: "configuration_unavailable", message } }).catch((error) => {
+      if (!(error instanceof RuntimeError) || !["run_state_conflict", "runtime_ownership_lost", "run_not_found"].includes(error.code)) throw error;
+    });
+  }
+
   private async configurationAssemblyFor(
     agent: AgentRecord,
-    token: import("../runtime-events").ConfigToken,
+    token: ConfigToken,
     scope: ScopeRef | undefined,
   ): Promise<Readonly<{
     assembly: ReturnType<typeof assembleRegisteredExtensions>;
@@ -2942,17 +947,6 @@ export class AgentRuntime implements AgentRuntimeContract {
     } catch {
       return undefined;
     }
-  }
-
-  private async prefixAssemblyFor(input: Readonly<{
-    messages: readonly Message[];
-    agent: AgentRecord;
-    turnToken: import("../runtime-events").ConfigToken;
-    scope: ScopeRef | undefined;
-  }>): Promise<ReturnType<typeof assembleRegisteredExtensions> | undefined> {
-    const prefix = prefixContextConfiguration(input.messages);
-    if (prefix === undefined || prefix.token === input.turnToken) return undefined;
-    return (await this.configurationAssemblyFor(input.agent, prefix.token, input.scope))?.assembly;
   }
 
   private startHeartbeat(): void {
@@ -2974,22 +968,6 @@ class DurableRun implements AgentRun {
   cancel(reason?: string): Promise<RunBoundary> { return this.runtime.cancel(this.id, reason); }
 }
 
-function promptMessage(run: RunRecord, prompt: string, sequence: number): AssistantMessage {
-  return { id: createId("msg") as MessageId, agentId: run.agentId, runId: run.id, role: "assistant", content: prompt, sequenceWithinRun: sequence, createdAt: new Date().toISOString() };
-}
-
-function latestAssistant(run: RunRecord, messages: readonly AgentMessage[], historyLength: number, interrupted = false): AssistantMessage | undefined {
-  const message = [...messages.slice(historyLength)].reverse().find((candidate) => candidate.role === "assistant");
-  if (!message) return undefined;
-  return projectAssistantMessage(message, run.agentId, run.id, historyLength, { interrupted });
-}
-
-function hasVisibleAssistantText(message: AssistantMessage): boolean {
-  return typeof message.content === "string"
-    ? message.content.length > 0
-    : message.content.some((part) => part.type === "text" && part.text.length > 0);
-}
-
 function boundaryFromSnapshot(snapshot: RunSnapshot): RunBoundary {
   switch (snapshot.state) {
     case "input_required": return {
@@ -3006,129 +984,4 @@ function boundaryFromSnapshot(snapshot: RunSnapshot): RunBoundary {
 
 function delay(ms: number): Promise<void> { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
-function controlRunPhase(run: RunRecord): string | undefined {
-  const rowan = run.metadata?.rowan;
-  if (typeof rowan !== "object" || rowan === null) return undefined;
-  if ((rowan as { kind?: unknown }).kind !== "phase") return undefined;
-  const phase = (rowan as { phase?: unknown }).phase;
-  return typeof phase === "string" && phase.length > 0 ? phase : undefined;
-}
-
-function controlRunPayload(run: RunRecord): JsonValue | undefined {
-  const rowan = run.metadata?.rowan;
-  if (typeof rowan !== "object" || rowan === null) return undefined;
-  if ((rowan as { kind?: unknown }).kind !== "phase") return undefined;
-  return (rowan as { payload?: JsonValue }).payload;
-}
-
-function isYieldingControlPhaseRun(run: RunRecord): boolean {
-  const rowan = run.metadata?.rowan;
-  return typeof rowan === "object"
-    && rowan !== null
-    && (rowan as { kind?: unknown }).kind === "phase"
-    && (rowan as { yieldToInput?: unknown }).yieldToInput === true;
-}
-
-function isCompactControlRun(run: RunRecord): boolean {
-  return controlRunPhase(run) === COMPACT_PHASE_ID;
-}
-
-function compactSummary(payload: unknown): string | undefined {
-  if (typeof payload !== "object" || payload === null || !("summary" in payload)) return undefined;
-  const summary = (payload as { summary?: unknown }).summary;
-  return typeof summary === "string" && summary.trim().length > 0 ? summary : undefined;
-}
-
-function compactOutputInstructions(payload: unknown): string | undefined {
-  if (typeof payload !== "object" || payload === null || !("instructions" in payload)) return undefined;
-  const instructions = (payload as { instructions?: unknown }).instructions;
-  return typeof instructions === "string" && instructions.trim().length > 0
-    ? instructions.trim()
-    : undefined;
-}
-
-function isCompactionOutcome(payload: unknown): boolean {
-  return typeof payload === "object"
-    && payload !== null
-    && "kind" in payload
-    && (payload as { kind?: unknown }).kind === "context_compaction";
-}
-
-async function resolveContextWindowForConfig(config: ConfigurationSnapshot): Promise<number> {
-  if ("contextWindow" in config.model && typeof config.model.contextWindow === "number") {
-    return config.model.contextWindow;
-  }
-  return 128_000;
-}
-
-function estimateRunInputTokens(input: UserInput): number {
-  const content = typeof input === "string" ? input : input.content;
-  const text = typeof content === "string"
-    ? content
-    : content.map((part) => part.type === "text" ? part.text : part.data).join("\n");
-  return Math.ceil(text.length / 4) + 20;
-}
-
-function isContextOverflowError(error: unknown): boolean {
-  const message = error instanceof Error
-    ? `${error.name} ${error.message}`
-    : typeof error === "string"
-      ? error
-      : (() => {
-          try { return JSON.stringify(error); } catch { return String(error); }
-        })();
-  return /context(?:\s|_|-)?(?:length|window|limit|overflow|exceed)|(?:maximum|max).{0,24}tokens|too many tokens|prompt.{0,24}(?:too large|exceed|limit)/i.test(message);
-}
-
-function normalizePhaseRegistry(registry: PhaseRegistry | undefined): PhaseRegistry {
-  for (const [name] of registry?.phases ?? []) {
-    if (name === "continue" || name === "previous") {
-      throw new TypeError(`Configured Phase name "${name}" is reserved by Rowan routing controls.`);
-    }
-  }
-  return {
-    phases: new Map(registry?.phases ?? []),
-    entryPhaseId: registry?.entryPhaseId ?? null,
-  };
-}
 function cursorSequence(cursor: EventCursor): number { return Number(String(cursor).split(":").at(-1) ?? 0); }
-function abortError(): Error { const error = new Error("Operation aborted."); error.name = "AbortError"; return error; }
-function toJsonValue(value: unknown): JsonValue {
-  assertJsonValue(value, "tool arguments");
-  return value;
-}
-function toolCallArgs(toolCall: LlmToolCall): JsonValue {
-  // Some models JSON-encode the arguments object a second time.
-  if (typeof toolCall.arguments === "string") {
-    try { return toJsonValue(JSON.parse(toolCall.arguments)); } catch { /* keep the raw string */ }
-  }
-  return toJsonValue(toolCall.arguments);
-}
-function createMergedToolCall(
-  toolCallId: string,
-  status: ToolCallStatus,
-  current: ToolCallMergeTarget,
-  fallbackTitle: string,
-  fallbackKind: ToolKind = "other",
-): AcpToolCall {
-  return {
-    toolCallId,
-    title: current.title ?? fallbackTitle,
-    kind: current.kind ?? fallbackKind,
-    status,
-    ...(current.locations !== undefined ? { locations: current.locations as ToolCallLocation[] } : {}),
-    ...(current.content !== undefined ? { content: current.content as ToolCallContent[] } : {}),
-    ...(current.rawInput !== undefined ? { rawInput: current.rawInput } : {}),
-    ...(current.rawOutput !== undefined ? { rawOutput: current.rawOutput } : {}),
-    ...(current._meta !== undefined ? { _meta: current._meta } : {}),
-  };
-}
-function deferred<T = void>(): Deferred<T> {
-  let resolve!: (value?: T | PromiseLike<T>) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = (value) => res(value as T | PromiseLike<T>);
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}

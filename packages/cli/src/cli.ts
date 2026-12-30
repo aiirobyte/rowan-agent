@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { isAbsolute, join, relative, sep } from "node:path";
 import {
@@ -18,9 +18,6 @@ import {
   loadSkills,
   type AgentConfiguration,
   type AgentDefinition,
-  type ConfigurationSnapshot,
-  type ConfigProvider,
-  type ConfigToken,
   type PhaseRegistry,
   type ResourceView,
   type Skill,
@@ -36,10 +33,6 @@ import type {
 } from "@rowan-agent/agent";
 import type { ModelRef } from "@rowan-agent/models";
 import {
-  brandConfigToken,
-} from "@rowan-agent/agent/runtime";
-import type { ConfigPutResult, ConfigResolution } from "@rowan-agent/agent/runtime";
-import {
   pinoDurableRunEventLogger,
   type DurableRunEventLogLevel,
 } from "@rowan-agent/logging";
@@ -48,6 +41,7 @@ import {
 } from "./output";
 import { formatCliError } from "./errors";
 import { collectPages } from "./pagination";
+import { CliConfigProvider } from "./config-provider";
 import {
   loadConfigFile,
   registerConfigModels,
@@ -62,73 +56,6 @@ import { resolveInWorkspace, resolveWorkspacePaths, type WorkspacePaths } from "
  * to an Agent for the lifetime of the process.
  */
 const CLI_SOURCE = "rowan.cli";
-
-class CliConfigProvider implements ConfigProvider {
-  private readonly configs = new Map<string, AgentConfiguration | ConfigurationSnapshot>();
-  private readonly manifests = new Map<string, { agentId: AgentId; identity: string }>();
-
-  constructor(private readonly manifestPath: string) {}
-
-  async load(): Promise<void> {
-    try {
-      const value = JSON.parse(await readFile(this.manifestPath, "utf8")) as Record<string, { agentId?: string; identity?: string }>;
-      for (const [token, entry] of Object.entries(value)) {
-        if (typeof entry.agentId === "string" && typeof entry.identity === "string") {
-          this.manifests.set(token, { agentId: entry.agentId as AgentId, identity: entry.identity });
-        }
-      }
-    } catch {
-      // A missing manifest is normal on first use; malformed state is ignored and rebuilt.
-    }
-  }
-
-  bind(agentId: AgentId, config: AgentConfiguration | ConfigurationSnapshot): void {
-    const token = tokenFor(agentId, config.identity);
-    this.configs.set(token, config);
-    this.remember(token, agentId, config.identity);
-  }
-
-  async flush(): Promise<void> {
-    await this.persist();
-  }
-
-  async put(input: { agentId: AgentId; config: AgentConfiguration | ConfigurationSnapshot; operationId: string; signal: AbortSignal }): Promise<ConfigPutResult> {
-    if (input.signal.aborted) throw abortError();
-    this.bind(input.agentId, input.config);
-    const token = tokenFor(input.agentId, input.config.identity);
-    this.remember(token, input.agentId, input.config.identity);
-    await this.persist();
-    return { kind: "stored", token };
-  }
-
-  async resolve(input: { agentId: AgentId; token: ConfigToken; signal: AbortSignal }): Promise<ConfigResolution> {
-    if (input.signal.aborted) throw abortError();
-    const entry = this.manifests.get(String(input.token));
-    const config = this.configs.get(String(input.token));
-    if (!entry || entry.agentId !== input.agentId || !config || config.identity !== entry.identity) {
-      return { kind: "unavailable", reason: "The requested immutable workspace configuration is not loaded." };
-    }
-    return { kind: "available", config };
-  }
-
-  private remember(token: string, agentId: AgentId, identity: string): void {
-    this.manifests.set(token, { agentId, identity });
-  }
-
-  private async persist(): Promise<void> {
-    await writeFile(this.manifestPath, `${JSON.stringify(Object.fromEntries(this.manifests), null, 2)}\n`, "utf8");
-  }
-}
-
-function tokenFor(agentId: AgentId, identity: string): string {
-  return brandConfigToken(`cfg_${encodeURIComponent(agentId)}_${encodeURIComponent(identity)}`);
-}
-
-function abortError(): Error {
-  const error = new Error("Operation aborted.");
-  error.name = "AbortError";
-  return error;
-}
 
 type CliCommand = "config" | "list";
 
@@ -635,8 +562,9 @@ async function createConfiguredAgent(
     skills: skills.length > 0 ? [CLI_SOURCE] : [],
     phases: phaseIds.length > 0 ? [CLI_SOURCE] : [],
   };
+  const identity = `cli-v2:${defaultModelRef.provider}/${defaultModelRef.id}`;
   const config: AgentConfiguration = {
-    identity: `cli-v2:${defaultModelRef.provider}/${defaultModelRef.id}`,
+    identity,
     definition: { name: definition.name },
     resourceView: view,
     model: defaultModelRef,
@@ -673,8 +601,8 @@ async function createConfiguredAgent(
     const agentId = args.agentId ?? await runtime.createAgent(config);
     configs.bind(agentId, config);
     await configs.flush();
-    if (existing && existing.currentConfigIdentity !== config.identity) {
-      await runtime.updateAgentConfig(agentId, config, { idempotencyKey: `config:${config.identity}` });
+    if (existing && existing.currentConfigIdentity !== identity) {
+      await runtime.updateAgentConfig(agentId, config, { idempotencyKey: `config:${identity}` });
     }
     const pendingSummary = (await runtime.listRuns({ agentId, states: ["input_required"] })).items[0];
     const pendingRun = pendingSummary ? runtime.run(pendingSummary.id) : undefined;

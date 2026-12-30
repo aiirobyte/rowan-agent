@@ -20,6 +20,7 @@ export type Protocol = KnownProtocol | (string & {});
 export type KnownProvider =
   | "openai"
   | "anthropic"
+  | "google"
   | "deepseek"
   | "openrouter"
   | "groq"
@@ -31,7 +32,107 @@ export type KnownProvider =
 export type Provider = KnownProvider | string;
 
 /** Provider-neutral reasoning level, matching Pi's model/runtime vocabulary. */
-export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
+
+/** How a provider should apply reasoning: adaptive effort, token budget, effort-only, or disabled. */
+export const THINKING_MODES = ["adaptive", "budget", "effort", "none"] as const;
+export type ThinkingMode = (typeof THINKING_MODES)[number];
+
+export const MODEL_VERBOSITIES = ["low", "medium", "high"] as const;
+export type ModelVerbosity = (typeof MODEL_VERBOSITIES)[number];
+
+export const MODEL_SERVICE_TIERS = ["auto", "default", "flex", "priority"] as const;
+export type ModelServiceTier = (typeof MODEL_SERVICE_TIERS)[number];
+
+export const CACHE_RETENTIONS = ["none", "short", "long"] as const;
+export type CacheRetention = (typeof CACHE_RETENTIONS)[number];
+
+/** Generation defaults shared by Model, ModelConfig, ProviderModelConfig, BaseProviderConfig, and LlmRequest. */
+export type ModelGenerationOptions = Readonly<{
+  temperature?: number;
+  maxTokens?: number;
+  topP?: number;
+  stopSequences?: readonly string[];
+  /** Explicit reasoning mode; overrides model-name heuristics. */
+  thinkingMode?: ThinkingMode;
+  thinkingLevel?: ThinkingLevel;
+  thinkingBudget?: number;
+  verbosity?: ModelVerbosity;
+  serviceTier?: ModelServiceTier;
+  cacheRetention?: CacheRetention;
+}>;
+
+export const GENERATION_OPTION_KEYS = [
+  "temperature",
+  "maxTokens",
+  "topP",
+  "stopSequences",
+  "thinkingMode",
+  "thinkingLevel",
+  "thinkingBudget",
+  "verbosity",
+  "serviceTier",
+  "cacheRetention",
+] as const;
+
+const GENERATION_NUMBER_KEYS = ["temperature", "maxTokens", "topP", "thinkingBudget"] as const;
+
+const GENERATION_ENUM_KEYS = {
+  thinkingMode: THINKING_MODES,
+  thinkingLevel: THINKING_LEVELS,
+  verbosity: MODEL_VERBOSITIES,
+  serviceTier: MODEL_SERVICE_TIERS,
+  cacheRetention: CACHE_RETENTIONS,
+} as const;
+
+/** Copy only the generation options defined on `source`. */
+export function pickGenerationOptions(source?: ModelGenerationOptions): ModelGenerationOptions {
+  if (!source) return {};
+  const picked: Record<string, unknown> = {};
+  for (const key of GENERATION_OPTION_KEYS) {
+    if (source[key] !== undefined) picked[key] = source[key];
+  }
+  return picked as ModelGenerationOptions;
+}
+
+export type GenerationValidationOptions = Readonly<{
+  /** Reject keys that are not generation options (for example a typo). */
+  rejectUnknown?: boolean;
+  /** Additional keys accepted when `rejectUnknown` is true. */
+  extraKeys?: readonly string[];
+}>;
+
+/** Validate the generation options present on `source` and return the picked values. */
+export function validateModelGenerationOptions(
+  source: Record<string, unknown>,
+  field: string,
+  options: GenerationValidationOptions = {},
+): ModelGenerationOptions {
+  if (options.rejectUnknown) {
+    const allowed = new Set<string>([...GENERATION_OPTION_KEYS, ...(options.extraKeys ?? [])]);
+    for (const key of Object.keys(source)) {
+      if (!allowed.has(key)) throw new TypeError(`${field}.${key} is not a supported generation option`);
+    }
+  }
+  for (const key of GENERATION_NUMBER_KEYS) {
+    const value = source[key];
+    if (value !== undefined && (typeof value !== "number" || !Number.isFinite(value))) {
+      throw new TypeError(`${field}.${key} must be a finite number`);
+    }
+  }
+  if (source.stopSequences !== undefined
+    && (!Array.isArray(source.stopSequences) || source.stopSequences.some((value) => typeof value !== "string"))) {
+    throw new TypeError(`${field}.stopSequences must be an array of strings`);
+  }
+  for (const [key, allowedValues] of Object.entries(GENERATION_ENUM_KEYS)) {
+    const value = source[key];
+    if (value !== undefined && !(allowedValues as readonly unknown[]).includes(value)) {
+      throw new TypeError(`${field}.${key} must be one of: ${allowedValues.join(", ")}`);
+    }
+  }
+  return pickGenerationOptions(source as ModelGenerationOptions);
+}
 
 // ---------------------------------------------------------------------------
 // Model descriptor
@@ -61,15 +162,13 @@ export const ZERO_COST: ModelCost = {
   cacheWrite: 0,
 };
 
-export interface Model {
+export type Model = ModelGenerationOptions & {
   id: string;
   name?: string;
   protocol: Protocol;
   provider: Provider;
   baseUrl: string;
   reasoning: boolean;
-  /** Default reasoning level; an individual request may override it. */
-  thinkingLevel?: ThinkingLevel;
   thinkingLevels?: ThinkingLevel[];
   input: ("text" | "image")[];
   cost: ModelCost;
@@ -84,10 +183,12 @@ export interface Model {
   /** Number of retries after the initial request. */
   maxRetries?: number;
   retryDelayMs?: number;
-}
+};
+
+export type ModelCatalog = Record<string, Record<string, Model>>;
 
 /** Complete connection config for one model, with optional catalog metadata. */
-export type ModelConfig = {
+export type ModelConfig = ModelGenerationOptions & {
   id: string;
   provider: Provider;
   protocol: Protocol;
@@ -97,12 +198,10 @@ export type ModelConfig = {
   auth?: AuthMode;
   name?: string;
   reasoning?: boolean;
-  thinkingLevel?: ThinkingLevel;
   thinkingLevels?: ThinkingLevel[];
   input?: ("text" | "image")[];
   cost?: Partial<ModelCost>;
   contextWindow?: number;
-  maxTokens?: number;
   headers?: Record<string, string>;
   /** Maximum inactivity from request start or between response body chunks. */
   timeoutMs?: number;
@@ -115,17 +214,15 @@ export type ModelConfig = {
 // Provider configuration (used by extension provider registration)
 // ---------------------------------------------------------------------------
 
-export type ProviderModelConfig = {
+export type ProviderModelConfig = ModelGenerationOptions & {
   id: string;
   name?: string;
   protocol?: Protocol;
   reasoning?: boolean;
-  thinkingLevel?: ThinkingLevel;
   thinkingLevels?: ThinkingLevel[];
   input?: ("text" | "image")[];
   cost?: ModelCost;
   contextWindow?: number;
-  maxTokens?: number;
   headers?: Record<string, string>;
 };
 
@@ -260,19 +357,15 @@ export type LlmToolCall = {
 
 export type LlmToolChoice = "auto" | "required" | "none" | { type: "tool"; name: string };
 
-export type LlmRequest = {
+export type LlmRequest = ModelGenerationOptions & {
   model: ModelRef;
   system?: string;
   messages: LlmMessage[];
   tools?: LlmToolDefinition[];
   toolChoice?: LlmToolChoice;
-  /** Per-request reasoning level; falls back to the selected model's default. */
-  thinkingLevel?: ThinkingLevel;
   /** Opaque per-request options for the provider; Rowan never reads them. */
   providerOptions?: JsonObject;
   sessionId?: string;
-  maxTokens?: number;
-  temperature?: number;
 };
 
 export type LlmStopReason = "end_turn" | "tool_use" | "max_tokens" | "stop" | "error" | "unknown";

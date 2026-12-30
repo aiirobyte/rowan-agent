@@ -42,6 +42,8 @@ export type {
   OwnerLease,
   RunClaim,
   RunRecord,
+  RunOnceOptions,
+  RunOnceResult,
   RunSnapshot,
   RunBoundary,
   RunEvent,
@@ -104,12 +106,15 @@ export type {
   ResourceRegistryErrorCode,
   ResourceSourceId,
   ResourceView,
+  ResourceViewInput,
   ResolvedResourceView,
 } from "./resource-registry";
 export type {
   AgentConfiguration,
+  AgentGenerationOptions,
   ConfigurationSnapshot,
   DefinitionLayer,
+  InlineAgentDefinition,
 } from "./configuration-snapshot";
 export {
   assertAgentConfiguration,

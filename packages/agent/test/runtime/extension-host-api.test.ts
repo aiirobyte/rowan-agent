@@ -636,6 +636,88 @@ test("a before_tool_call handler that throws → the tool is not executed", asyn
   }
 });
 
+test("a before_tool_call handler that throws blocks a multi-tool batch", async () => {
+  let toolExecutions = 0;
+
+  const gateExt: LoadedExtension = {
+    path: "gate-ext-batch",
+    id: "gate-ext-batch",
+    name: "gate-ext-batch",
+    factory: (api) => {
+      api.tools.register({
+        name: "guarded_tool",
+        description: "A tool that must not execute if gate throws",
+        parameters: { type: "object", properties: {} },
+        execute: async () => {
+          toolExecutions += 1;
+          return { content: [{ type: "text", text: "executed" }] };
+        },
+      });
+      api.hooks.on("before_tool_call", () => {
+        throw new Error("Gate rejection error");
+      });
+    },
+  };
+
+  let modelCalls = 0;
+  const stream: StreamFn = async function* () {
+    modelCalls += 1;
+    if (modelCalls === 1) {
+      const ids = ["call-batch-1", "call-batch-2"];
+      const args = "{}";
+      const partial = {
+        role: "assistant" as const,
+        contentBlocks: ids.map((id) => ({ type: "tool_call" as const, id, name: "guarded_tool", args })),
+      };
+      for (const id of ids) {
+        yield { type: "tool_call_start", id, name: "guarded_tool", partial };
+        yield { type: "tool_call_end", id, name: "guarded_tool", arguments: args, partial };
+      }
+      yield {
+        type: "done",
+        response: {
+          content: "",
+          toolCalls: ids.map((id) => ({ id, name: "guarded_tool", arguments: args })),
+          stopReason: "tool_use",
+        },
+      };
+      return;
+    }
+    yield { type: "text_delta", text: "done", partial: { role: "assistant", contentBlocks: [{ type: "text", text: "done" }] } };
+    yield { type: "done", response: stopResponse("done") };
+  };
+
+  const runtime = await AgentRuntime.init({
+    store: new InMemoryStore(),
+    concurrency: 1,
+    bootstrap: async (registry) => {
+      await registry.loadExtensions([gateExt]);
+    },
+  });
+
+  try {
+    const agentId = await simpleAgent(runtime, stream);
+    const run = await runtime.start(agentId, "test", { idempotencyKey: "run-gate-throw-batch" });
+    const result = await run.wait();
+
+    expect(result.type).toBe("completed");
+    expect(modelCalls).toBe(2);
+    expect(toolExecutions).toBe(0);
+    const history = await runtime.history(agentId);
+    const errors = history.flatMap((message) =>
+      message.role === "tool"
+        ? message.content.map((part) => (part.result.ok ? "unexpected success" : part.result.error))
+        : [],
+    );
+    expect(errors).toEqual([
+      'Handler failed for "before_tool_call"',
+      'Handler failed for "before_tool_call"',
+    ]);
+  } finally {
+    await runtime.close();
+  }
+});
+
 test("extendApi: namespaces appear on api", async () => {
   const host = new InMemoryExtensionHost({
     extendApi: (extensionId, kind) => ({

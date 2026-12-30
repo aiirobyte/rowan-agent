@@ -14,6 +14,7 @@ import type {
 import { formatResourceOutput, detectResourceType, type ResourceType } from "../context/resource-formatter";
 import { parseFrontmatter, inferResourceName } from "../loader";
 import { normalizeRelativePath } from "../path";
+import { RunInteractionBoundary, RunInteractionCancelledError } from "../phases/interactions";
 
 // Re-export route tool
 export { createRouteTool, extractRouteCall, PhaseRouteTool } from "./route-tool";
@@ -239,13 +240,8 @@ export async function executeRuntimeToolCall(input: RuntimeToolExecutionInput): 
   }
 
   if (decision && "interaction" in decision) {
-    const result = toolResult({
-      ok: false,
-      content: null,
-      error: `Tool interaction required: ${decision.interaction.prompt}`,
-    });
-    await input.observe?.({ type: "tool_blocked", tool, reason: decision.interaction.prompt });
-    return result;
+    input.toolContext.interaction.request(decision.interaction);
+    input.toolContext.interaction.suspend();
   }
 
   if (decision && "allow" in decision && !decision.allow) {
@@ -290,6 +286,9 @@ export async function executeRuntimeToolCall(input: RuntimeToolExecutionInput): 
     await input.observe?.({ type: "tool_end", toolName: tool.name, result });
     return result;
   } catch (error) {
+    if (error instanceof RunInteractionBoundary || error instanceof RunInteractionCancelledError) {
+      throw error;
+    }
     const result = toolResult({
       ok: false,
       content: null,
