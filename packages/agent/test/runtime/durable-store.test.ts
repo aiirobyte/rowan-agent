@@ -440,7 +440,6 @@ test("InMemoryStore.fromState cancels open v0.12 Input Request runs with retirem
     operationReceipts: [],
     consumerCheckpoints: [],
     nextAgentSequence: [["agt_1" as AgentId, 1]],
-    nextReadySequence: [["agt_1" as AgentId, 1]],
     eventSequence: 0,
   });
 

@@ -858,7 +858,6 @@ export class SqliteStore implements DurableStore {
       consumerCheckpoints,
       retentionFloor,
       nextAgentSequence: metadata.nextAgentSequence ?? [],
-      nextReadySequence: metadata.nextReadySequence ?? [],
       eventSequence: metadata.eventSequence ?? 0,
       contextCompactions: metadata.contextCompactions ?? [],
     };
