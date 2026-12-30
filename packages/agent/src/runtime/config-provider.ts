@@ -90,6 +90,31 @@ export class InMemoryConfigRepository {
       if (operation.agentId === agentId) this.operations.delete(operationId);
     }
   }
+
+  snapshot(): Readonly<{
+    entries: Map<ConfigToken, ConfigEntry>;
+    operations: Map<string, ConfigOperation>;
+    digests: Map<string, ConfigToken>;
+  }> {
+    return {
+      entries: new Map(this.entries),
+      operations: new Map(this.operations),
+      digests: new Map(this.digests),
+    };
+  }
+
+  restore(snapshot: Readonly<{
+    entries: Map<ConfigToken, ConfigEntry>;
+    operations: Map<string, ConfigOperation>;
+    digests: Map<string, ConfigToken>;
+  }>): void {
+    this.entries.clear();
+    for (const [k, v] of snapshot.entries) this.entries.set(k, v);
+    this.operations.clear();
+    for (const [k, v] of snapshot.operations) this.operations.set(k, v);
+    this.digests.clear();
+    for (const [k, v] of snapshot.digests) this.digests.set(k, v);
+  }
 }
 
 /** A deterministic provider for tests and embedded hosts without a separate registry. */

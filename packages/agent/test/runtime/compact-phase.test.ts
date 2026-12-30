@@ -288,7 +288,7 @@ test("compact in parallel fan-out on SqliteStore commits one compaction with pre
     const store = new SqliteStore(dbPath);
     const spy = new CommitSpy();
     const origCommit = store.commitContextCompaction.bind(store);
-    store.commitContextCompaction = async (lease, record) => {
+    store.commitContextCompaction = (lease, record) => {
       spy.count++;
       spy.record = record;
       return origCommit(lease, record);
