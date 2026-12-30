@@ -79,7 +79,7 @@ test("provider receives run-bound context (run id, agentId, scope, cwd, signal)"
       { kind: "project", id: "proj-123" },
     ];
 
-    const run = await runtime.start(agentId, "test prompt", {
+    const run = await runtime.run(agentId, "test prompt", {
       idempotencyKey: "run-provider-ctx-key",
       cwd: "/custom/worktree/path",
       scope: testScope,
@@ -155,7 +155,7 @@ test("provider tools.list returns tool summaries and tools.call goes through bef
       options: { idempotencyKey: "agent-tools-call-key" },
     });
 
-    const run = await runtime.start(agentId, "calculate", {
+    const run = await runtime.run(agentId, "calculate", {
       idempotencyKey: "run-tools-call-key",
     });
 
@@ -214,7 +214,7 @@ test("provider interact resolves when answered and live interaction is visible o
       options: { idempotencyKey: "agent-interact-key" },
     });
 
-    const run = await runtime.start(agentId, "deploy", {
+    const run = await runtime.run(agentId, "deploy", {
       idempotencyKey: "run-interact-key",
     });
 
@@ -275,7 +275,7 @@ test("provider interact rejects when cancelled or run is aborted", async () => {
       options: { idempotencyKey: "agent-interact-cancel-key" },
     });
 
-    const run = await runtime.start(agentId, "wipe", {
+    const run = await runtime.run(agentId, "wipe", {
       idempotencyKey: "run-interact-cancel-key",
     });
 
@@ -333,7 +333,7 @@ test("provider tools.report produces tool_state_changed event with tool_call rep
       options: { idempotencyKey: "agent-report-activity-key" },
     });
 
-    const run = await runtime.start(agentId, "build project", {
+    const run = await runtime.run(agentId, "build project", {
       idempotencyKey: "run-report-activity-key",
     });
 
@@ -379,7 +379,7 @@ test("a provider-reported tool call records how many content blocks streamed bef
       stream,
       options: { idempotencyKey: "agent-report-position-key" },
     });
-    const run = await runtime.start(agentId, "list files", { idempotencyKey: "run-report-position-key" });
+    const run = await runtime.run(agentId, "list files", { idempotencyKey: "run-report-position-key" });
     const observed: any[] = [];
     const observer = (async () => {
       for await (const event of run.observe()) observed.push(event);
@@ -445,7 +445,7 @@ test("durable provider tool reporting survives runtime reload / SQLite persisten
       options: { idempotencyKey: "agent-durable-tool-key" },
     });
 
-    const run = await runtime1.start(agentId, "do something", {
+    const run = await runtime1.run(agentId, "do something", {
       idempotencyKey: "run-durable-tool-key",
     });
 
@@ -462,7 +462,7 @@ test("durable provider tool reporting survives runtime reload / SQLite persisten
     try {
       // Replay via runtime.observe after reload
       const observedEvents: any[] = [];
-      for await (const event of runtime2.run(run.id).observe()) {
+      for await (const event of runtime2.getRun(run.id).observe()) {
         observedEvents.push(event);
       }
       const observedToolEvents = observedEvents.filter((e) => e.kind === "tool_state_changed");
@@ -565,7 +565,7 @@ test("providers.register with existing id replaces earlier provider configuratio
       options: { idempotencyKey: "agent-replaced-provider-key" },
     });
 
-    const run = await runtime.start(agentId, "test replaced provider", {
+    const run = await runtime.run(agentId, "test replaced provider", {
       idempotencyKey: "run-replaced-provider-key",
     });
 
@@ -656,7 +656,7 @@ test("ctx.tools.call options.onUpdate receives start, progress update with raw T
       options: { idempotencyKey: "agent-tools-call-onupdate-key" },
     });
 
-    const run = await runtime.start(agentId, "test onUpdate", {
+    const run = await runtime.run(agentId, "test onUpdate", {
       idempotencyKey: "run-tools-call-onupdate-key",
     });
 
@@ -831,7 +831,7 @@ test("ToolProgress shape validation and invalid report drop behavior", async () 
       options: { idempotencyKey: "agent-progress-validation-key" },
     });
 
-    const run = await runtime.start(agentId, "test validation", {
+    const run = await runtime.run(agentId, "test validation", {
       idempotencyKey: "run-progress-validation-key",
     });
 
@@ -928,7 +928,7 @@ test("ctx.tools.call per-call abort cancels only that call while the Run continu
       options: { idempotencyKey: "agent-per-call-abort-key" },
     });
 
-    const run = await runtime.start(agentId, "test per-call abort", {
+    const run = await runtime.run(agentId, "test per-call abort", {
       idempotencyKey: "run-per-call-abort-key",
     });
 
@@ -1002,7 +1002,7 @@ test("provider tools.call whose before_tool_call hook asks a permission: the dur
       stream,
       options: { idempotencyKey: "agent-provider-tool-observe-key" },
     });
-    const run = await runtime.start(agentId, "call host tools", {
+    const run = await runtime.run(agentId, "call host tools", {
       idempotencyKey: "run-provider-tool-observe-key",
     });
 
@@ -1086,7 +1086,7 @@ test("declining a provider tool interaction fails that call and leaves the Run a
       stream,
       options: { idempotencyKey: "agent-provider-tool-decline-key" },
     });
-    const run = await runtime.start(agentId, "call host tools", {
+    const run = await runtime.run(agentId, "call host tools", {
       idempotencyKey: "run-provider-tool-decline-key",
     });
 
@@ -1157,7 +1157,7 @@ test("after an answered call, a later tools.call in the same execution gets its 
       stream,
       options: { idempotencyKey: "agent-provider-tool-later-calls-key" },
     });
-    const run = await runtime.start(agentId, "call host tools", {
+    const run = await runtime.run(agentId, "call host tools", {
       idempotencyKey: "run-provider-tool-later-calls-key",
     });
 
@@ -1225,7 +1225,7 @@ test("cancelling a Run while waiting on a provider tool interaction leaves no op
       stream,
       options: { idempotencyKey: "agent-provider-tool-cancel-key" },
     });
-    const run = await runtime.start(agentId, "call host tools", {
+    const run = await runtime.run(agentId, "call host tools", {
       idempotencyKey: "run-provider-tool-cancel-key",
     });
 
@@ -1282,7 +1282,7 @@ test("Tool that asks from execute re-runs with its answer", async () => {
       stream,
       options: { idempotencyKey: "agent-provider-tool-execute-interaction-key" },
     });
-    const run = await runtime.start(agentId, "ship", {
+    const run = await runtime.run(agentId, "ship", {
       idempotencyKey: "run-provider-tool-execute-interaction-key",
     });
 
@@ -1345,7 +1345,7 @@ test("two consecutive provider tools.call to a permission-gated tool both requir
       stream,
       options: { idempotencyKey: "agent-provider-consecutive-guarded-key" },
     });
-    const run = await runtime.start(agentId, "run consecutive", {
+    const run = await runtime.run(agentId, "run consecutive", {
       idempotencyKey: "run-provider-consecutive-guarded-key",
     });
 
@@ -1425,7 +1425,7 @@ test("declined first provider tool call does not auto-decline a subsequent provi
       stream,
       options: { idempotencyKey: "agent-provider-decline-no-leak-key" },
     });
-    const run = await runtime.start(agentId, "test decline then allow", {
+    const run = await runtime.run(agentId, "test decline then allow", {
       idempotencyKey: "run-provider-decline-no-leak-key",
     });
 

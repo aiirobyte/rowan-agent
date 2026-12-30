@@ -81,7 +81,7 @@ test("Tool selection retains Core for omission, empty, positive-only, and negati
         stream,
         options: { idempotencyKey: `tool-selection-${testCase.name}-agent` },
       });
-      const run = await runtime.start(agentId, "go", {
+      const run = await runtime.run(agentId, "go", {
         idempotencyKey: `tool-selection-${testCase.name}-run`,
       });
       await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
@@ -140,7 +140,7 @@ test("Skill, Context, and Phase selections use the same Core-retaining rule", as
       });
       const snapshot = runtime.resolveConfiguration(config);
       const agentId = await runtime.createAgent(config, { idempotencyKey: `${name}-agent` });
-      const run = await runtime.start(agentId, "go", { idempotencyKey: `${name}-run` });
+      const run = await runtime.run(agentId, "go", { idempotencyKey: `${name}-run` });
       await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
       return {
         system,
@@ -229,7 +229,7 @@ test("Definition Layer can remove inherited resources but cannot restore or wide
     };
     await runtime.updateAgentConfig(agentId, config, { idempotencyKey: "layer-removal-update" });
 
-    const run = await runtime.start(agentId, "go", { idempotencyKey: "layer-removal-run" });
+    const run = await runtime.run(agentId, "go", { idempotencyKey: "layer-removal-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(observedTools).toEqual(["read", "bash", "edit", "write"]);
     expect([...runtime.resolveConfiguration(config).resources.phases!.phases.keys()])
@@ -276,7 +276,7 @@ test("Definition Layer cannot restore a Tool removed by its parent", async () =>
       },
     }, { idempotencyKey: "parent-removed-agent" });
 
-    const run = await runtime.start(agentId, "go", { idempotencyKey: "parent-removed-run" });
+    const run = await runtime.run(agentId, "go", { idempotencyKey: "parent-removed-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(observedTools).toEqual(["read", "bash", "edit", "write"]);
     expect(warnings.mock.calls.some(([message]) =>
@@ -316,7 +316,7 @@ test("A Phase can remove Tools but cannot add back an Agent-removed Tool", async
       },
       options: { idempotencyKey: "phase-resource-removal-agent" },
     });
-    const run = await runtime.start(agentId, "go", { idempotencyKey: "phase-resource-removal-run" });
+    const run = await runtime.run(agentId, "go", { idempotencyKey: "phase-resource-removal-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(visibleTools).toEqual(["edit", "write", "kept"]);
     expect(warnings.mock.calls.some(([message]) =>
@@ -372,7 +372,7 @@ test("removing a same-name Core Tool replacement never restores the built-in or 
       stream,
       options: { idempotencyKey: "removed-core-replacement-agent" },
     });
-    const run = await runtime.start(agentId, "go", { idempotencyKey: "removed-core-replacement-run" });
+    const run = await runtime.run(agentId, "go", { idempotencyKey: "removed-core-replacement-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(firstRequestTools).not.toContain("edit");
     expect(firstSystemPrompt).not.toContain("Apply exact text replacements");

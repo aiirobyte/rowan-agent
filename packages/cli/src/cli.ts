@@ -598,7 +598,7 @@ async function createConfiguredAgent(
       await runtime.updateAgentConfig(agentId, config, { idempotencyKey: `config:${identity}` });
     }
     const pendingSummary = (await runtime.listRuns({ agentId, states: ["input_required"] })).items[0];
-    const pendingRun = pendingSummary ? runtime.run(pendingSummary.id) : undefined;
+    const pendingRun = pendingSummary ? runtime.getRun(pendingSummary.id) : undefined;
     const pendingSnapshot = pendingRun ? await pendingRun.snapshot() : undefined;
     return {
       runtime,
@@ -815,7 +815,7 @@ async function runInteractiveCommand(args: CliArgs): Promise<void> {
   const startPrompt = async (prompt: string, options: { recoverable?: boolean } = {}) => {
     waitingForInput = false;
     resetActiveRunReady();
-    activeAgentRun = await configured.runtime.start(configured.agentId, prompt, { idempotencyKey: `run:${crypto.randomUUID()}` });
+    activeAgentRun = await configured.runtime.run(configured.agentId, prompt, { idempotencyKey: `run:${crypto.randomUUID()}` });
     activeRun = runPrompt(activeAgentRun!, {
       ...options,
       onInputWait: () => { waitingForInput = true; markActiveRunReady(); },

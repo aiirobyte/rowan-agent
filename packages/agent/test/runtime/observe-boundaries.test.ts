@@ -54,7 +54,7 @@ test("AgentRun.observe rejects an Event cursor beyond the Store waterline", asyn
   const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await observeAgent(runtime, stream, {}, { idempotencyKey: "cursor-agent" });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "cursor-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "cursor-run" });
     await run.wait();
 
     const observed: RunEvent[] = [];
@@ -100,7 +100,7 @@ test("AgentRun.observe drains final Phase.Status before the terminal Run event",
       phases: new Map([[phase.name, phase]]),
       entryPhaseId: phase.name,
     });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "phase-status-terminal-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "phase-status-terminal-run" });
     const iterator = run.observe()[Symbol.asyncIterator]();
     await nextMatching(iterator, (event) =>
       event.kind === "run_state_changed" && event.to === "running");
@@ -199,7 +199,7 @@ test("AgentRun.observe keeps the next Execution Attempt's deltas across input_re
       { phases, entryPhaseId: "plan" },
       { idempotencyKey: "attempt-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "attempt-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "attempt-run" });
     const iterator = run.observe()[Symbol.asyncIterator]();
 
     const firstRunning = await nextMatching(
@@ -317,7 +317,7 @@ test("Tool progress reporter retained after Tool terminal state is inert", async
   const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await observeAgent(runtime, stream, { tools: [tool] }, { idempotencyKey: "reporter-agent" });
-    const run = await runtime.start(agentId, "use lookup", { idempotencyKey: "reporter-run" });
+    const run = await runtime.run(agentId, "use lookup", { idempotencyKey: "reporter-run" });
     const iterator = run.observe()[Symbol.asyncIterator]();
 
     await nextMatching(iterator, (event) => event.kind === "run_state_changed" && event.to === "running");
@@ -386,7 +386,7 @@ test("a slow AgentRun observer does not backpressure execution and terminal is l
   const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await observeAgent(runtime, stream, {}, { idempotencyKey: "slow-agent" });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "slow-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "slow-run" });
     const iterator = run.observe()[Symbol.asyncIterator]();
 
     await nextMatching(iterator, (event) => event.kind === "run_state_changed" && event.to === "running");
@@ -439,7 +439,7 @@ test("AgentRun.observe does not read a Run snapshot per streamed delta", async (
   const runtime = await AgentRuntime.init({ store: counted.store, concurrency: 1 });
   try {
     const agentId = await observeAgent(runtime, stream, {}, { idempotencyKey: "streaming-observer-agent" });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "streaming-observer-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "streaming-observer-run" });
 
     // A queued delta may coalesce with the previous one, so the observation is
     // checked for the text it published rather than for one event per delta.

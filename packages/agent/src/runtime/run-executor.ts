@@ -8,11 +8,14 @@ import type {
   AgentId,
   AssistantMessage,
   ConfigToken,
+  EventCursor,
+  EventId,
   ExecutionId,
   JsonObject,
   JsonValue,
   Message,
   MessageId,
+  RunEvent,
   RunFailure,
   RunId,
   ToolCallId,
@@ -29,13 +32,14 @@ import {
   type AgentRun,
   type AgentRuntimeOptions,
   type ContextCompactionRecord,
+  type EphemeralRunOptions,
   type ExecutionToken,
   type OwnedStore,
   type ResolvedAgentContext,
+  type RunBoundary,
   type RunClaim,
-  type RunOnceOptions,
-  type RunOnceResult,
   type RunRecord,
+  type RunSnapshot,
   type Tool as DurableTool,
   type UserInput,
 } from "./contracts";
@@ -70,7 +74,7 @@ import { resolveSnapshotStream } from "./model-stream";
 import { createMergedToolCall, DurableToolExecutor, toolCallArgs, type ExecutionToolConfig } from "./durable-tool-executor";
 import { hasUserInput } from "./durable-store";
 import type { TransientRunEventHub } from "./transient-run-events";
-import { createId, createTimestamp, withAbort } from "../utils";
+import { createId, createTimestamp, deferred, withAbort } from "../utils";
 
 const DEFAULT_POLL_MS = 25;
 
@@ -126,12 +130,13 @@ export type DurableRunExecutorHost = Readonly<{
   tools: DurableToolExecutor;
 }>;
 
-export type RunOnceHost = Readonly<{
+export type EphemeralRunHost = Readonly<{
   resources: RuntimeBootstrapRegistry;
   resolveModelStream?: AgentRuntimeOptions["resolveModelStream"];
   assertOpen(): void;
   isClosed(): boolean;
   registerController(controller: AbortController): () => void;
+  registerTask(task: Promise<void>): () => void;
 }>;
 
 type ExecutionAssembly = Readonly<{
@@ -146,7 +151,7 @@ function ephemeralArchiveDir(runId: RunId): string {
   return join(tmpdir(), "rowan-tool-results", "ephemeral", runId);
 }
 
-function assertRunOnceAgentId(agentId: unknown): asserts agentId is AgentId {
+function assertEphemeralAgentId(agentId: unknown): asserts agentId is AgentId {
   if (
     typeof agentId !== "string"
     || agentId.length === 0
@@ -317,14 +322,14 @@ async function executeConfiguredOnce(input: ExecuteConfiguredOnceInput): Promise
 }
 
 function abortReason(signal?: AbortSignal): unknown {
-  return signal?.reason !== undefined ? signal.reason : abortError("RunOnce aborted.");
+  return signal?.reason !== undefined ? signal.reason : abortError("Ephemeral run aborted.");
 }
 
 function failureOutcome(message: string, status: "failed" | "cancelled"): Readonly<Record<string, unknown>> {
   return { id: createId("out"), status, message };
 }
 
-function projectRunOnceToolMessage(
+function projectEphemeralToolMessage(
   message: AgentMessage,
   agentId: AgentId,
   runId: RunId,
@@ -395,57 +400,54 @@ function projectRunOnceToolMessage(
   };
 }
 
-function projectRunOnceOutputs(
-  result: Extract<OneShotExecutionResult, { type: "completed" }>,
-  history: readonly Message[],
+function projectEphemeralMessage(
+  message: AgentMessage,
   agentId: AgentId,
   runId: RunId,
-): { messages: Message[]; output?: AssistantMessage; usage?: LlmTokenUsage } {
-  const produced = result.messages.slice(history.length);
-  const messages: Message[] = [...history];
-  let output: AssistantMessage | undefined;
-  for (const message of produced) {
-    const sequenceWithinRun = messages.length;
-    if (message.role === "assistant") {
-      const projected = projectAssistantMessage(message, agentId, runId, sequenceWithinRun);
-      messages.push(projected);
-      output = projected;
-    } else if (message.role === "tool") {
-      messages.push(projectRunOnceToolMessage(message, agentId, runId, sequenceWithinRun));
-    } else if (message.role === "user") {
-      messages.push({
-        id: message.id as MessageId,
-        agentId,
-        runId,
-        role: "user",
-        content: message.content as never,
-        ...(message.metadata ? { metadata: message.metadata as never } : {}),
-        sequenceWithinRun,
-        createdAt: message.createdAt,
-      });
-    }
+  sequenceWithinRun: number,
+): Message | undefined {
+  if (message.role === "assistant") {
+    return projectAssistantMessage(message, agentId, runId, sequenceWithinRun);
   }
+  if (message.role === "tool") {
+    return projectEphemeralToolMessage(message, agentId, runId, sequenceWithinRun);
+  }
+  if (message.role === "user") {
+    return {
+      id: message.id as MessageId,
+      agentId,
+      runId,
+      role: "user",
+      content: message.content as never,
+      ...(message.metadata ? { metadata: message.metadata as never } : {}),
+      sequenceWithinRun,
+      createdAt: message.createdAt,
+    };
+  }
+  return undefined;
+}
+
+export function computeRunUsage(messages: readonly Message[]): LlmTokenUsage | undefined {
   let usage: LlmTokenUsage | undefined;
-  let sawUsage = false;
-  for (const message of produced) {
+  for (const message of messages) {
     if (message.role === "assistant" && message.usage !== undefined) {
-      sawUsage = true;
       usage = addTokenUsage(usage, message.usage);
     }
   }
-  return {
-    messages,
-    ...(output ? { output } : {}),
-    ...(sawUsage ? { usage } : {}),
-  };
+  return usage;
 }
 
-export async function runOnceExecution(
-  host: RunOnceHost,
-  config: AgentConfiguration,
+function countToolUses(message: Message): number {
+  if (message.role !== "assistant" || !Array.isArray(message.content)) return 0;
+  return message.content.filter((part) => part.type === "tool_use").length;
+}
+
+export async function startEphemeralRun(
+  host: EphemeralRunHost,
+  config: AgentConfiguration | ConfigurationSnapshot,
   input: UserInput,
-  options: RunOnceOptions = {},
-): Promise<RunOnceResult> {
+  options: EphemeralRunOptions = {},
+): Promise<AgentRun> {
   host.assertOpen();
   if (
     options.timeoutMs !== undefined
@@ -454,7 +456,7 @@ export async function runOnceExecution(
     throw new RangeError(`timeoutMs must be a positive finite number no greater than ${MAX_TIMEOUT_MS}`);
   }
   assertStartOptions(options);
-  if (options.agentId !== undefined) assertRunOnceAgentId(options.agentId);
+  if (options.agentId !== undefined) assertEphemeralAgentId(options.agentId);
   if (options.metadata !== undefined) {
     assertMetadata(options.metadata, "metadata");
   }
@@ -468,173 +470,495 @@ export async function runOnceExecution(
   const agentId = options.agentId ?? (createId("agent") as AgentId);
   const runId = createId("run") as RunId;
   const executionId = createId("exec") as ExecutionId;
+  const createdAt = createTimestamp();
+  let updatedAt = createdAt;
+  let revision = 1;
+  let eventSequence = 0;
+  let terminalBoundary: RunBoundary | undefined;
+  let terminalEmitted = false;
+  let toolCallCount = 0;
+  let lastOutput: AssistantMessage | undefined;
+
+  const messages: Message[] = [];
+  const emittedMessageIds = new Set<string>();
+  const eventLog: RunEvent[] = [];
+  const waiters = new Set<() => void>();
+  const doneDeferred = deferred<RunBoundary>();
   const controller = new AbortController();
+
+  const nextCursor = (): EventCursor => `ephemeral:${runId}:${++eventSequence}` as EventCursor;
+  let lastCursor = `ephemeral:${runId}:0` as EventCursor;
+
+  const notifyWaiters = (): void => {
+    for (const wake of [...waiters]) {
+      waiters.delete(wake);
+      wake();
+    }
+  };
+
+  const pushEvent = (event: RunEvent): void => {
+    eventLog.push(event);
+    notifyWaiters();
+  };
+
+  const emitDurableLike = <T extends Record<string, unknown>>(payload: T): void => {
+    const cursor = nextCursor();
+    lastCursor = cursor;
+    pushEvent({
+      id: createId("evt") as EventId,
+      schemaVersion: 1,
+      cursor,
+      durability: "durable",
+      agentId,
+      runId,
+      runRevision: revision,
+      ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
+      createdAt: createTimestamp(),
+      ...payload,
+    } as unknown as RunEvent);
+  };
+
+  const commitMessage = (message: Message): void => {
+    if (emittedMessageIds.has(message.id)) return;
+    emittedMessageIds.add(message.id);
+    messages.push(message);
+    if (message.role === "assistant") {
+      lastOutput = message;
+      toolCallCount += countToolUses(message);
+    }
+    emitDurableLike({ kind: "message_committed", message });
+  };
+
+  const buildSnapshot = (): RunSnapshot => {
+    const base = {
+      runId,
+      agentId,
+      agentSequence: 0,
+      revision,
+      input: normalizedInput,
+      ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
+      ...(options.scope === undefined ? {} : { scope: options.scope }),
+      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+      ...(options.phasePayload === undefined ? {} : { phasePayload: options.phasePayload }),
+      ...(options.entryPhases === undefined ? {} : { entryPhases: options.entryPhases }),
+      messageCount: messages.length,
+      toolCallCount,
+      createdAt,
+      updatedAt,
+      cursor: lastCursor,
+    };
+    if (terminalBoundary?.type === "completed") {
+      return {
+        ...base,
+        state: "completed",
+        outcome: terminalBoundary.outcome,
+        ...(terminalBoundary.output === undefined ? {} : { output: terminalBoundary.output }),
+      };
+    }
+    if (terminalBoundary?.type === "failed") {
+      return { ...base, state: "failed", failure: terminalBoundary.failure };
+    }
+    if (terminalBoundary?.type === "cancelled") {
+      return {
+        ...base,
+        state: "cancelled",
+        ...(terminalBoundary.reason === undefined ? {} : { reason: terminalBoundary.reason }),
+      };
+    }
+    return { ...base, state: "running" };
+  };
+
+  if (hasUserInput(normalizedInput)) {
+    const inputObject = typeof normalizedInput === "string" ? { content: normalizedInput } : normalizedInput;
+    commitMessage({
+      id: createId("msg") as MessageId,
+      agentId,
+      runId,
+      role: "user",
+      content: inputObject.content,
+      ...(inputObject.metadata ? { metadata: inputObject.metadata } : {}),
+      ...(snapshot.additionalContexts.length > 0 ? { contexts: snapshot.additionalContexts } : {}),
+      sequenceWithinRun: 0,
+      createdAt,
+    });
+  }
+  const initialHistory = [...messages];
+
+  emitDurableLike({ kind: "run_state_changed", from: null, to: "running" });
+
+  let callerCancelled = false;
+  let cancelReason: string | undefined;
+  let timeoutError: Error | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let cleanupController: (() => void) | undefined;
   let callerAbortListenerAttached = false;
+  let started = false;
+  let endOutcome: unknown;
+  let archiveDir: string | undefined;
 
   const onCallerAbort = () => {
     if (!controller.signal.aborted) controller.abort(abortReason(options.signal));
   };
-  let timeoutError: Error | undefined;
-  let timer: ReturnType<typeof setTimeout> | undefined;
 
-  let started = false;
-  let endOutcome: unknown;
-  let archiveDir: string | undefined;
-  let resolvedModelStream: Readonly<{ model: ModelRef; stream: StreamFn }> | undefined;
-  try {
-    if (options.signal != null) {
-      options.signal.addEventListener("abort", onCallerAbort, { once: true });
-      callerAbortListenerAttached = true;
-    }
-    cleanupController = host.registerController(controller);
-    if (options.timeoutMs !== undefined) {
-      timer = setTimeout(() => {
-        if (controller.signal.aborted) return;
-        timeoutError = new Error(`RunOnce timed out after ${options.timeoutMs}ms.`);
-        timeoutError.name = "TimeoutError";
-        controller.abort(timeoutError);
-      }, options.timeoutMs);
-    }
-    if (host.isClosed()) throw new RuntimeError("runtime_closed", null);
-    archiveDir = ephemeralArchiveDir(runId);
-    if (!snapshot.stream && host.resolveModelStream) {
-      const modelResolution = await host.resolveModelStream({
-        agentId,
-        ...(options.metadata === undefined ? {} : { agentMetadata: options.metadata }),
-        runId,
-        snapshot,
-        ephemeral: true,
-        signal: controller.signal,
-      });
-      if (modelResolution?.kind === "unavailable") {
-        throw new RuntimeError("configuration_unavailable", {
-          agentId,
-          runId,
-          retryable: false,
-          reason: modelResolution.reason,
-        });
-      }
-      if (modelResolution?.kind === "deferred") {
-        throw new RuntimeError("configuration_unavailable", {
-          agentId,
-          runId,
-          retryable: true,
-          reason: `Model stream resolution deferred${modelResolution.retryAfterMs === undefined ? "" : ` for ${modelResolution.retryAfterMs}ms`}.`,
-        });
-      }
-      if (modelResolution?.kind === "available") {
-        resolvedModelStream = { model: modelResolution.model, stream: modelResolution.stream };
-      }
-    }
-    const { assembly, phaseRegistry } = assembleExecution(snapshot, host.resources.extensionRunner, {
-      toolArchiveDir: archiveDir,
-      ...(options.scope === undefined ? {} : { scope: options.scope }),
-    });
-    let initialPhasePayload = options.phasePayload;
-    if (initialPhasePayload !== undefined) {
-      const entryPhaseId = phaseRegistry.entryPhaseId;
-      const phase = entryPhaseId ? assembly.context.phases?.phases.get(entryPhaseId) : undefined;
-      initialPhasePayload = preparePhasePayload(phase?.input, initialPhasePayload);
-    }
-    const history: Message[] = [];
-    if (hasUserInput(normalizedInput)) {
-      const inputObject = typeof normalizedInput === "string" ? { content: normalizedInput } : normalizedInput;
-      history.push({
-        id: createId("msg") as MessageId,
-        agentId,
-        runId,
-        role: "user",
-        content: inputObject.content,
-        ...(inputObject.metadata ? { metadata: inputObject.metadata } : {}),
-        ...(snapshot.additionalContexts.length > 0 ? { contexts: snapshot.additionalContexts } : {}),
-        sequenceWithinRun: 0,
-        createdAt: createTimestamp(),
-      });
-    }
-    const { context } = buildExecutionModelContext({
-      assembly,
-      phaseRegistry,
-      messages: history,
-      agentId,
-      runId,
-    });
-    const { model, stream } = resolvedModelStream ?? await resolveSnapshotStream(snapshot);
-    if (controller.signal.aborted) throw controller.signal.reason ?? abortReason();
-    if (host.isClosed()) throw new RuntimeError("runtime_closed", null);
-
-    const turn = typeof input === "object" && input !== null && !Array.isArray(input)
-      ? input as JsonObject
-      : {};
-    await host.resources.extensionRunner.emitRunStart({
-      runId,
-      agentId,
-      metadata: (options.metadata ?? {}) as Readonly<Record<string, unknown>>,
-      turn,
-    });
-    started = true;
-
-    const executionPromise = executeConfiguredOnce({
-      snapshot,
-      assembly,
-      model,
-      stream,
-      context,
-      execution: {
-        agentId,
-        runId,
-        executionId,
-        input: typeof normalizedInput === "string" ? normalizedInput : normalizedInput.content,
-        ...(options.metadata === undefined ? {} : { runMetadata: options.metadata }),
-        ...(options.scope === undefined ? {} : { scope: options.scope }),
-        ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-      },
-      input: normalizedInput,
-      ...(snapshot.maxAttempts === undefined ? {} : { maxAttempts: snapshot.maxAttempts }),
-      ...(initialPhasePayload === undefined ? {} : { initialPhasePayload }),
-      ...(options.entryPhases === undefined ? {} : { entryPhases: options.entryPhases }),
-      signal: controller.signal,
-    });
-    void executionPromise.catch(() => undefined);
-    const result = await withAbort(executionPromise, controller.signal);
-    if (controller.signal.aborted) throw controller.signal.reason ?? abortReason();
-    if (result.type === "input_required") {
-      throw new Error("Ephemeral runOnce cannot suspend for input_required; use a durable Run instead.");
-    }
-    if (result.type === "failed") {
-      const error = result.error instanceof Error ? result.error : new Error(String(result.error));
-      endOutcome = failureOutcome(error.message, "failed");
-      throw error;
-    }
-    endOutcome = result.outcome;
-    const { messages, output, usage } = projectRunOnceOutputs(result, history, agentId, runId);
-    return {
-      agentId,
-      runId,
-      outcome: result.outcome,
-      ...(output === undefined ? {} : { output }),
-      messages,
-      ...(usage === undefined ? {} : { usage }),
-    };
-  } catch (error) {
-    if (endOutcome === undefined) {
-      const message = error instanceof Error ? error.message : String(error);
-      endOutcome = failureOutcome(message, controller.signal.aborted ? "cancelled" : "failed");
-    }
-    if (timeoutError !== undefined) throw timeoutError;
-    throw error;
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-    if (callerAbortListenerAttached) options.signal?.removeEventListener?.("abort", onCallerAbort);
-    cleanupController?.();
-    if (started) {
-      await host.resources.extensionRunner.emitRunEnd({ runId, agentId, outcome: endOutcome });
-    }
-    host.resources.extensionRunner.dropRunState(runId);
-    if (archiveDir) {
-      await rm(archiveDir, { recursive: true, force: true }).catch(() => undefined);
-    }
+  if (options.signal != null) {
+    options.signal.addEventListener("abort", onCallerAbort, { once: true });
+    callerAbortListenerAttached = true;
   }
+  cleanupController = host.registerController(controller);
+  if (options.timeoutMs !== undefined) {
+    timer = setTimeout(() => {
+      if (controller.signal.aborted) return;
+      timeoutError = new Error(`Ephemeral run timed out after ${options.timeoutMs}ms.`);
+      timeoutError.name = "TimeoutError";
+      controller.abort(timeoutError);
+    }, options.timeoutMs);
+  }
+
+  const runBackground = async (): Promise<void> => {
+    let finalBoundary: RunBoundary | undefined;
+    try {
+      if (host.isClosed()) throw new RuntimeError("runtime_closed", null);
+      archiveDir = ephemeralArchiveDir(runId);
+      let resolvedModelStream: Readonly<{ model: ModelRef; stream: StreamFn }> | undefined;
+      if (!snapshot.stream && host.resolveModelStream) {
+        const modelResolution = await host.resolveModelStream({
+          agentId,
+          ...(options.metadata === undefined ? {} : { agentMetadata: options.metadata }),
+          runId,
+          snapshot,
+          ephemeral: true,
+          signal: controller.signal,
+        });
+        if (modelResolution?.kind === "unavailable") {
+          throw new RuntimeError("configuration_unavailable", {
+            agentId,
+            runId,
+            retryable: false,
+            reason: modelResolution.reason,
+          });
+        }
+        if (modelResolution?.kind === "deferred") {
+          throw new RuntimeError("configuration_unavailable", {
+            agentId,
+            runId,
+            retryable: true,
+            reason: `Model stream resolution deferred${modelResolution.retryAfterMs === undefined ? "" : ` for ${modelResolution.retryAfterMs}ms`}.`,
+          });
+        }
+        if (modelResolution?.kind === "available") {
+          resolvedModelStream = { model: modelResolution.model, stream: modelResolution.stream };
+        }
+      }
+      const { assembly, phaseRegistry } = assembleExecution(snapshot, host.resources.extensionRunner, {
+        toolArchiveDir: archiveDir,
+        ...(options.scope === undefined ? {} : { scope: options.scope }),
+      });
+      let initialPhasePayload = options.phasePayload;
+      if (initialPhasePayload !== undefined) {
+        const entryPhaseId = phaseRegistry.entryPhaseId;
+        const phase = entryPhaseId ? assembly.context.phases?.phases.get(entryPhaseId) : undefined;
+        initialPhasePayload = preparePhasePayload(phase?.input, initialPhasePayload);
+      }
+      const { context } = buildExecutionModelContext({
+        assembly,
+        phaseRegistry,
+        messages: initialHistory,
+        agentId,
+        runId,
+      });
+      const { model, stream } = resolvedModelStream ?? await resolveSnapshotStream(snapshot);
+      if (controller.signal.aborted) throw controller.signal.reason ?? abortReason();
+      if (host.isClosed()) throw new RuntimeError("runtime_closed", null);
+
+      const turn = typeof input === "object" && input !== null && !Array.isArray(input)
+        ? input as JsonObject
+        : {};
+      await host.resources.extensionRunner.emitRunStart({
+        runId,
+        agentId,
+        metadata: (options.metadata ?? {}) as Readonly<Record<string, unknown>>,
+        turn,
+      });
+      started = true;
+
+      const executionPromise = executeConfiguredOnce({
+        snapshot,
+        assembly,
+        model,
+        stream,
+        context,
+        execution: {
+          agentId,
+          runId,
+          executionId,
+          input: typeof normalizedInput === "string" ? normalizedInput : normalizedInput.content,
+          ...(options.metadata === undefined ? {} : { runMetadata: options.metadata }),
+          ...(options.scope === undefined ? {} : { scope: options.scope }),
+          ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+        },
+        input: normalizedInput,
+        ...(snapshot.maxAttempts === undefined ? {} : { maxAttempts: snapshot.maxAttempts }),
+        ...(initialPhasePayload === undefined ? {} : { initialPhasePayload }),
+        ...(options.entryPhases === undefined ? {} : { entryPhases: options.entryPhases }),
+        signal: controller.signal,
+        onMessage: async (message) => {
+          const projected = projectEphemeralMessage(message, agentId, runId, messages.length);
+          if (projected) commitMessage(projected);
+        },
+        onMessageDelta: (event) => {
+          if (controller.signal.aborted) return;
+          pushEvent({
+            kind: "message_delta",
+            durability: "transient",
+            runId,
+            executionId,
+            messageId: event.messageId as MessageId,
+            offset: event.offset,
+            text: event.text,
+          });
+        },
+        onThinkingDelta: (event) => {
+          if (controller.signal.aborted) return;
+          pushEvent({
+            kind: "thinking_delta",
+            durability: "transient",
+            runId,
+            executionId,
+            messageId: event.messageId as MessageId,
+            blockIndex: event.blockIndex,
+            offset: event.offset,
+            text: event.text,
+          });
+        },
+        onToolCallDelta: (event) => {
+          if (controller.signal.aborted) return;
+          pushEvent({
+            kind: "tool_call_delta",
+            durability: "transient",
+            runId,
+            executionId,
+            messageId: event.messageId as MessageId,
+            providerToolCallId: event.providerToolCallId,
+            toolName: event.toolName,
+            arguments: event.arguments,
+            args: event.args,
+          });
+        },
+        onModelRetry: (event) => {
+          if (controller.signal.aborted) return;
+          pushEvent({
+            kind: "model_retry",
+            durability: "transient",
+            runId,
+            executionId,
+            attempt: event.attempt,
+            maxRetries: event.maxRetries,
+            delayMs: event.delayMs,
+            error: event.error,
+          });
+        },
+        onPhaseStatus: (phaseId, status) => {
+          if (controller.signal.aborted) return;
+          pushEvent({
+            kind: "phase_status",
+            durability: "transient",
+            runId,
+            executionId,
+            phaseId,
+            status,
+          });
+        },
+        onToolReport: (event) => {
+          if (controller.signal.aborted) return;
+          pushEvent({
+            kind: "tool_state_changed",
+            durability: "transient",
+            runId,
+            executionId,
+            transition: { from: null, to: event.update.status ?? "in_progress" },
+            toolCall: event.update,
+            external: true,
+            ...(event.contentIndex === undefined ? {} : { contentIndex: event.contentIndex }),
+          });
+        },
+      });
+      void executionPromise.catch(() => undefined);
+      const result = await withAbort(executionPromise, controller.signal);
+      if (controller.signal.aborted) throw controller.signal.reason ?? abortReason();
+      if (result.type === "input_required") {
+        const message = "Ephemeral run cannot suspend for input_required; use a durable Run instead.";
+        const failure: RunFailure = { code: "execution_failed", message };
+        endOutcome = failureOutcome(message, "failed");
+        finalBoundary = { type: "failed", failure };
+        return;
+      }
+      if (result.type === "failed") {
+        const error = result.error instanceof Error ? result.error : new Error(String(result.error));
+        const failure: RunFailure = { code: "execution_failed", message: error.message };
+        endOutcome = failureOutcome(error.message, "failed");
+        finalBoundary = { type: "failed", failure };
+        return;
+      }
+      for (const message of result.messages.slice(initialHistory.length)) {
+        const projected = projectEphemeralMessage(message, agentId, runId, messages.length);
+        if (projected) commitMessage(projected);
+      }
+      const usage = computeRunUsage(messages);
+      endOutcome = result.outcome;
+      finalBoundary = {
+        type: "completed",
+        outcome: result.outcome,
+        ...(lastOutput === undefined ? {} : { output: lastOutput }),
+        ...(usage === undefined ? {} : { usage }),
+      };
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      if (timeoutError !== undefined && options.timeoutMs !== undefined) {
+        const failure: RunFailure = {
+          code: "timeout",
+          message: timeoutError.message,
+          timeoutMs: options.timeoutMs,
+        };
+        endOutcome = failureOutcome(timeoutError.message, "failed");
+        finalBoundary = { type: "failed", failure };
+      } else if (callerCancelled || controller.signal.aborted) {
+        const reason = cancelReason
+          ?? (controller.signal.reason instanceof Error ? controller.signal.reason.message : errorMessage);
+        endOutcome = failureOutcome(reason, "cancelled");
+        finalBoundary = { type: "cancelled", reason };
+      } else if (error instanceof RuntimeError && error.code === "configuration_unavailable") {
+        const message = typeof error.details?.reason === "string" && error.details.reason.length > 0
+          ? error.details.reason
+          : error.message;
+        const failure: RunFailure = { code: "configuration_unavailable", message };
+        endOutcome = failureOutcome(message, "failed");
+        finalBoundary = { type: "failed", failure };
+      } else {
+        const failure: RunFailure = { code: "execution_failed", message: errorMessage };
+        endOutcome = failureOutcome(errorMessage, "failed");
+        finalBoundary = { type: "failed", failure };
+      }
+    } finally {
+      // Invariant: ALL cleanup MUST finish strictly BEFORE wait() resolves or observe() closes.
+      if (timer !== undefined) clearTimeout(timer);
+      if (callerAbortListenerAttached) options.signal?.removeEventListener?.("abort", onCallerAbort);
+      cleanupController?.();
+      if (started) {
+        await host.resources.extensionRunner.emitRunEnd({ runId, agentId, outcome: endOutcome }).catch(() => undefined);
+      }
+      host.resources.extensionRunner.dropRunState(runId);
+      if (archiveDir) {
+        await rm(archiveDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+
+      const settledBoundary: RunBoundary = finalBoundary ?? {
+        type: "failed",
+        failure: { code: "execution_failed", message: "Ephemeral run ended unexpectedly." },
+      };
+      revision += 1;
+      updatedAt = createTimestamp();
+      terminalBoundary = settledBoundary;
+      if (settledBoundary.type === "completed") {
+        emitDurableLike({
+          kind: "run_state_changed",
+          from: "running",
+          to: "completed",
+          outcome: settledBoundary.outcome,
+          ...(settledBoundary.output === undefined ? {} : { output: settledBoundary.output }),
+        });
+      } else if (settledBoundary.type === "failed") {
+        emitDurableLike({
+          kind: "run_state_changed",
+          from: "running",
+          to: "failed",
+          failure: settledBoundary.failure,
+        });
+      } else if (settledBoundary.type === "cancelled") {
+        emitDurableLike({
+          kind: "run_state_changed",
+          from: "running",
+          to: "cancelled",
+          ...(settledBoundary.reason === undefined ? {} : { reason: settledBoundary.reason }),
+        });
+      }
+      terminalEmitted = true;
+      notifyWaiters();
+      doneDeferred.resolve(settledBoundary);
+    }
+  };
+
+  const backgroundTask = runBackground();
+  const cleanupTask = host.registerTask(backgroundTask);
+  void backgroundTask.finally(cleanupTask);
+
+  const waitForChange = (signal?: AbortSignal): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(abortError());
+        return;
+      }
+      const wake = () => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      const onAbort = () => {
+        waiters.delete(wake);
+        reject(abortError());
+      };
+      waiters.add(wake);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+
+  return {
+    id: runId,
+    async snapshot(): Promise<RunSnapshot> {
+      return structuredClone(buildSnapshot());
+    },
+    async messages(): Promise<readonly Message[]> {
+      return structuredClone(messages);
+    },
+    async *observe(observeOptions?: { after?: EventCursor; signal?: AbortSignal }): AsyncIterable<RunEvent> {
+      if (observeOptions?.after !== undefined) {
+        throw new TypeError("Ephemeral runs do not support durable observe cursors (options.after).");
+      }
+      let index = 0;
+      while (true) {
+        if (index < eventLog.length) {
+          yield structuredClone(eventLog[index++]!);
+          continue;
+        }
+        if (terminalEmitted) return;
+        if (observeOptions?.signal?.aborted) throw abortError();
+        await waitForChange(observeOptions?.signal);
+      }
+    },
+    async wait(waitOptions?: { signal?: AbortSignal }): Promise<RunBoundary> {
+      if (waitOptions?.signal?.aborted) throw abortError();
+      if (!waitOptions?.signal) return structuredClone(await doneDeferred.promise);
+      return structuredClone(await withAbort(doneDeferred.promise, waitOptions.signal));
+    },
+    async respondInteraction(interactionInput: {
+      interactionId: string;
+      input?: JsonValue;
+      cancel?: boolean;
+      metadata?: JsonObject;
+    }): Promise<void> {
+      throw new RuntimeError("input_request_conflict", {
+        runId,
+        interactionId: interactionInput.interactionId,
+        reason: "not_found",
+      });
+    },
+    async cancel(reason?: string): Promise<RunBoundary> {
+      if (terminalEmitted && terminalBoundary) return structuredClone(terminalBoundary);
+      callerCancelled = true;
+      cancelReason = reason ?? "Agent run stopped.";
+      if (!controller.signal.aborted) {
+        controller.abort(abortError(cancelReason));
+      }
+      return structuredClone(await doneDeferred.promise);
+    },
+  };
 }
 
 async function prefixAssemblyFor(

@@ -46,7 +46,7 @@ test("an unknown Tool, double-encoded arguments, and invalid arguments each retu
       stream,
       options: { idempotencyKey: "tool-call-tolerance-agent" },
     });
-    const run = await runtime.start(agentId, "go", { idempotencyKey: "tool-call-tolerance-run" });
+    const run = await runtime.run(agentId, "go", { idempotencyKey: "tool-call-tolerance-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(seen[1]).toContain("Tool tdd is not available. Available tools:");
     expect(received).toEqual([{ q: "rowan" }]);

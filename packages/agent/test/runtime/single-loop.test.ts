@@ -85,7 +85,7 @@ test("route follows the auto-invocable Phase count", async () => {
         stream,
         options: { idempotencyKey: `phase-count-${input.name}-agent` },
       });
-      const run = await runtime.start(agentId, "go", {
+      const run = await runtime.run(agentId, "go", {
         idempotencyKey: `phase-count-${input.name}-run`,
       });
       await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
@@ -151,7 +151,7 @@ test("route describes a selected Stop Phase even when it is not auto-invocable",
       stream,
       options: { idempotencyKey: "disabled-auto-stop-agent" },
     });
-    const run = await runtime.start(agentId, "go", { idempotencyKey: "disabled-auto-stop-run" });
+    const run = await runtime.run(agentId, "go", { idempotencyKey: "disabled-auto-stop-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(request!.tools?.find(({ name }) => name === "route")?.description)
       .toContain("built-in Stop Phase provides one");
@@ -183,7 +183,7 @@ test("two auto-invocable custom Phases with an explicit entry keep route and sta
       stream,
       options: { idempotencyKey: "two-custom-entry-agent" },
     });
-    const run = await runtime.start(agentId, "go", { idempotencyKey: "two-custom-entry-run" });
+    const run = await runtime.run(agentId, "go", { idempotencyKey: "two-custom-entry-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(toolsOf(request!)).toContain("route");
     expect(phasePrompt(request!, "alpha")).toBe(true);
@@ -218,7 +218,7 @@ test("manual Phases do not create a route catalog but an explicit entry still ru
       stream,
       options: { idempotencyKey: "manual-phase-count-agent" },
     });
-    const run = await runtime.start(agentId, "go", { idempotencyKey: "manual-phase-count-run" });
+    const run = await runtime.run(agentId, "go", { idempotencyKey: "manual-phase-count-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(toolsOf(request!)).not.toContain("route");
     expect(phasePrompt(request!, "alpha")).toBe(true);
@@ -263,7 +263,7 @@ test("no entry with a route catalog starts a Phase-less entry Loop and routes in
       stream,
       options: { idempotencyKey: "phase-less-entry-loop-agent" },
     });
-    const run = await runtime.start(agentId, "go", { idempotencyKey: "phase-less-entry-loop-run" });
+    const run = await runtime.run(agentId, "go", { idempotencyKey: "phase-less-entry-loop-run" });
     await expect(run.wait()).resolves.toMatchObject({
       type: "completed",
       outcome: { message: "final" },
@@ -316,7 +316,7 @@ test("previous from the first routed Phase ends when the entry Loop has no previ
       stream,
       options: { idempotencyKey: "phase-less-previous-agent" },
     });
-    const run = await runtime.start(agentId, "go", { idempotencyKey: "phase-less-previous-run" });
+    const run = await runtime.run(agentId, "go", { idempotencyKey: "phase-less-previous-run" });
     await expect(run.wait()).resolves.toMatchObject({
       type: "completed",
       outcome: { message: "alpha done" },
@@ -365,7 +365,7 @@ test("route(stop) is terminal in a Phase-less entry Loop without the Stop Phase"
       stream,
       options: { idempotencyKey: "phase-less-no-stop-agent" },
     });
-    const run = await runtime.start(agentId, "go", { idempotencyKey: "phase-less-no-stop-run" });
+    const run = await runtime.run(agentId, "go", { idempotencyKey: "phase-less-no-stop-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(turn).toBe(2);
     expect(requests[1]!.messages.some((message) =>
@@ -426,7 +426,7 @@ test("a Phase-less entry Loop suspends and resumes inside a Tool call", async ()
       stream,
       options: { idempotencyKey: "phase-less-tool-resume-agent" },
     });
-    const run = await runtime.start(agentId, "go", { idempotencyKey: "phase-less-tool-resume-run" });
+    const run = await runtime.run(agentId, "go", { idempotencyKey: "phase-less-tool-resume-run" });
     const waiting = await run.wait();
     if (waiting.type !== "input_required") throw new Error("Expected an interaction boundary.");
     await run.respondInteraction({
@@ -502,7 +502,7 @@ test("a suspended Phase-less entry Loop resumes after Runtime restart", async ()
         stream,
         options: { idempotencyKey: "entry-loop-restart-agent" },
       });
-      const run = await firstRuntime.start(agentId, "go", {
+      const run = await firstRuntime.run(agentId, "go", {
         idempotencyKey: "entry-loop-restart-run",
       });
       runId = String(run.id);
@@ -515,7 +515,7 @@ test("a suspended Phase-less entry Loop resumes after Runtime restart", async ()
     const secondStore = new SqliteStore(filename);
     const secondRuntime = await AgentRuntime.init({ store: secondStore, configs, concurrency: 1 });
     try {
-      const resumed = secondRuntime.run(runId as never);
+      const resumed = secondRuntime.getRun(runId as never);
       const waiting = await resumed.snapshot();
       expect(waiting.state).toBe("input_required");
       if (waiting.state !== "input_required") return;
@@ -573,7 +573,7 @@ test("one auto-invocable Phase hosts a Single Loop with its own prompt, Tools, a
       stream,
       options: { idempotencyKey: "single-custom-phase-agent" },
     });
-    const run = await runtime.start(agentId, "go", { idempotencyKey: "single-custom-phase-run" });
+    const run = await runtime.run(agentId, "go", { idempotencyKey: "single-custom-phase-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(toolsOf(request!)).not.toContain("route");
     expect(toolsOf(request!)).toContain("lookup");
@@ -609,7 +609,7 @@ test("a sole auto-invocable custom Phase hosts Single Loop even when compact rem
       stream,
       options: { idempotencyKey: "single-custom-with-compact-agent" },
     });
-    const run = await runtime.start(agentId, "go", { idempotencyKey: "single-custom-with-compact-run" });
+    const run = await runtime.run(agentId, "go", { idempotencyKey: "single-custom-with-compact-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(toolsOf(request!)).not.toContain("route");
     expect(phasePrompt(request!, "alpha")).toBe(true);
@@ -655,7 +655,7 @@ test("a removed route is an unknown Tool inside a Single Loop", async () => {
       stream,
       options: { idempotencyKey: "single-unknown-route-agent" },
     });
-    const run = await runtime.start(agentId, "go", { idempotencyKey: "single-unknown-route-run" });
+    const run = await runtime.run(agentId, "go", { idempotencyKey: "single-unknown-route-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(requests).toHaveLength(2);
     expect(JSON.stringify(requests[1]!.messages)).toContain("Tool route is not available.");
@@ -715,7 +715,7 @@ test("the no-Phase Single Loop completes a Tool round through the existing hooks
       stream,
       options: { idempotencyKey: "single-loop-tool-round-agent" },
     });
-    const run = await runtime.start(agentId, "go", { idempotencyKey: "single-loop-tool-round-run" });
+    const run = await runtime.run(agentId, "go", { idempotencyKey: "single-loop-tool-round-run" });
     const boundary = await run.wait();
     expect(boundary).toMatchObject({ type: "completed", outcome: { message: "tool round complete" } });
     expect(turn).toBe(2);
@@ -745,7 +745,7 @@ test("compact without an auto-invocable entry runs a Phase-less Single Loop", as
       stream,
       options: { idempotencyKey: "single-compact-phase-agent" },
     });
-    const run = await runtime.start(agentId, "go", { idempotencyKey: "single-compact-phase-run" });
+    const run = await runtime.run(agentId, "go", { idempotencyKey: "single-compact-phase-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(firstRequest).toBeDefined();
     expect(toolsOf(firstRequest!)).not.toContain("route");
@@ -773,7 +773,8 @@ test("removing compact disables its Control Phase Run through the existing missi
       },
       options: { idempotencyKey: "removed-compact-control-agent" },
     });
-    const run = await runtime.compactContext(agentId, {
+    const run = await runtime.run(agentId, {
+      phase: "compact",
       idempotencyKey: "removed-compact-control-run",
     });
     await expect(run.wait()).resolves.toMatchObject({
@@ -819,7 +820,7 @@ test("removing compact skips automatic pre-Run compaction", async () => {
         }],
       },
     });
-    const run = await runtime.start(agentId, "next", {
+    const run = await runtime.run(agentId, "next", {
       idempotencyKey: "removed-compact-auto-run",
     });
     await expect(run.wait()).resolves.toMatchObject({
@@ -853,7 +854,7 @@ test("removing compact preserves the original context-overflow failure", async (
       },
       options: { idempotencyKey: "removed-compact-overflow-agent" },
     });
-    const run = await runtime.start(agentId, "go", {
+    const run = await runtime.run(agentId, "go", {
       idempotencyKey: "removed-compact-overflow-run",
     });
     await expect(run.wait()).resolves.toMatchObject({
@@ -891,7 +892,7 @@ test("context overflow still compacts inside a default-only Single Loop", async 
       stream,
       options: { idempotencyKey: "single-loop-overflow-agent" },
     });
-    const run = await runtime.start(agentId, "go", { idempotencyKey: "single-loop-overflow-run" });
+    const run = await runtime.run(agentId, "go", { idempotencyKey: "single-loop-overflow-run" });
     await expect(run.wait()).resolves.toMatchObject({
       type: "completed",
       outcome: { message: "retried reply" },
@@ -938,7 +939,7 @@ test("compact-only selection keeps automatic compression in the Phase-less Singl
         }],
       },
     });
-    const run = await runtime.start(agentId, "next", {
+    const run = await runtime.run(agentId, "next", {
       idempotencyKey: "compact-only-single-loop-run",
     });
     await expect(run.wait()).resolves.toMatchObject({
@@ -986,7 +987,7 @@ test("a no-Phase Single Loop rebuilds the same reduced resources across Runtime 
         stream,
         options: { idempotencyKey: "single-loop-restart-agent" },
       });
-      const run = await firstRuntime.start(agentId, "go", { idempotencyKey: "single-loop-restart-run" });
+      const run = await firstRuntime.run(agentId, "go", { idempotencyKey: "single-loop-restart-run" });
       await expect(run.wait()).resolves.toMatchObject({
         type: "completed",
         outcome: { message: "single loop 1" },
@@ -1010,7 +1011,7 @@ test("a no-Phase Single Loop rebuilds the same reduced resources across Runtime 
       });
       const agents = await secondRuntime.listAgents();
       const agentId = agents.items[0]!.id;
-      const run = await secondRuntime.start(agentId, "again", {
+      const run = await secondRuntime.run(agentId, "again", {
         idempotencyKey: "single-loop-restart-second-run",
       });
       await expect(run.wait()).resolves.toMatchObject({

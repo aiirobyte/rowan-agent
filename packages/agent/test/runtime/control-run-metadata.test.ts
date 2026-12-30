@@ -27,7 +27,7 @@ test("runPhase stores host metadata beside rowan on the Control Run", async () =
       },
       options: { idempotencyKey: "control-metadata-agent" },
     });
-    const run = await runtime.runPhase(agentId, {
+    const run = await runtime.run(agentId, {
       phase: phase.name,
       metadata: { hostAuthority: "wide", scope: { id: "project-1" } },
     });
@@ -54,7 +54,7 @@ test("runPhase refuses host metadata that claims the rowan key", async () => {
       phases: { phases: new Map(), entryPhaseId: "default" },
       options: { idempotencyKey: "reserved-metadata-agent" },
     });
-    await expect(runtime.runPhase(agentId, {
+    await expect(runtime.run(agentId, {
       phase: "default",
       metadata: { rowan: { kind: "phase", phase: "host" } },
     })).rejects.toThrow(/metadata\.rowan.*reserved/i);
@@ -129,7 +129,7 @@ test("before_tool_call sees host metadata from its Control Run", async () => {
       },
       options: { idempotencyKey: "control-hook-metadata-agent" },
     });
-    const run = await runtime.runPhase(agentId, {
+    const run = await runtime.run(agentId, {
       phase: phase.name,
       metadata: { hostAuthority: "wide" },
     });
@@ -170,14 +170,14 @@ test("returning an active Control Run keeps its original metadata", async () => 
       },
       options: { idempotencyKey: "active-control-metadata-agent" },
     });
-    const first = await runtime.runPhase(agentId, {
+    const first = await runtime.run(agentId, {
       phase: phase.name,
       metadata: { invocation: "first" },
       idempotencyKey: "first-control-metadata",
     });
     await expect(first.wait()).resolves.toMatchObject({ type: "input_required" });
 
-    const second = await runtime.runPhase(agentId, {
+    const second = await runtime.run(agentId, {
       phase: phase.name,
       metadata: { invocation: "second" },
       idempotencyKey: "second-control-metadata",

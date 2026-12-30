@@ -61,7 +61,7 @@ test("context fields are present on before_tool_call and after_tool_call hooks",
       stream,
       options: { idempotencyKey: "agent-context-fields-key" },
     });
-    const run = await runtime.start(agentId, "run test", {
+    const run = await runtime.run(agentId, "run test", {
       idempotencyKey: "run-context-fields-key",
       metadata: { tenantId: "tenant-123" },
     });
@@ -156,7 +156,7 @@ test("tool call interaction suspends into input_required and resumes with allow"
       stream,
       options: { idempotencyKey: "agent-permission-allow-key" },
     });
-    const run = await runtime.start(agentId, "write secret", { idempotencyKey: "run-permission-allow-key" });
+    const run = await runtime.run(agentId, "write secret", { idempotencyKey: "run-permission-allow-key" });
 
     const boundary = await run.wait();
     expect(boundary.type).toBe("input_required");
@@ -284,7 +284,7 @@ test("tool call interaction suspends into input_required and answer deny produce
       stream,
       options: { idempotencyKey: "agent-permission-deny-key" },
     });
-    const run = await runtime.start(agentId, "drop db", { idempotencyKey: "run-permission-deny-key" });
+    const run = await runtime.run(agentId, "drop db", { idempotencyKey: "run-permission-deny-key" });
 
     const boundary = await run.wait();
     expect(boundary.type).toBe("input_required");
@@ -379,7 +379,7 @@ test("tool call interaction survives process restart/rehydrate while pending the
       stream,
       options: { idempotencyKey: "agent-tool-restart-key" },
     });
-    const run = await runtime1.start(agentId, "test restart", { idempotencyKey: "run-tool-restart-key" });
+    const run = await runtime1.run(agentId, "test restart", { idempotencyKey: "run-tool-restart-key" });
     runId = run.id;
 
     const boundary = await run.wait();
@@ -404,7 +404,7 @@ test("tool call interaction survives process restart/rehydrate while pending the
   });
 
   try {
-    const run2 = runtime2.run(runId);
+    const run2 = runtime2.getRun(runId);
     const snapshot = await run2.snapshot();
     expect(snapshot.state).toBe("input_required");
     if (snapshot.state === "input_required") {
@@ -476,7 +476,7 @@ test("stop/cancel while pending interaction moves run to cancelled and tool is n
       stream,
       options: { idempotencyKey: "agent-cancel-pending-key" },
     });
-    const run = await runtime.start(agentId, "will cancel", { idempotencyKey: "run-cancel-pending-key" });
+    const run = await runtime.run(agentId, "will cancel", { idempotencyKey: "run-cancel-pending-key" });
 
     const boundary = await run.wait();
     expect(boundary.type).toBe("input_required");
@@ -549,7 +549,7 @@ test("legacy {allow:false} hook denies tool execution without suspending", async
       stream,
       options: { idempotencyKey: "agent-legacy-deny-key" },
     });
-    const run = await runtime.start(agentId, "test legacy deny", { idempotencyKey: "run-legacy-deny-key" });
+    const run = await runtime.run(agentId, "test legacy deny", { idempotencyKey: "run-legacy-deny-key" });
 
     // Should complete directly without input_required
     const finalBoundary = await run.wait();
@@ -641,7 +641,7 @@ test("multiple tool calls in one assistant turn: sequential suspension per call"
       stream,
       options: { idempotencyKey: "agent-multi-tools-key" },
     });
-    const run = await runtime.start(agentId, "run both", { idempotencyKey: "run-multi-tools-key" });
+    const run = await runtime.run(agentId, "run both", { idempotencyKey: "run-multi-tools-key" });
 
     // First tool suspends
     const boundary1 = await run.wait();
@@ -732,7 +732,7 @@ test("a Tool execute interaction resumes with its answer and checkpoint, while c
       stream: toolStream,
       options: { idempotencyKey: "agent-execute-interaction-key" },
     });
-    const run = await runtime.start(agentId, "ask the tool", { idempotencyKey: "run-execute-interaction-key" });
+    const run = await runtime.run(agentId, "ask the tool", { idempotencyKey: "run-execute-interaction-key" });
     const boundary = await run.wait();
     expect(boundary.type).toBe("input_required");
     if (boundary.type !== "input_required") return;
@@ -799,10 +799,10 @@ test("a new Agent Input reaches a suspended before_tool_call hook as a replied a
       stream,
       options: { idempotencyKey: "agent-replied-tool-interaction" },
     });
-    const run = await runtime.start(agentId, "try the tool", { idempotencyKey: "run-replied-tool-interaction" });
+    const run = await runtime.run(agentId, "try the tool", { idempotencyKey: "run-replied-tool-interaction" });
     await expect(run.wait()).resolves.toMatchObject({ type: "input_required" });
 
-    const resumed = await runtime.start(agentId, "I changed my mind", { idempotencyKey: "run-replied-tool-message" });
+    const resumed = await runtime.run(agentId, "I changed my mind", { idempotencyKey: "run-replied-tool-message" });
     expect(resumed.id).toBe(run.id);
     const boundary = await Promise.race([
       run.wait(),
@@ -859,7 +859,7 @@ test("cancelling a Tool execute interaction does not re-enter the Tool", async (
       stream,
       options: { idempotencyKey: "agent-cancel-execute-interaction-key" },
     });
-    const run = await runtime.start(agentId, "cancel the tool", { idempotencyKey: "run-cancel-execute-interaction-key" });
+    const run = await runtime.run(agentId, "cancel the tool", { idempotencyKey: "run-cancel-execute-interaction-key" });
     await expect(run.wait()).resolves.toMatchObject({ type: "input_required" });
     await expect(run.cancel("cancel pending tool interaction")).resolves.toMatchObject({ type: "cancelled" });
     expect(executions).toBe(1);

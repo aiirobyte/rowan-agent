@@ -52,7 +52,7 @@ test("route(stop) completes even when the final response has no text", async () 
   const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await routeAgent(runtime, stream, undefined, undefined, [], { idempotencyKey: "route-empty-stop-agent" });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "route-empty-stop-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "route-empty-stop-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
   } finally {
     await runtime.close();
@@ -97,7 +97,7 @@ test("route(stop) executes the Stop Phase with a concise model conclusion", asyn
       undefined, [],
       { idempotencyKey: "route-stop-phase-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "route-stop-phase-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "route-stop-phase-run" });
     await expect(run.wait()).resolves.toMatchObject({
       type: "completed",
       outcome: { message: "任务已完成，相关结果已经整理好。" },
@@ -133,7 +133,7 @@ test("route to the current non-default Phase performs one self-loop iteration", 
       undefined, [],
       { idempotencyKey: "route-self-loop-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "route-self-loop-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "route-self-loop-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(modelCalls).toBe(2);
   } finally {
@@ -161,7 +161,7 @@ test("route(default) is available from every Phase", async () => {
       undefined, [],
       { idempotencyKey: "route-default-from-work-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "route-default-from-work-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "route-default-from-work-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(modelCalls).toBe(2);
   } finally {
@@ -199,7 +199,7 @@ test("route(previous) returns to the Phase that routed into the current Phase", 
       undefined, [],
       { idempotencyKey: "route-previous-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "route-previous-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "route-previous-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(phaseVisits).toEqual(["a", "b", "a"]);
   } finally {
@@ -237,7 +237,7 @@ test("Phase target previous returns to the Phase that routed into it", async () 
       undefined, [],
       { idempotencyKey: "phase-target-previous-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "phase-target-previous-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "phase-target-previous-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(phaseVisits).toEqual(["a", "b", "a"]);
   } finally {
@@ -260,7 +260,7 @@ test("route(previous) from the entry Phase stops when no Phase transition exists
       undefined, [],
       { idempotencyKey: "route-previous-entry-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "route-previous-entry-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "route-previous-entry-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(modelCalls).toBe(1);
   } finally {
@@ -293,7 +293,7 @@ test("programmatic Phase returning route: previous re-enters previous phase", as
       undefined, [],
       { idempotencyKey: "programmatic-route-previous-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "programmatic-route-previous-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "programmatic-route-previous-run" });
     const result = await run.wait();
     expect(result).toMatchObject({
       type: "completed",
@@ -333,7 +333,7 @@ test("durable runtime rejects configured Phase named previous", async () => {
     } as unknown as import("../../src/runtime/configuration-snapshot").AgentConfiguration;
 
     const agentId = await runtime.createAgent(invalidConfig);
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "test-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "test-run" });
     await expect(run.wait()).resolves.toMatchObject({
       type: "failed",
       failure: {
@@ -384,7 +384,7 @@ test("auto-invocable Phase guidelines join Tool guidelines once", async () => {
       },
       options: { idempotencyKey: "phase-guidelines-agent" },
     });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "phase-guidelines-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "phase-guidelines-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(systemPrompt.match(/Keep the result concise\./g)).toHaveLength(1);
     expect(systemPrompt.match(/Check assumptions\./g)).toHaveLength(1);
@@ -413,7 +413,7 @@ test("a mixed stop route is invalid and leaves the current Phase waiting for inp
       undefined, [],
       { idempotencyKey: "route-invalid-mixed-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "route-invalid-mixed-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "route-invalid-mixed-run" });
     await expect(run.wait()).resolves.toMatchObject({
       type: "input_required",
       interactions: [expect.objectContaining({ phase: "work", kind: "user_input", turnBoundary: true })],
@@ -442,7 +442,7 @@ test("invalid ordinary route targets are ignored when no valid target remains", 
       undefined, [],
       { idempotencyKey: "route-invalid-target-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "route-invalid-target-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "route-invalid-target-run" });
     await expect(run.wait()).resolves.toMatchObject({
       type: "input_required",
       interactions: [expect.objectContaining({ phase: "work" })],
@@ -490,7 +490,7 @@ test("a route sharing a response with an ordinary Tool is ignored until the next
       stream, undefined, undefined, [lookup],
       { idempotencyKey: "route-mixed-tool-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "route-mixed-tool-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "route-mixed-tool-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(modelCalls).toBe(2);
     expect(toolRuns).toBe(1);
@@ -527,7 +527,7 @@ test("maxAttempts suspends an autonomous self-loop instead of implicitly stoppin
       async function* () { yield { type: "done" }; }, { phases, entryPhaseId: "work" }, 2, [],
       { idempotencyKey: "route-max-attempts-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "route-max-attempts-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "route-max-attempts-run" });
     await expect(run.wait()).resolves.toMatchObject({
       type: "input_required",
       interactions: [expect.objectContaining({
@@ -566,7 +566,7 @@ test("maxAttempts never stops a Run whose Phases keep running Tools", async () =
   const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await routeAgent(runtime, stream, { phases, entryPhaseId: "work" }, 2, [lookupTool()], { idempotencyKey: "route-progress-agent" });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "route-progress-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "route-progress-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(turn).toBe(40);
   } finally {

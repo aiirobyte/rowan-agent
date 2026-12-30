@@ -184,7 +184,7 @@ test("api.agents.* reach the runtime and consume is durable, checkpointed, and s
     expect(updatedList.items[0]!.id).toBe(agentId);
 
     // 3. Start a run and wait for it
-    const run = await runtime.start(agentId, "first run", { idempotencyKey: "run-surface-1" });
+    const run = await runtime.run(agentId, "first run", { idempotencyKey: "run-surface-1" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
 
     // 4. api.agents.history reads committed messages
@@ -224,7 +224,7 @@ test("api.agents.* reach the runtime and consume is durable, checkpointed, and s
     });
 
     // Run another turn
-    const run2 = await runtime.start(agentId, "second run", { idempotencyKey: "run-surface-2" });
+    const run2 = await runtime.run(agentId, "second run", { idempotencyKey: "run-surface-2" });
     await expect(run2.wait()).resolves.toMatchObject({ type: "completed" });
 
     // Wait for consumer to poll and receive new event
@@ -329,7 +329,7 @@ export default function(api) {
     });
 
     // Run 1
-    const run1 = await runtime.start(agentId, "turn 1", { idempotencyKey: "run-ext-phase-1" });
+    const run1 = await runtime.run(agentId, "turn 1", { idempotencyKey: "run-ext-phase-1" });
     const b1 = await run1.wait();
     expect(b1.type).toBe("completed");
     expect(executedPhaseRuns).toBe(1);
@@ -337,7 +337,7 @@ export default function(api) {
     expect(hooksFired).toBe(1);
 
     // Run 2
-    const run2 = await runtime.start(agentId, "turn 2", { idempotencyKey: "run-ext-phase-2" });
+    const run2 = await runtime.run(agentId, "turn 2", { idempotencyKey: "run-ext-phase-2" });
     const b2 = await run2.wait();
     expect(b2.type).toBe("completed");
     expect(executedPhaseRuns).toBe(2);
@@ -415,7 +415,7 @@ test("Extension Phase with no execute handler runs as model Phase", async () => 
       options: { idempotencyKey: "agent-fallback-key" },
     });
 
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "run-fallback-key" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "run-fallback-key" });
     const b = await run.wait();
     expect(b.type).toBe("completed");
     expect(modelCalled).toBe(true);
@@ -476,7 +476,7 @@ test("Simple run Phase still works", async () => {
       options: { idempotencyKey: "agent-simple-key" },
     });
 
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "run-simple-key" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "run-simple-key" });
     const b = await run.wait();
     expect(b.type).toBe("completed");
     expect(runCalled).toBe(true);
@@ -596,7 +596,7 @@ test("Extension Phase registered in a non-Global Scope resolves handler when Run
     }, { idempotencyKey: "agent-scoped-key" });
 
     // Run with wsScope -> finds scoped handler and executes it
-    const run1 = await runtime.start(agentId, "hello", {
+    const run1 = await runtime.run(agentId, "hello", {
       scope: wsScope,
       idempotencyKey: "run-scoped-1",
     });
@@ -609,7 +609,7 @@ test("Extension Phase registered in a non-Global Scope resolves handler when Run
     scopedPhaseRan = false;
 
     // Run with otherWsScope -> does NOT find ws-alpha handler, falls back to model phase
-    const run2 = await runtime.start(agentId, "hello again", {
+    const run2 = await runtime.run(agentId, "hello again", {
       scope: otherWsScope,
       idempotencyKey: "run-scoped-2",
     });

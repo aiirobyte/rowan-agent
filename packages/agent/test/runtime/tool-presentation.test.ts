@@ -99,7 +99,7 @@ test("Tool present function customizes title, locations, content, and kind in to
       options: { idempotencyKey: "agent-present-key" },
     });
 
-    const run = await runtime.start(agentId, "patch the file", { idempotencyKey: "run-present-key" });
+    const run = await runtime.run(agentId, "patch the file", { idempotencyKey: "run-present-key" });
     const observed: any[] = [];
     const iterator = run.observe()[Symbol.asyncIterator]();
     const collectPromise = (async () => {
@@ -222,7 +222,7 @@ test("Tool without present function defaults title to annotations.title ?? name,
       options: { idempotencyKey: "agent-default-present-key" },
     });
 
-    const run = await runtime.start(agentId, "fetch it", { idempotencyKey: "run-default-present-key" });
+    const run = await runtime.run(agentId, "fetch it", { idempotencyKey: "run-default-present-key" });
     const observed: any[] = [];
     const iterator = run.observe()[Symbol.asyncIterator]();
     const collectPromise = (async () => {
@@ -318,7 +318,7 @@ test("Tool present function omitting content defaults to wrapped MCP content blo
       options: { idempotencyKey: "agent-read-present-key" },
     });
 
-    const run = await runtime.start(agentId, "read it", { idempotencyKey: "run-read-present-key" });
+    const run = await runtime.run(agentId, "read it", { idempotencyKey: "run-read-present-key" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
 
     const observed = [];
@@ -404,7 +404,7 @@ test("Tool present function called on tool failure with status failed and result
       options: { idempotencyKey: "agent-fail-present-key" },
     });
 
-    const run = await runtime.start(agentId, "run failing query", { idempotencyKey: "run-fail-present-key" });
+    const run = await runtime.run(agentId, "run failing query", { idempotencyKey: "run-fail-present-key" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
 
     expect(failureCallReceived).toBeDefined();
@@ -461,7 +461,7 @@ test("Tool definition _meta is preserved untouched in tools.list() summaries", a
       options: { idempotencyKey: "agent-meta-tool-key" },
     });
 
-    const run = await runtime.start(agentId, "test meta", { idempotencyKey: "run-meta-tool-key" });
+    const run = await runtime.run(agentId, "test meta", { idempotencyKey: "run-meta-tool-key" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
 
     expect(capturedTools).toBeDefined();
@@ -531,7 +531,7 @@ test("Throwing present or invalid shape falls back to default presenter without 
       options: { idempotencyKey: "agent-fragile-key" },
     });
 
-    const run = await runtime.start(agentId, "run fragile tool", { idempotencyKey: "run-fragile-key" });
+    const run = await runtime.run(agentId, "run fragile tool", { idempotencyKey: "run-fragile-key" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
 
     // Warnings logged
@@ -728,7 +728,7 @@ test("Transient progress vs persisted final and replay verification", async () =
       options: { idempotencyKey: "agent-replay-key" },
     });
 
-    const run = await runtime.start(agentId, "run steps", { idempotencyKey: "run-replay-key" });
+    const run = await runtime.run(agentId, "run steps", { idempotencyKey: "run-replay-key" });
     const observed: any[] = [];
     const iterator = run.observe()[Symbol.asyncIterator]();
     const collectPromise = (async () => {

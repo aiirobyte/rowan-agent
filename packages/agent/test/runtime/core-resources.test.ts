@@ -160,7 +160,7 @@ test("host Core resources survive Phase-local filters and enter the automatic ro
       options: { idempotencyKey: "host-core-phase-local-filter-agent" },
     });
 
-    const run = await runtime.start(agentId, "Run.", {
+    const run = await runtime.run(agentId, "Run.", {
       idempotencyKey: "host-core-phase-local-filter-run",
     });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });

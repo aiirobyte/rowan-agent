@@ -387,7 +387,7 @@ export type RunBoundary =
       interactions: readonly RunInteraction[];
       answers: Readonly<Record<string, JsonValue>>;
     }>
-  | Readonly<{ type: "completed"; outcome: Outcome; output?: AssistantMessage }>
+  | Readonly<{ type: "completed"; outcome: Outcome; output?: AssistantMessage; usage?: LlmTokenUsage }>
   | Readonly<{ type: "failed"; failure: RunFailure }>
   | Readonly<{ type: "cancelled"; reason?: string }>;
 
@@ -554,6 +554,7 @@ export interface OwnedStore {
     contentIndex?: number;
   }): Promise<DurableRunEvent>;
   snapshotRun(runId: RunId): Promise<RunSnapshot>;
+  runMessages(runId: RunId): Promise<readonly Message[]>;
   history(agentId: AgentId): Promise<readonly Message[]>;
   listAgents(): Promise<readonly AgentRecord[]>;
   listRuns(input?: { agentId?: AgentId; states?: readonly RunState[] }): Promise<readonly RunRecord[]>;
@@ -582,12 +583,32 @@ export type DurableConsumer = Readonly<{ caughtUp: Promise<void>; done: Promise<
 export interface AgentRun {
   readonly id: RunId;
   snapshot(): Promise<RunSnapshot>;
+  messages(): Promise<readonly Message[]>;
   observe(options?: { after?: EventCursor; signal?: AbortSignal }): AsyncIterable<RunEvent>;
   wait(options?: { signal?: AbortSignal }): Promise<RunBoundary>;
   respondInteraction(input: { interactionId: string; input?: JsonValue; cancel?: boolean; metadata?: JsonObject }): Promise<void>;
   cancel(reason?: string): Promise<RunBoundary>;
 }
-export type RunOnceOptions = Readonly<{
+export type DurableRunOptions = Readonly<{
+  idempotencyKey: string;
+  metadata?: JsonObject;
+  scope?: ScopeRef;
+  cwd?: string;
+  phasePayload?: JsonValue;
+  entryPhases?: ReadonlyArray<EntryPhaseSpec>;
+}>;
+
+export type ControlPhaseRunOptions = Readonly<{
+  phase: string;
+  payload?: JsonValue;
+  input?: UserInput;
+  yieldToInput?: boolean;
+  idempotencyKey?: string;
+  /** Host correlation data merged beside Rowan's reserved `rowan` Control Run metadata. */
+  metadata?: JsonObject;
+}>;
+
+export type EphemeralRunOptions = Readonly<{
   /** Optional caller-chosen AgentId (useful when an extension provider keys per-run resources by agentId). */
   agentId?: AgentId;
   metadata?: JsonObject;
@@ -597,15 +618,6 @@ export type RunOnceOptions = Readonly<{
   entryPhases?: readonly EntryPhaseSpec[];
   signal?: AbortSignal;
   timeoutMs?: number;
-}>;
-
-export type RunOnceResult = Readonly<{
-  agentId: AgentId;
-  runId: RunId;
-  outcome: Outcome;
-  output?: AssistantMessage;
-  messages: readonly Message[];
-  usage?: LlmTokenUsage;
 }>;
 
 export interface AgentRuntime {
@@ -624,34 +636,14 @@ export interface AgentRuntime {
     effectDigestConfirmation?: string;
   }): Promise<MessageRevisionResult>;
   compact(input?: { now?: string; retentionMs?: number }): Promise<RetentionResult>;
-  start(agentId: AgentId, input: UserInput, options: {
-    idempotencyKey: string;
-    metadata?: JsonObject;
-    scope?: ScopeRef;
-    cwd?: string;
-    phasePayload?: JsonValue;
-    entryPhases?: ReadonlyArray<EntryPhaseSpec>;
-  }): Promise<AgentRun>;
-  run(runId: RunId): AgentRun;
-  compactContext(agentId: AgentId, options?: { input?: UserInput; instructions?: string; idempotencyKey?: string }): Promise<AgentRun>;
-  runPhase(agentId: AgentId, options: {
-    phase: string;
-    payload?: JsonValue;
-    input?: UserInput;
-    yieldToInput?: boolean;
-    idempotencyKey?: string;
-    /** Host correlation data merged beside Rowan's reserved `rowan` Control Run metadata. */
-    metadata?: JsonObject;
-  }): Promise<AgentRun>;
+  run(agentId: AgentId, input: UserInput, options: DurableRunOptions): Promise<AgentRun>;
+  run(agentId: AgentId, options: ControlPhaseRunOptions): Promise<AgentRun>;
+  run(config: AgentConfiguration | ConfigurationSnapshot, input: UserInput, options?: EphemeralRunOptions): Promise<AgentRun>;
+  getRun(runId: RunId): AgentRun;
   history(agentId: AgentId): Promise<readonly Message[]>;
   listAgents(input?: { after?: AgentListCursor; limit?: number }): Promise<Page<AgentSummary, AgentListCursor>>;
   listRuns(input?: { agentId?: AgentId; states?: readonly RunState[]; after?: RunListCursor; limit?: number }): Promise<Page<RunSummary, RunListCursor>>;
   consume(input: { consumerId: string; signal: AbortSignal; onEvent(event: DurableRunEvent, context: Readonly<{ signal: AbortSignal }>): void | Promise<void> }): Promise<DurableConsumer>;
-  runOnce(
-    config: AgentConfiguration | ConfigurationSnapshot,
-    input: UserInput,
-    options?: RunOnceOptions,
-  ): Promise<RunOnceResult>;
   close(): Promise<void>;
 }
 export type ConsumerRegistration = Readonly<{ cursor?: EventCursor; waterline: EventCursor }>;
@@ -782,6 +774,8 @@ export function isRunFailure(value: unknown): value is RunFailure {
       && isRecord(value.actual) && typeof value.actual.codec === "string" && Number.isInteger(value.actual.version);
     case "runtime_interrupted": return hasOnlyKeys(value, ["code", "message", "ownerEpoch", ...baseKeys]) && Number.isInteger(value.ownerEpoch) && (value.ownerEpoch as number) >= 0;
     case "tool_indeterminate": return hasOnlyKeys(value, ["code", "message", "toolCallIds", ...baseKeys]) && Array.isArray(value.toolCallIds) && value.toolCallIds.length > 0 && value.toolCallIds.every((id) => typeof id === "string");
+    case "timeout": return hasOnlyKeys(value, ["code", "message", "timeoutMs", ...baseKeys])
+      && typeof value.timeoutMs === "number" && Number.isFinite(value.timeoutMs) && value.timeoutMs > 0;
     case "execution_failed": return hasOnlyKeys(value, ["code", "message", "details", ...baseKeys]) && (value.details === undefined || isJsonValue(value.details));
     default: return false;
   }

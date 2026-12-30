@@ -70,8 +70,9 @@ export type {
   RetentionResult,
   RunClaim,
   RunRecord,
-  RunOnceOptions,
-  RunOnceResult,
+  DurableRunOptions,
+  ControlPhaseRunOptions,
+  EphemeralRunOptions,
   ValidatedAgentConfiguration,
 } from "./runtime/contracts";
 export type {

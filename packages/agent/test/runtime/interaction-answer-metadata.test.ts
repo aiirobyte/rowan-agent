@@ -40,7 +40,7 @@ async function waiting(runtime: AgentRuntime, name: string, ...ids: string[]) {
     phases: { phases: new Map([[phase.name, phase]]), entryPhaseId: phase.name },
     options: { idempotencyKey: `${name}-agent` },
   });
-  const run = await runtime.start(agentId, "hello", { idempotencyKey: `${name}-run` });
+  const run = await runtime.run(agentId, "hello", { idempotencyKey: `${name}-run` });
   await run.wait();
   return { agentId, run };
 }
@@ -71,7 +71,7 @@ test("a new input replies to every open Interaction with its own metadata", asyn
     const { agentId, run } = await waiting(runtime, "replied", "a", "b");
     // A child report resuming a waiting parent arrives as exactly this kind of input.
     const metadata = { kind: "rowan.child-outcome", childAgentId: "agent_child" };
-    await runtime.start(agentId, { content: "child finished", metadata }, { idempotencyKey: "replied-report" });
+    await runtime.run(agentId, { content: "child finished", metadata }, { idempotencyKey: "replied-report" });
     await run.wait();
     expect(interactionsOf(await runtime.history(agentId))).toMatchObject([
       { interactionId: "a", status: "replied", reply: "child finished", answerMetadata: metadata },
@@ -104,7 +104,7 @@ test("a live Interaction publishes the answer metadata and invalid metadata is r
   });
   try {
     const agentId = await createAgentWith(runtime, { identity: "live-v1", stream, options: { idempotencyKey: "live-agent" } });
-    const run = await runtime.start(agentId, "go", { idempotencyKey: "live-run" });
+    const run = await runtime.run(agentId, "go", { idempotencyKey: "live-run" });
     const boundary = await run.wait();
     if (boundary.type !== "input_required") throw new Error("Expected held input.");
     const interactionId = boundary.interactions[0]!.id;
@@ -130,7 +130,7 @@ test("answer and reply metadata survive reopening both durable stores", async ()
         const waited = await waiting(first, name, "a", "b");
         agentId = waited.agentId;
         await waited.run.respondInteraction({ interactionId: "a", input: "yes", metadata: { answeredBy: "alice" } });
-        await first.start(agentId, { content: "later", metadata: { from: "child" } }, { idempotencyKey: `${name}-reply` });
+        await first.run(agentId, { content: "later", metadata: { from: "child" } }, { idempotencyKey: `${name}-reply` });
         await waited.run.wait();
       } finally {
         await first.close();

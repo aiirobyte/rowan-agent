@@ -54,7 +54,7 @@ test("a Phase can suspend on multiple interactions and resume after each answer"
       stream, { phases: new Map([[phase.name, phase]]), entryPhaseId: phase.name },
       { idempotencyKey: "phase-interactions-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "phase-interactions-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "phase-interactions-run" });
 
     await expect(run.wait()).resolves.toMatchObject({
       type: "input_required",
@@ -117,7 +117,7 @@ test("an auto-identified interaction keeps its identity across resume", async ()
       stream, { phases: new Map([[phase.name, phase]]), entryPhaseId: phase.name },
       { idempotencyKey: "phase-interactions-auto-id-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "phase-interactions-auto-id-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "phase-interactions-auto-id-run" });
     const boundary = await run.wait();
     if (boundary.type !== "input_required") throw new Error("Expected an interaction boundary.");
     const interactionId = boundary.interactions[0]?.id;
@@ -241,7 +241,7 @@ test("one of two interactions answered keeps waiting and cancelling the second r
       stream, { phases: new Map([[phase.name, phase]]), entryPhaseId: phase.name },
       { idempotencyKey: "two-q-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "two-q-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "two-q-run" });
     await expect(run.wait()).resolves.toMatchObject({
       type: "input_required",
       interactions: [{ id: "q1" }, { id: "q2" }],
@@ -299,14 +299,14 @@ test("new Agent Input marks all pending interactions replied, commits user messa
       stream, { phases: new Map([[phase.name, phase]]), entryPhaseId: phase.name },
       { idempotencyKey: "reply-agent" },
     );
-    const run = await runtime.start(agentId, "first prompt", { idempotencyKey: "reply-run-1" });
+    const run = await runtime.run(agentId, "first prompt", { idempotencyKey: "reply-run-1" });
     await expect(run.wait()).resolves.toMatchObject({
       type: "input_required",
       interactions: [{ id: "q1" }, { id: "q2" }],
     });
 
     // Person sends new Agent Input instead of answering
-    const resumed = await runtime.start(agentId, "I changed my mind", { idempotencyKey: "reply-run-2" });
+    const resumed = await runtime.run(agentId, "I changed my mind", { idempotencyKey: "reply-run-2" });
     expect(resumed.id).toBe(run.id);
 
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });

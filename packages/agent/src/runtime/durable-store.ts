@@ -1362,6 +1362,12 @@ export class InMemoryStore implements DurableStore {
     return [...this.messages.values()].filter((message) => message.runId === runId).sort((a, b) => a.sequenceWithinRun - b.sequenceWithinRun);
   }
 
+  runMessages(lease: OwnerLease, runId: RunId): readonly Message[] {
+    this.assertOwner(lease);
+    this.requireRun(runId);
+    return clone(this.messagesForRun(runId));
+  }
+
   history(lease: OwnerLease, agentId: AgentId): readonly Message[] {
     this.assertOwner(lease);
     this.requireAgent(agentId);
@@ -1505,6 +1511,7 @@ class MemoryOwnedStore implements OwnedStore {
   async cancelRun(input: { runId: RunId; expectedRevision?: number; reason?: string; output?: AssistantMessage }): Promise<RunRecord> { return this.store.cancelRun(this.lease, input); }
   async recordToolCall(input: { runId: RunId; execution?: ExecutionToken; update: ToolCall | ToolCallUpdate; external?: boolean; contentIndex?: number }): Promise<DurableRunEvent> { return this.store.recordToolCall(this.lease, input); }
   async snapshotRun(runId: RunId): Promise<RunSnapshot> { return this.store.snapshotRun(this.lease, runId); }
+  async runMessages(runId: RunId): Promise<readonly Message[]> { return this.store.runMessages(this.lease, runId); }
   async history(agentId: AgentId): Promise<readonly Message[]> { return this.store.history(this.lease, agentId); }
   async listAgents(): Promise<readonly AgentRecord[]> { return this.store.listAgents(this.lease); }
   async listRuns(input?: { agentId?: AgentId; states?: readonly RunState[] }): Promise<readonly RunRecord[]> { return this.store.listRuns(this.lease, input); }

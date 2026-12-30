@@ -167,7 +167,7 @@ async function getFirstRunCwd(runtime: AgentRuntime, agentId: AgentId): Promise<
     const page = await runtime.listRuns(after ? { agentId, after, limit: 100 } : { agentId, limit: 100 });
     for (const runSummary of page.items) {
       try {
-        const snapshot = await runtime.run(runSummary.id).snapshot();
+        const snapshot = await runtime.getRun(runSummary.id).snapshot();
         if (snapshot.cwd && snapshot.cwd.trim().length > 0) {
           return snapshot.cwd;
         }

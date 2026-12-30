@@ -94,7 +94,7 @@ async function setup(options: {
   let sequence = 0;
   /** Starts a parent Run; its Phase result is the script's return value. */
   const parentRun = async (text: string) => {
-    const run = await runtime.start(parentId, text, { idempotencyKey: `parent-run-${++sequence}` });
+    const run = await runtime.run(parentId, text, { idempotencyKey: `parent-run-${++sequence}` });
     const boundary = await run.wait();
     return { run, boundary };
   };
@@ -149,7 +149,7 @@ test("delegating without an agentId creates a child of the current Agent and sta
     expect(page.items.find(({ id }) => id === child.agentId)).toMatchObject({ parentAgentId: fixture.parentId, metadata: { tag: "t" } });
     expect(page.items.find(({ id }) => id === fixture.parentId)?.parentAgentId).toBeUndefined();
 
-    const childRun = fixture.runtime.run(child.runId);
+    const childRun = fixture.runtime.getRun(child.runId);
     await expect(childRun.wait()).resolves.toMatchObject({ type: "completed" });
     await expect(childRun.snapshot()).resolves.toMatchObject({ agentId: child.agentId, metadata: { tag: "t" } });
   } finally {
@@ -200,11 +200,11 @@ test("continuing a settled child starts a new Run that sees the child's history"
   });
   try {
     await fixture.parentRun("go");
-    await expect(fixture.runtime.run(first!.runId).wait()).resolves.toMatchObject({ type: "completed" });
+    await expect(fixture.runtime.getRun(first!.runId).wait()).resolves.toMatchObject({ type: "completed" });
     await fixture.parentRun("again");
     expect(second).toMatchObject({ agentId: first!.agentId, created: false });
     expect(second!.runId).not.toBe(first!.runId);
-    await expect(fixture.runtime.run(second!.runId).wait()).resolves.toMatchObject({ type: "completed" });
+    await expect(fixture.runtime.getRun(second!.runId).wait()).resolves.toMatchObject({ type: "completed" });
     expect(seen.length).toBeGreaterThanOrEqual(2);
     expect(seen.at(-1)).toContain("first task");
     expect(seen.at(-1)).toContain("second task");
@@ -234,10 +234,10 @@ test("continuing a child that waits for input resumes the same Run with the inpu
   });
   try {
     await fixture.parentRun("go");
-    await expect(fixture.runtime.run(first!.runId).wait()).resolves.toMatchObject({ type: "input_required" });
+    await expect(fixture.runtime.getRun(first!.runId).wait()).resolves.toMatchObject({ type: "input_required" });
     await fixture.parentRun("reply");
     expect(second).toEqual({ agentId: first!.agentId, runId: first!.runId, created: false });
-    await expect(fixture.runtime.run(first!.runId).wait()).resolves.toMatchObject({ type: "completed" });
+    await expect(fixture.runtime.getRun(first!.runId).wait()).resolves.toMatchObject({ type: "completed" });
   } finally {
     await fixture.runtime.close();
   }
@@ -267,13 +267,13 @@ test("continuing a child that is running queues a new Run behind it", async () =
   });
   try {
     await fixture.parentRun("go");
-    await eventually(async () => (await fixture.runtime.run(first!.runId).snapshot()).state === "running" ? true : undefined);
+    await eventually(async () => (await fixture.runtime.getRun(first!.runId).snapshot()).state === "running" ? true : undefined);
     await fixture.parentRun("more");
     expect(second!.agentId).toBe(first!.agentId);
     expect(second!.runId).not.toBe(first!.runId);
-    await expect(fixture.runtime.run(second!.runId).snapshot()).resolves.toMatchObject({ state: "queued" });
+    await expect(fixture.runtime.getRun(second!.runId).snapshot()).resolves.toMatchObject({ state: "queued" });
     release();
-    await expect(fixture.runtime.run(second!.runId).wait()).resolves.toMatchObject({ type: "completed" });
+    await expect(fixture.runtime.getRun(second!.runId).wait()).resolves.toMatchObject({ type: "completed" });
     expect(order).toEqual(["slow", "fast"]);
   } finally {
     await fixture.runtime.close();
@@ -364,7 +364,7 @@ test("a failed child Run reports its failure and a cancelled one its reason", as
     expect(failure!.metadata).toMatchObject({ childAgentId: failing!.agentId, state: "failed" });
     expect(failure!.content.error).toContain("kaput");
 
-    const queued = await fixture.runtime.start(failing!.agentId, "hold", { idempotencyKey: "cancel-me" });
+    const queued = await fixture.runtime.run(failing!.agentId, "hold", { idempotencyKey: "cancel-me" });
     await eventually(async () => (await queued.snapshot()).state === "running" ? true : undefined);
     await queued.cancel("not needed");
     const found = await eventually(async () => {
@@ -477,7 +477,7 @@ test("the parent receives the child's permission Interaction with the requested 
     });
     await settle();
     expect(reportsOf(await userMessages(fixture.runtime, fixture.parentId), "rowan.child-interaction")).toHaveLength(1);
-    const boundary = await fixture.runtime.run(child!.runId).wait();
+    const boundary = await fixture.runtime.getRun(child!.runId).wait();
     if (boundary.type !== "input_required") throw new Error("Expected the child to wait.");
     const interaction = boundary.interactions[0]!;
     expect(report!.metadata).toEqual({
@@ -549,8 +549,8 @@ test("owner loss during a held child Tool Call reports the failure to its parent
       message: "The Runtime owner was sealed.",
       toolCallIds: [reserved.toolCall.id],
     } as const;
-    await expect(recovered.run(childRun.id).wait()).resolves.toEqual({ type: "failed", failure });
-    expect(await recovered.run(childRun.id).snapshot()).toMatchObject({ state: "failed", failure });
+    await expect(recovered.getRun(childRun.id).wait()).resolves.toEqual({ type: "failed", failure });
+    expect(await recovered.getRun(childRun.id).snapshot()).toMatchObject({ state: "failed", failure });
 
     const report = await eventually(async () => {
       const reports = reportsOf(await userMessages(recovered!, fixture.parentId), "rowan.child-outcome");
@@ -629,9 +629,9 @@ test("a live Interaction raised while the child's tool runs reaches the parent, 
       interactionKind: "permission",
     });
     expect(report!.content).toMatchObject({ prompt: "Allow writing to secrets.txt?", payload: { path: "secrets.txt" } });
-    await expect(fixture.runtime.run(child!.runId).snapshot()).resolves.toMatchObject({ state: "input_required", interactions: [{ id: report!.content.interactionId, phase: "work" }] });
-    await fixture.runtime.run(child!.runId).respondInteraction({ interactionId: report!.content.interactionId, input: "allow" });
-    await expect(fixture.runtime.run(child!.runId).wait()).resolves.toMatchObject({ type: "completed" });
+    await expect(fixture.runtime.getRun(child!.runId).snapshot()).resolves.toMatchObject({ state: "input_required", interactions: [{ id: report!.content.interactionId, phase: "work" }] });
+    await fixture.runtime.getRun(child!.runId).respondInteraction({ interactionId: report!.content.interactionId, input: "allow" });
+    await expect(fixture.runtime.getRun(child!.runId).wait()).resolves.toMatchObject({ type: "completed" });
     expect(toolOutcome).toMatchObject({ ok: true });
   } finally {
     await fixture.runtime.close();
@@ -672,13 +672,13 @@ test("a second held child Interaction reaches the parent, and each durable repor
       settledReports.map((report) => report.metadata.interactionId).sort(),
     );
 
-    const boundary = await fixture.runtime.run(child!.runId).wait();
+    const boundary = await fixture.runtime.getRun(child!.runId).wait();
     if (boundary.type !== "input_required") throw new Error("Expected two held child Interactions.");
     expect(boundary.interactions).toHaveLength(2);
     for (const interaction of boundary.interactions) {
-      await fixture.runtime.run(child!.runId).respondInteraction({ interactionId: interaction.id, input: "allow" });
+      await fixture.runtime.getRun(child!.runId).respondInteraction({ interactionId: interaction.id, input: "allow" });
     }
-    await expect(fixture.runtime.run(child!.runId).wait()).resolves.toMatchObject({ type: "completed" });
+    await expect(fixture.runtime.getRun(child!.runId).wait()).resolves.toMatchObject({ type: "completed" });
     expect(answers).toEqual(["allow", "allow"]);
   } finally {
     await fixture.runtime.close();
@@ -710,12 +710,12 @@ test("delegate({ agentId }) replies to a held child wait with the not-granted re
   });
   try {
     await fixture.parentRun("go");
-    await expect(fixture.runtime.run(child!.runId).wait()).resolves.toMatchObject({ type: "input_required" });
+    await expect(fixture.runtime.getRun(child!.runId).wait()).resolves.toMatchObject({ type: "input_required" });
     await fixture.parentRun("reply");
     await eventually(() => childError);
     expect(childError).toBeInstanceOf(RunInteractionCancelledError);
     expect((childError as Error).message).toBe("The user replied instead: changed course");
-    await expect(fixture.runtime.run(child!.runId).wait()).resolves.toMatchObject({ type: "completed" });
+    await expect(fixture.runtime.getRun(child!.runId).wait()).resolves.toMatchObject({ type: "completed" });
   } finally {
     await fixture.runtime.close();
   }

@@ -426,7 +426,7 @@ test("answering a held Interaction returns the Run to running and resolves the w
       stream: waitingStream(answers),
       options: { idempotencyKey: "held-answer-agent" },
     });
-    const run = await runtime.start(agentId, "go", { idempotencyKey: "held-answer-run" });
+    const run = await runtime.run(agentId, "go", { idempotencyKey: "held-answer-run" });
     const boundary = await run.wait();
     if (boundary.type !== "input_required") throw new Error("Expected held input.");
     await run.respondInteraction({ interactionId: boundary.interactions[0]!.id, input: "allow" });
@@ -458,11 +458,11 @@ test("a new input replies to a held wait, returns the Run to running, and reject
       stream,
       options: { idempotencyKey: "held-reply-agent" },
     });
-    const run = await runtime.start(agentId, "go", { idempotencyKey: "held-reply-run" });
+    const run = await runtime.run(agentId, "go", { idempotencyKey: "held-reply-run" });
     const boundary = await run.wait();
     if (boundary.type !== "input_required") throw new Error("Expected held input.");
 
-    const replied = await runtime.start(agentId, "I changed my mind", { idempotencyKey: "held-reply-message" });
+    const replied = await runtime.run(agentId, "I changed my mind", { idempotencyKey: "held-reply-message" });
     expect(replied.id).toBe(run.id);
     await eventually(() => repliedError);
     expect(repliedError).toBeInstanceOf(RunInteractionCancelledError);
@@ -492,7 +492,7 @@ test("cancelling a held Run aborts its execution, rejects the waiter, and clears
       stream: waitingStream([]),
       options: { idempotencyKey: "held-cancel-agent" },
     });
-    const run = await runtime.start(agentId, "go", { idempotencyKey: "held-cancel-run" });
+    const run = await runtime.run(agentId, "go", { idempotencyKey: "held-cancel-run" });
     const boundary = await run.wait();
     if (boundary.type !== "input_required") throw new Error("Expected held input.");
     const held = store.exportState().runs.find(({ id }) => id === run.id)!;

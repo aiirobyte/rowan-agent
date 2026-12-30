@@ -94,7 +94,7 @@ test("AgentRuntime writes pi-format session file and passes sessionId to model",
 
   try {
     const agentId = await createAgentWith(runtime, { identity: "test-pi-session", stream, tools: [tool] });
-    const run = await runtime.start(agentId, "hello", { cwd: tempCwd, idempotencyKey: "run-1" });
+    const run = await runtime.run(agentId, "hello", { cwd: tempCwd, idempotencyKey: "run-1" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
 
     // Assert that the stub stream received sessionId === agentId
@@ -250,7 +250,7 @@ test("AgentRuntime writes nothing when sessionFiles is absent", async () => {
   const runtime = await AgentRuntime.init({ store, concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, { identity: "test-no-session-files", stream });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "run-no-files" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "run-no-files" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     await new Promise((resolve) => setTimeout(resolve, 80));
     expect(readdirSync(tempDir)).toHaveLength(0);
@@ -276,7 +276,7 @@ test("AgentRuntime uses --unknown-- folder and header cwd empty string when run 
 
   try {
     const agentId = await createAgentWith(runtime, { identity: "test-unknown-cwd", stream });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "run-unknown" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "run-unknown" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
 
     const agent = (await runtime.listAgents()).items.find((a) => a.id === agentId)!;
@@ -320,7 +320,7 @@ test("at-least-once safety skips existing entries on restart and handles message
 
   try {
     agentId = await createAgentWith(runtime, { identity: "test-restart", stream });
-    const run = await runtime.start(agentId, "original message", { cwd: tempCwd, idempotencyKey: "run-restart-1" });
+    const run = await runtime.run(agentId, "original message", { cwd: tempCwd, idempotencyKey: "run-restart-1" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
 
     const agent = (await runtime.listAgents()).items.find((a) => a.id === agentId)!;

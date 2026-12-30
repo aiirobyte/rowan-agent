@@ -78,7 +78,7 @@ test("integration: model Phase with frontmatter-style metadata calling a Tool ->
       options: { idempotencyKey: "agent-phase-metadata-key" },
     });
 
-    const run = await runtime.start(agentId, "start task", {
+    const run = await runtime.run(agentId, "start task", {
       idempotencyKey: "run-phase-metadata-key",
     });
 
@@ -185,7 +185,7 @@ test("integration: Tool call issued by a code Phase's runInternalModelLoop sees 
       options: { idempotencyKey: "agent-code-phase-metadata-key" },
     });
 
-    const run = await runtime.start(agentId, "start code task", {
+    const run = await runtime.run(agentId, "start code task", {
       idempotencyKey: "run-code-phase-metadata-key",
     });
 

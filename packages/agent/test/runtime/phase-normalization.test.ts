@@ -80,7 +80,7 @@ test("Runtime falls back to its built-in default when a custom Phase registry ha
       phases,
       options: { idempotencyKey: "phase-normalization-default-agent" },
     });
-    const run = await runtime.start(agentId, "hello", {
+    const run = await runtime.run(agentId, "hello", {
       idempotencyKey: "phase-normalization-default-run",
     });
 
@@ -120,7 +120,7 @@ test("Runtime preserves an explicit custom Phase entry", async () => {
       entryPhaseId: phase.name,
       options: { idempotencyKey: "phase-normalization-custom-agent" },
     });
-    const run = await runtime.start(agentId, "hello", {
+    const run = await runtime.run(agentId, "hello", {
       idempotencyKey: "phase-normalization-custom-run",
     });
 
@@ -153,7 +153,7 @@ test("Durable phase_entered events preserve repeated phase entries in order", as
       entryPhaseId: "a",
       options: { idempotencyKey: "durable-phase-entry-order-agent" },
     });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "durable-phase-entry-order-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "durable-phase-entry-order-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     const entered: string[] = [];
     for await (const event of run.observe()) {
@@ -225,7 +225,7 @@ test("default keeps root Skills while a file Phase adds its Bundle Skills", asyn
       entryPhaseId: phase.name,
       options: { idempotencyKey: "phase-normalization-skill-scope-agent" },
     });
-    const run = await runtime.start(agentId, "hello", {
+    const run = await runtime.run(agentId, "hello", {
       idempotencyKey: "phase-normalization-skill-scope-run",
     });
 
@@ -325,7 +325,7 @@ test("parallel file Phases add their Bundle Skills to root Skills", async () => 
       phases,
       options: { idempotencyKey: "phase-normalization-parallel-skills-agent" },
     });
-    const run = await runtime.start(agentId, "hello", {
+    const run = await runtime.run(agentId, "hello", {
       idempotencyKey: "phase-normalization-parallel-skills-run",
     });
 
@@ -365,7 +365,7 @@ test("Runtime replaces its built-in default when a Context Phase names default",
       entryPhaseId: null,
       options: { idempotencyKey: "phase-normalization-collision-agent" },
     });
-    const run = await runtime.start(agentId, "hello", {
+    const run = await runtime.run(agentId, "hello", {
       idempotencyKey: "phase-normalization-collision-run",
     });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });

@@ -63,7 +63,7 @@ test("durable model resolution supplies contextWindow to automatic compaction", 
   try {
     const agentConfig = await configFor(runtime, "resolved-context-window");
     const agentId = await runtime.createAgent(agentConfig, { idempotencyKey: "resolved-context-window-agent" });
-    const run = await runtime.start(agentId, "prompt ".repeat(450), { idempotencyKey: "resolved-context-window-run" });
+    const run = await runtime.run(agentId, "prompt ".repeat(450), { idempotencyKey: "resolved-context-window-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(contextWindows).toContain(17_000);
     expect(runMetadata).toContainEqual(expect.objectContaining({
@@ -95,7 +95,7 @@ test("durable model resolution retries deferred availability", async () => {
   try {
     const agentConfig = await configFor(runtime, "deferred-model-resolution");
     const agentId = await runtime.createAgent(agentConfig, { idempotencyKey: "deferred-model-agent" });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "deferred-model-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "deferred-model-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(calls).toBe(2);
   } finally {
@@ -114,7 +114,7 @@ test("unavailable durable model resolution fails before claimRun or history comm
   try {
     const agentConfig = await configFor(runtime, "unavailable-model-resolution");
     const agentId = await runtime.createAgent(agentConfig, { idempotencyKey: "unavailable-model-agent" });
-    const run = await runtime.start(agentId, "must not commit", { idempotencyKey: "unavailable-model-run" });
+    const run = await runtime.run(agentId, "must not commit", { idempotencyKey: "unavailable-model-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "failed" });
     expect(claimRun).not.toHaveBeenCalled();
     expect(await runtime.history(agentId)).toHaveLength(0);
@@ -136,7 +136,7 @@ test("explicit snapshot stream takes precedence over the resolver", async () => 
   try {
     const agentConfig = await configFor(runtime, "explicit-snapshot-stream", { provider: "test", id: "model" }, responseStream("snapshot stream"));
     const agentId = await runtime.createAgent(agentConfig, { idempotencyKey: "snapshot-stream-agent" });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "snapshot-stream-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "snapshot-stream-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(resolverCalls).toBe(0);
   } finally {
@@ -187,12 +187,13 @@ test("undefined durable and ephemeral resolutions fall back to the model catalog
     const model = { provider: "slice-3a-catalog-provider", id: "slice-3a-catalog-model" };
     const durableConfig = await configFor(runtime, "durable-catalog-fallback", model);
     const agentId = await runtime.createAgent(durableConfig, { idempotencyKey: "catalog-fallback-agent" });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "catalog-fallback-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "catalog-fallback-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
 
     const ephemeralConfig = await configFor(runtime, "ephemeral-catalog-fallback", model);
-    const ephemeralResult = await runtime.runOnce(ephemeralConfig, "hello");
-    expect(ephemeralResult.output?.content).toBe("catalog response");
+    const ephemeralRun = await runtime.run(ephemeralConfig, "hello");
+    const ephemeralBoundary = await ephemeralRun.wait();
+    expect(ephemeralBoundary).toMatchObject({ type: "completed", output: { content: "catalog response" } });
     expect(providerCalls).toBe(2);
     expect(resolverEphemeralValues).toEqual([false, true]);
   } finally {
@@ -215,8 +216,9 @@ test("available ephemeral model resolution receives ephemeral true", async () =>
   });
   try {
     const agentConfig = await configFor(runtime, "ephemeral-available");
-    const result = await runtime.runOnce(agentConfig, "hello");
-    expect(result.output?.content).toBe("ephemeral resolved");
+    const run = await runtime.run(agentConfig, "hello");
+    const boundary = await run.wait();
+    expect(boundary).toMatchObject({ type: "completed", output: { content: "ephemeral resolved" } });
     expect(resolverEphemeralValues).toEqual([true]);
   } finally {
     await runtime.close();
@@ -230,8 +232,10 @@ test("unavailable ephemeral model resolution returns a configuration error", asy
   });
   try {
     const agentConfig = await configFor(runtime, "ephemeral-unavailable");
-    await expect(runtime.runOnce(agentConfig, "hello")).rejects.toMatchObject({
-      code: "configuration_unavailable",
+    const run = await runtime.run(agentConfig, "hello");
+    await expect(run.wait()).resolves.toMatchObject({
+      type: "failed",
+      failure: { code: "configuration_unavailable", message: "provider credentials are missing" },
     });
   } finally {
     await runtime.close();
@@ -258,7 +262,7 @@ test("cancelling a queued durable run aborts pending resolveModelStream", async 
   try {
     const agentConfig = await configFor(runtime, "cancel-pending-model-resolution");
     const agentId = await runtime.createAgent(agentConfig, { idempotencyKey: "cancel-pending-agent" });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "cancel-pending-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "cancel-pending-run" });
     await started;
     const boundary = await run.cancel("Cancelled while resolving model.");
     expect(resolverSignal?.aborted).toBe(true);
@@ -287,7 +291,7 @@ test("closing the runtime aborts pending durable resolveModelStream", async () =
   });
   const agentConfig = await configFor(runtime, "close-pending-model-resolution");
   const agentId = await runtime.createAgent(agentConfig, { idempotencyKey: "close-pending-agent" });
-  await runtime.start(agentId, "hello", { idempotencyKey: "close-pending-run" });
+  await runtime.run(agentId, "hello", { idempotencyKey: "close-pending-run" });
   await started;
   await runtime.close();
   expect(resolverSignal?.aborted).toBe(true);

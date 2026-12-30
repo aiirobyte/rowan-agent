@@ -55,7 +55,7 @@ async function expectMinimalInlineRuntime(store: InMemoryStore | SqliteStore): P
     expect(first?.currentConfigIdentity).toMatch(/^auto:[0-9a-f]{32}$/);
     expect(second?.currentConfigIdentity).toBe(first?.currentConfigIdentity);
 
-    const run = await runtime.start(firstId, "hello inline", { idempotencyKey: "inline-run" });
+    const run = await runtime.run(firstId, "hello inline", { idempotencyKey: "inline-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(requests).toHaveLength(1);
     expect(requests[0]?.system).toContain("Inline runtime prompt.");

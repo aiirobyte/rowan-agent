@@ -46,7 +46,7 @@ test("a programmatic Phase can stream assistant message deltas via execution.mes
   );
 
   const deltas: string[] = [];
-  const run = await runtime.start(agentId, "start stream", { idempotencyKey: "streaming-run" });
+  const run = await runtime.run(agentId, "start stream", { idempotencyKey: "streaming-run" });
 
   const observePromise = (async () => {
     for await (const event of run.observe()) {

@@ -52,7 +52,7 @@ test("Runtime resolves Definition names after selected Extension assembly", asyn
       },
       options: { idempotencyKey: "definition-extension-selection-agent" },
     });
-    const run = await runtime.start(agentId, "lookup", {
+    const run = await runtime.run(agentId, "lookup", {
       idempotencyKey: "definition-extension-selection-run",
     });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
@@ -99,7 +99,7 @@ test("Runtime resolves Definition resource names and warns for missing candidate
       }],
       options: { idempotencyKey: "definition-resource-selection-agent" },
     });
-    const run = await runtime.start(agentId, "review", {
+    const run = await runtime.run(agentId, "review", {
       idempotencyKey: "definition-resource-selection-run",
     });
 
@@ -171,7 +171,7 @@ test("Definition Bundle Skills override same-name Scope Skills", async () => {
       },
       options: { idempotencyKey: "definition-bundle-skills-agent" },
     });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "definition-bundle-skills-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "definition-bundle-skills-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
   } finally {
     await runtime.close();
@@ -211,7 +211,7 @@ test("Runtime selects structured Context Candidates for the System Prompt", asyn
       },
       options: { idempotencyKey: "definition-context-selection-agent" },
     });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "definition-context-selection-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "definition-context-selection-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(warnings.mock.calls.some(([message]) =>
       String(message).includes('Context "missing_context"'))).toBe(true);
@@ -262,7 +262,7 @@ test("Phase restrictions use the shared warning-aware resolver", async () => {
       },
       options: { idempotencyKey: "phase-resource-selection-agent" },
     });
-    const run = await runtime.start(agentId, "review", { idempotencyKey: "phase-resource-selection-run" });
+    const run = await runtime.run(agentId, "review", { idempotencyKey: "phase-resource-selection-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(visibleTools).toEqual(["read", "bash", "edit", "write", "keep"]);
     expect(warnings.mock.calls.some(([message]) =>
@@ -296,7 +296,7 @@ test("Definition may explicitly select Rowan's built-in default Phase", async ()
       },
       options: { idempotencyKey: "built-in-default-entry-agent" },
     });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "built-in-default-entry-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "built-in-default-entry-run" });
     await run.wait();
     expect(warnings.mock.calls.some(([message]) =>
       String(message).includes('Phase entry "default" is not available'))).toBe(false);
@@ -332,7 +332,7 @@ test("Runtime warns and falls back when selected resources and entry Phase names
       },
       options: { idempotencyKey: "definition-missing-selection-agent" },
     });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "definition-missing-selection-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "definition-missing-selection-run" });
     await run.wait();
     expect(modelCalls).toBe(1);
     expect(warnings.mock.calls.some(([message]) =>
@@ -400,7 +400,7 @@ test("Runtime rejects a Phase name contributed by both the host and an Extension
       },
       options: { idempotencyKey: "definition-duplicate-phase-agent" },
     });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "definition-duplicate-phase-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "definition-duplicate-phase-run" });
     await expect(run.wait()).resolves.toMatchObject({
       type: "failed",
       failure: {
@@ -456,7 +456,7 @@ test("an Input Request continuation remains pinned after the Agent Configuration
   };
   try {
     const agentId = await runtime.createAgent(await configurationFor("v1"), { idempotencyKey: "definition-snapshot-agent" });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "definition-snapshot-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "definition-snapshot-run" });
     const first = await run.wait();
     expect(first.type).toBe("input_required");
     if (first.type !== "input_required") return;

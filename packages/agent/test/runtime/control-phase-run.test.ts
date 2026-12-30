@@ -32,7 +32,7 @@ test("runPhase enters a host Phase with a payload: receives payload, no user mes
       options: { idempotencyKey: "control-phase-agent" },
     });
 
-    const run = await runtime.runPhase(agentId, {
+    const run = await runtime.run(agentId, {
       phase: "host-eval",
       payload: { mode: "deep" },
     });
@@ -81,7 +81,7 @@ test("yieldToInput: true Control Phase Run is cancelled when start creates an or
     });
 
     // Case A: yieldToInput: true is cancelled when ordinary start creates a Run
-    const runYield = await runtime.runPhase(agentId, {
+    const runYield = await runtime.run(agentId, {
       phase: "suspend-phase",
       yieldToInput: true,
       idempotencyKey: "yield-run-1",
@@ -89,14 +89,14 @@ test("yieldToInput: true Control Phase Run is cancelled when start creates an or
     await expect(runYield.wait()).resolves.toMatchObject({ type: "input_required" });
     expect((await runYield.snapshot()).state).toBe("input_required");
 
-    const ordinary1 = await runtime.start(agentId, "ordinary message 1", {
+    const ordinary1 = await runtime.run(agentId, "ordinary message 1", {
       idempotencyKey: "ord-run-1",
     });
     expect((await runYield.snapshot()).state).toBe("cancelled");
     await expect(ordinary1.wait()).resolves.toMatchObject({ type: "completed" });
 
     // Case B: without yieldToInput, it is NOT cancelled when ordinary start creates a Run
-    const runNoYield = await runtime.runPhase(agentId, {
+    const runNoYield = await runtime.run(agentId, {
       phase: "suspend-phase",
       idempotencyKey: "no-yield-run-2",
     });
@@ -105,7 +105,7 @@ test("yieldToInput: true Control Phase Run is cancelled when start creates an or
 
     // An ordinary run creation does not cancel the non-yielding control run
     // (Instead, an input_required run can exist or be answered; start creates a new run or resumes)
-    const ordinary2 = await runtime.start(agentId, "ordinary message 2", {
+    const ordinary2 = await runtime.run(agentId, "ordinary message 2", {
       idempotencyKey: "ord-run-2",
     });
     expect((await runNoYield.snapshot()).state).not.toBe("cancelled");
@@ -127,7 +127,7 @@ test("Unknown Phase fails the Run", async () => {
       options: { idempotencyKey: "unknown-phase-agent" },
     });
 
-    const run = await runtime.runPhase(agentId, {
+    const run = await runtime.run(agentId, {
       phase: "nonexistent-phase",
     });
     const result = await run.wait();
@@ -167,10 +167,10 @@ test("runPhase returns existing Control Phase Run for the same phase", async () 
       options: { idempotencyKey: "dedup-phase-agent" },
     });
 
-    const run1 = await runtime.runPhase(agentId, { phase: "suspend-phase", idempotencyKey: "first-phase-run" });
+    const run1 = await runtime.run(agentId, { phase: "suspend-phase", idempotencyKey: "first-phase-run" });
     await run1.wait();
 
-    const run2 = await runtime.runPhase(agentId, { phase: "suspend-phase", idempotencyKey: "second-phase-run" });
+    const run2 = await runtime.run(agentId, { phase: "suspend-phase", idempotencyKey: "second-phase-run" });
     expect(run2.id).toBe(run1.id);
   } finally {
     await runtime.close();
@@ -202,8 +202,8 @@ test("runPhase throws context_busy when an ordinary run is running or queued", a
       options: { idempotencyKey: "busy-phase-agent" },
     });
 
-    const ordinary = await runtime.start(agentId, "blocking ordinary run", { idempotencyKey: "ord-busy" });
-    await expect(runtime.runPhase(agentId, { phase: "default" })).rejects.toMatchObject({
+    const ordinary = await runtime.run(agentId, "blocking ordinary run", { idempotencyKey: "ord-busy" });
+    await expect(runtime.run(agentId, { phase: "default" })).rejects.toMatchObject({
       code: "context_busy",
     });
     await ordinary.wait();
@@ -226,8 +226,9 @@ test("compaction uses kind: 'phase' with phase: 'compact'", async () => {
       options: { idempotencyKey: "compact-kind-agent" },
     });
 
-    const compactRun = await runtime.compactContext(agentId, {
-      instructions: "Keep tests passing",
+    const compactRun = await runtime.run(agentId, {
+      phase: "compact",
+      payload: { instructions: "Keep tests passing" },
       idempotencyKey: "compact-kind-run",
     });
     await compactRun.wait();

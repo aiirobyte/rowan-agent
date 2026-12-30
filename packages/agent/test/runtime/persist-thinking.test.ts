@@ -258,7 +258,7 @@ for (const adapter of adapters) {
               tools: [lookup],
               options: { idempotencyKey: `agent-${adapter.name}-${index}-${storeName}` },
             });
-            const run = await runtime.start(agentId, "hello", { idempotencyKey: `run-${adapter.name}-${index}-${storeName}` });
+            const run = await runtime.run(agentId, "hello", { idempotencyKey: `run-${adapter.name}-${index}-${storeName}` });
             runId = run.id;
             await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
             const history = await runtime.history(agentId);

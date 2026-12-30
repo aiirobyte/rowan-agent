@@ -142,7 +142,7 @@ test("AgentRuntime creates and runs agents through an external ConfigProvider", 
         });
         const agentId = await runtime.createAgent(agentConfig, { idempotencyKey: "external-provider-agent" });
         expect(await runtime.createAgent(agentConfig, { idempotencyKey: "external-provider-agent" })).toBe(agentId);
-        const run = await runtime.start(agentId, "hello", { idempotencyKey: "external-provider-run" });
+        const run = await runtime.run(agentId, "hello", { idempotencyKey: "external-provider-run" });
         await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
       } finally {
         await runtime.close();
@@ -257,7 +257,7 @@ async function verifyRunSnapshotDeduplication(
       model: { provider: "test", id: "model" },
     }), { idempotencyKey: "stable-resource-agent" });
     agentId = created;
-    const run = await firstRuntime.start(created, "first run", { idempotencyKey: "stable-resource-run-1" });
+    const run = await firstRuntime.run(created, "first run", { idempotencyKey: "stable-resource-run-1" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     firstSnapshotToken = storedTokens.at(-1);
     firstSnapshotCount = countSnapshots?.(created);
@@ -269,7 +269,7 @@ async function verifyRunSnapshotDeduplication(
   const secondRuntime = await AgentRuntime.init({ store, concurrency: 1, resolveModelStream });
   try {
     await seedResources(secondRuntime, { agents: [definition] });
-    const run = await secondRuntime.start(agentId!, "second run", { idempotencyKey: "stable-resource-run-2" });
+    const run = await secondRuntime.run(agentId!, "second run", { idempotencyKey: "stable-resource-run-2" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(storedTokens.length - putsBeforeSecondRun).toBeLessThanOrEqual(1);
     expect(storedTokens.at(-1)).toBe(firstSnapshotToken);

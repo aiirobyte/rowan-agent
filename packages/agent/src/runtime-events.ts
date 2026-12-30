@@ -188,6 +188,7 @@ export type RunFailure =
       toolCallIds: readonly [ToolCallId, ...ToolCallId[]];
       withdrawnInput?: WithdrawnUserInput;
     }>
+  | Readonly<{ code: "timeout"; message: string; timeoutMs: number; withdrawnInput?: WithdrawnUserInput }>
   | Readonly<{ code: "execution_failed"; message: string; details?: JsonValue; withdrawnInput?: WithdrawnUserInput }>;
 
 export type QueuedRunFailure = Extract<
@@ -196,7 +197,7 @@ export type QueuedRunFailure = Extract<
 >;
 export type RunningRunFailure = Extract<
   RunFailure,
-  { code: "runtime_interrupted" | "tool_indeterminate" | "execution_failed" }
+  { code: "runtime_interrupted" | "tool_indeterminate" | "timeout" | "execution_failed" }
 >;
 
 export type ToolCallSnapshot = ToolCall & Readonly<{

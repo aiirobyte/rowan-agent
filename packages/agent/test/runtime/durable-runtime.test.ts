@@ -109,7 +109,7 @@ test("AgentRuntime runs a queued Run through claim and completion", async () => 
   const runtime = await AgentRuntime.init({ store, concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "agent-1" });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "run-1" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "run-1" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     await expect(run.snapshot()).resolves.toMatchObject({ state: "completed", outcome: { message: expect.any(String) } });
   } finally {
@@ -129,7 +129,7 @@ test("AgentRuntime puts additional Contexts on the turn's user message, not the 
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "host-context-agent" }, {
       additionalContexts: [{ name: "explicit", value: { instruction: "Review carefully." } }],
     });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "host-context-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "host-context-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
 
     const history = await runtime.history(agentId);
@@ -145,7 +145,7 @@ test("AgentRuntime puts additional Contexts on the turn's user message, not the 
     ]);
 
     // A later turn renders the earlier user message byte-for-byte the same.
-    const second = await runtime.start(agentId, "again", { idempotencyKey: "host-context-run-2" });
+    const second = await runtime.run(agentId, "again", { idempotencyKey: "host-context-run-2" });
     await expect(second.wait()).resolves.toMatchObject({ type: "completed" });
     expect(requests[1]?.system).toBe(requests[0]?.system);
     expect(helloOf(requests.at(-1))).toEqual(helloOf(requests[0]));
@@ -170,10 +170,11 @@ test("AgentRuntime preserves manual Control Run input while keeping system compa
   const { runtime, extensionApi } = await initRuntimeWithContextApi({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "compact-agent" });
-    const ordinary = await runtime.start(agentId, "hello", { idempotencyKey: "compact-ordinary" });
+    const ordinary = await runtime.run(agentId, "hello", { idempotencyKey: "compact-ordinary" });
     await expect(ordinary.wait()).resolves.toMatchObject({ type: "completed" });
     const before = await runtime.history(agentId);
-    const compact = await runtime.compactContext(agentId, {
+    const compact = await runtime.run(agentId, {
+      phase: "compact",
       input: "/compact Keep the architecture decisions.",
     });
     const observedPromise = (async () => {
@@ -201,7 +202,7 @@ test("AgentRuntime preserves manual Control Run input while keeping system compa
     const compactSnapshot = await compact.snapshot();
     expect("output" in compactSnapshot ? compactSnapshot.output : undefined).toBeUndefined();
 
-    const systemCompact = await runtime.compactContext(agentId);
+    const systemCompact = await runtime.run(agentId, { phase: "compact" });
     await expect(systemCompact.wait()).resolves.toMatchObject({ type: "completed" });
     expect(requests[2].at(-1)).not.toContain("Additional compaction instructions:");
     await expect(runtime.history(agentId)).resolves.toHaveLength(after.length);
@@ -232,10 +233,10 @@ test("AgentRuntime allows manual compaction while a Run waits for input", async 
       phases: { phases, entryPhaseId: "plan" },
       options: { idempotencyKey: "input-compact-agent" },
     });
-    const waiting = await runtime.start(agentId, "hello", { idempotencyKey: "input-compact-run" });
+    const waiting = await runtime.run(agentId, "hello", { idempotencyKey: "input-compact-run" });
     await expect(waiting.wait()).resolves.toMatchObject({ type: "input_required" });
 
-    const compact = await runtime.compactContext(agentId);
+    const compact = await runtime.run(agentId, { phase: "compact" });
     await expect(compact.wait()).resolves.toMatchObject({ type: "completed" });
     expect((await extensionApi.agents.contextStatus(agentId)).coveredThrough).toBeDefined();
     expect((await waiting.snapshot()).state).toBe("input_required");
@@ -275,7 +276,7 @@ test("input_required preserves the current assistant thinking parts", async () =
     const agentId = await simpleAgent(runtime, stream, {
       idempotencyKey: "input-thinking-agent",
     });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "input-thinking-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "input-thinking-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "input_required" });
 
     const assistant = (await runtime.history(agentId)).find((m): m is AssistantMessage => m.role === "assistant");
@@ -310,7 +311,7 @@ test("AgentRuntime routes an over-threshold queued Run through automatic compact
         createdAt: "2026-08-14T00:00:00.000Z",
       }],
     }, { model: { provider: "test", id: "model", contextWindow: 20_000 } });
-    const run = await runtime.start(agentId, "next", { idempotencyKey: "auto-compact-run" });
+    const run = await runtime.run(agentId, "next", { idempotencyKey: "auto-compact-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(calls).toHaveLength(2);
     expect(calls[0]?.some((message) => message.includes("x".repeat(100)))).toBe(true);
@@ -335,7 +336,7 @@ test("AgentRuntime compacts once and retries after a provider context overflow",
   const { runtime, extensionApi } = await initRuntimeWithContextApi({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "overflow-agent" });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "overflow-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "overflow-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(calls).toBe(3);
     expect((await runtime.history(agentId)).filter((m): m is AssistantMessage => m.role === "assistant").map(({ content }) => content)).toEqual(["retried reply"]);
@@ -354,11 +355,11 @@ test("Message revisions stop at the covered context boundary", async () => {
   const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "edit-boundary-agent" });
-    const run = await runtime.start(agentId, "original", { idempotencyKey: "edit-boundary-run" });
+    const run = await runtime.run(agentId, "original", { idempotencyKey: "edit-boundary-run" });
     await run.wait();
     const message = (await runtime.history(agentId)).find(({ role }) => role === "user");
     expect(message).toBeDefined();
-    const compact = await runtime.compactContext(agentId);
+    const compact = await runtime.run(agentId, { phase: "compact" });
     await expect(compact.wait()).resolves.toMatchObject({ type: "completed" });
     await expect(runtime.revise(agentId, {
       messageId: message!.id,
@@ -382,13 +383,13 @@ test("AgentRuntime forwards the user ThinkingLevel on the LLM Request", async ()
   const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "thinking-level-agent" });
-    const run = await runtime.start(agentId, {
+    const run = await runtime.run(agentId, {
       content: "Think carefully",
       thinkingLevel: "high",
     }, { idempotencyKey: "thinking-level-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
 
-    const offRun = await runtime.start(agentId, {
+    const offRun = await runtime.run(agentId, {
       content: "Do not reason",
       thinkingLevel: "off",
     }, { idempotencyKey: "thinking-level-off-run" });
@@ -411,13 +412,13 @@ test("AgentRuntime forwards providerOptions on the LLM Request", async () => {
   const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "provider-options-agent" });
-    const run = await runtime.start(agentId, {
+    const run = await runtime.run(agentId, {
       content: "Run with provider options",
       providerOptions: { mode: "read-only", collab: "work-dir" },
     }, { idempotencyKey: "provider-options-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
 
-    const omittedRun = await runtime.start(agentId, {
+    const omittedRun = await runtime.run(agentId, {
       content: "Run without provider options",
     }, { idempotencyKey: "provider-options-omitted-run" });
     await expect(omittedRun.wait()).resolves.toMatchObject({ type: "completed" });
@@ -445,7 +446,7 @@ test("a failed Definition Snapshot fails the queued Run instead of leaving it st
       stream,
     };
     const agentId = await runtime.createAgent(config, { idempotencyKey: "agent-missing-definition" });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "run-missing-definition" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "run-missing-definition" });
     await expect(run.wait()).resolves.toMatchObject({ type: "failed", failure: { code: "configuration_unavailable" } });
     expect((await run.snapshot()).state).toBe("failed");
   } finally {
@@ -476,7 +477,7 @@ test("AgentRun.observe streams message deltas before the durable boundary", asyn
   const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "agent-live-observe" });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "run-live-observe" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "run-live-observe" });
     const observed: RunEvent[] = [];
     const iterator = run.observe()[Symbol.asyncIterator]();
     const next = async () => {
@@ -590,7 +591,7 @@ test("AgentRun.observe streams ThinkingBlock deltas before the durable boundary"
     const agentId = await simpleAgent(runtime, stream, {
       idempotencyKey: "agent-thinking-observe",
     });
-    const run = await runtime.start(agentId, "hello", {
+    const run = await runtime.run(agentId, "hello", {
       idempotencyKey: "run-thinking-observe",
     });
     const observed: RunEvent[] = [];
@@ -684,7 +685,7 @@ test("AgentRuntime routes Tool execution through durable lifecycle", async () =>
     const agentId = await simpleAgent(runtime, stream, {
       idempotencyKey: "agent-tool-lifecycle",
     }, { tools: [tool] });
-    const run = await runtime.start(agentId, "use lookup", { idempotencyKey: "run-tool-lifecycle" });
+    const run = await runtime.run(agentId, "use lookup", { idempotencyKey: "run-tool-lifecycle" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(modelCalls).toBe(2);
     expect(toolContext?.runId).toBe(run.id);
@@ -745,7 +746,7 @@ test("AgentRuntime streams tool_call_delta events with growing arguments and pas
     const agentId = await simpleAgent(runtime, stream, {
       idempotencyKey: "agent-tool-call-delta",
     }, { tools: [tool] });
-    const run = await runtime.start(agentId, "edit the doc", { idempotencyKey: "run-tool-call-delta" });
+    const run = await runtime.run(agentId, "edit the doc", { idempotencyKey: "run-tool-call-delta" });
 
     const observed: RunEvent[] = [];
     const iterator = run.observe()[Symbol.asyncIterator]();
@@ -818,7 +819,7 @@ test("AgentRuntime streams model_retry events on retryable failure and succeeds 
   const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1, retryDelayMs: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "agent-model-retry-success" });
-    const run = await runtime.start(agentId, "retry please", { idempotencyKey: "run-model-retry-success" });
+    const run = await runtime.run(agentId, "retry please", { idempotencyKey: "run-model-retry-success" });
 
     const observed: RunEvent[] = [];
     const iterator = run.observe()[Symbol.asyncIterator]();
@@ -868,7 +869,7 @@ test("AgentRuntime streams model_retry events up to 10 times then fails when all
   const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1, retryDelayMs: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "agent-model-retry-fail" });
-    const run = await runtime.start(agentId, "fail please", { idempotencyKey: "run-model-retry-fail" });
+    const run = await runtime.run(agentId, "fail please", { idempotencyKey: "run-model-retry-fail" });
 
     const observed: RunEvent[] = [];
     const iterator = run.observe()[Symbol.asyncIterator]();
@@ -933,7 +934,7 @@ test("AgentRuntime spills large custom Tool Results to the Agent archive", async
       tools: [tool],
       options: { idempotencyKey: "large-tool-agent" },
     });
-    const run = await runtime.start(agentId, "use large lookup", { idempotencyKey: "large-tool-run" });
+    const run = await runtime.run(agentId, "use large lookup", { idempotencyKey: "large-tool-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     const toolMessage = (await runtime.history(agentId)).find((message) => message.role === "tool");
     const content = toolMessage && Array.isArray(toolMessage.content)
@@ -989,7 +990,7 @@ test("AgentRuntime does not double-spill tool results that already have a spill 
       tools: [tool],
       options: { idempotencyKey: "pre-spilled-agent" },
     });
-    const run = await runtime.start(agentId, "use pre-spilled lookup", { idempotencyKey: "pre-spilled-run" });
+    const run = await runtime.run(agentId, "use pre-spilled lookup", { idempotencyKey: "pre-spilled-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     const toolMessage = (await runtime.history(agentId)).find((message) => message.role === "tool");
     const content = toolMessage && Array.isArray(toolMessage.content)
@@ -1074,7 +1075,7 @@ test("AgentRuntime atomically commits one assistant Tool-use Message for a multi
   const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "agent-multi-tool" }, { tools });
-    const run = await runtime.start(agentId, "use both", { idempotencyKey: "run-multi-tool" });
+    const run = await runtime.run(agentId, "use both", { idempotencyKey: "run-multi-tool" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(modelCalls).toBe(2);
     expect(executions).toHaveLength(2);
@@ -1142,7 +1143,7 @@ test("AgentRun.observe streams best-effort Tool progress", async () => {
   const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "agent-tool-progress" }, { tools: [tool] });
-    const run = await runtime.start(agentId, "use lookup", { idempotencyKey: "run-tool-progress" });
+    const run = await runtime.run(agentId, "use lookup", { idempotencyKey: "run-tool-progress" });
     const observed: RunEvent[] = [];
     const iterator = run.observe()[Symbol.asyncIterator]();
     const next = async () => {
@@ -1228,7 +1229,7 @@ test("AgentRuntime assembles extension Tools and hooks into a Run", async () => 
   });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "agent-extension-assembly" });
-    const run = await runtime.start(agentId, "use extension", { idempotencyKey: "run-extension-assembly" });
+    const run = await runtime.run(agentId, "use extension", { idempotencyKey: "run-extension-assembly" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(beforeCalls).toBe(1);
     expect(afterCalls).toBe(1);
@@ -1241,7 +1242,7 @@ test("AgentRuntime assembles extension Tools and hooks into a Run", async () => 
 test("AgentRuntime handles are stateless and report missing Runs on first I/O", async () => {
   const runtime = await AgentRuntime.init({ store: new InMemoryStore() });
   try {
-    const handle = runtime.run("missing-run" as RunId);
+    const handle = runtime.getRun("missing-run" as RunId);
     expect(handle.id).toBe("missing-run" as RunId);
     await expect(handle.snapshot()).rejects.toMatchObject({ code: "run_not_found" });
   } finally {
@@ -1285,7 +1286,7 @@ test("AgentRuntime resumes an input-required Run without replaying its original 
       phases: { phases, entryPhaseId: "plan" },
       options: { idempotencyKey: "agent-input" },
     });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "run-input" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "run-input" });
     const first = await run.wait();
     expect(first.type).toBe("input_required");
     if (first.type !== "input_required") return;
@@ -1339,7 +1340,7 @@ test("input-required Phase survives Runtime restart and remains visible at the p
         phases: { phases, entryPhaseId: "task-planning" },
         options: { idempotencyKey: "phase-boundary-agent" },
       });
-      const run = await firstRuntime.start(agentId, "hello", { idempotencyKey: "phase-boundary-run" });
+      const run = await firstRuntime.run(agentId, "hello", { idempotencyKey: "phase-boundary-run" });
       runId = run.id;
       const boundary = await run.wait();
       expect(boundary.type).toBe("input_required");
@@ -1354,7 +1355,7 @@ test("input-required Phase survives Runtime restart and remains visible at the p
     const secondStore = new SqliteStore(filename);
     const secondRuntime = await AgentRuntime.init({ store: secondStore, concurrency: 1 });
     try {
-      const recovered = secondRuntime.run(runId);
+      const recovered = secondRuntime.getRun(runId);
       const snapshot = await recovered.snapshot();
       expect(snapshot.state).toBe("input_required");
       if (snapshot.state !== "input_required") return;
@@ -1395,7 +1396,7 @@ test("Phase callbacks receive the durable Run execution identity", async () => {
       phases: { phases, entryPhaseId: "work" },
       options: { idempotencyKey: "phase-execution-agent" },
     });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "phase-execution-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "phase-execution-run" });
     expect((await run.wait()).type).toBe("completed");
     expect(observed).toMatchObject({ agentId, runId: run.id });
     expect(observed?.executionId).toStartWith("exec_");
@@ -1427,7 +1428,7 @@ test("AgentRuntime retries the same Event before advancing live delivery", async
       },
     });
     await consumer.caughtUp;
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "consumer-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "consumer-run" });
     await run.wait();
     await new Promise((resolve) => setTimeout(resolve, 80));
     consumer.stop();
@@ -1499,7 +1500,7 @@ test("AgentRuntime cancels a Run when committing its failure also fails", async 
   const runtime = await AgentRuntime.init({ store, concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "failed-outcome-agent" });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "failed-outcome-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "failed-outcome-run" });
     const boundary = await Promise.race([
       run.wait(),
       Bun.sleep(2_000).then(() => undefined),
@@ -1530,7 +1531,7 @@ test("AgentRuntime consumer receives Run metadata on terminal durable events", a
     });
     await consumer.caughtUp;
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "metadata-agent" });
-    const run = await runtime.start(agentId, "hello", {
+    const run = await runtime.run(agentId, "hello", {
       idempotencyKey: "metadata-run",
       metadata: { kind: "workflow", invocationId: "invocation-1" },
     });
@@ -1602,7 +1603,7 @@ for (const [storeName, createStore] of [
     const runtime = await AgentRuntime.init({ store, concurrency: 1 });
     try {
       const agentId = await simpleAgent(runtime, stream, { idempotencyKey: `cancel-stale-agent-${storeName}` });
-      const run1 = await runtime.start(agentId, "first prompt", { idempotencyKey: `run-1-${storeName}` });
+      const run1 = await runtime.run(agentId, "first prompt", { idempotencyKey: `run-1-${storeName}` });
       const boundary1 = await run1.wait();
       expect(boundary1.type).toBe("completed");
 
@@ -1615,7 +1616,7 @@ for (const [storeName, createStore] of [
         { type: "text", text: replyText },
       ]);
 
-      const run2 = await runtime.start(agentId, "Hello", { idempotencyKey: `run-2-${storeName}` });
+      const run2 = await runtime.run(agentId, "Hello", { idempotencyKey: `run-2-${storeName}` });
       await run2Started;
       const cancelBoundary = await run2.cancel("Agent run stopped.");
       expect(cancelBoundary.type).toBe("cancelled");
@@ -1697,14 +1698,14 @@ for (const [storeName, createStore] of [
     const runtime = await AgentRuntime.init({ store, concurrency: 1 });
     try {
       const agentId = await simpleAgent(runtime, stream, { idempotencyKey: `cancel-partial-agent-${storeName}` });
-      const run1 = await runtime.start(agentId, "first prompt", { idempotencyKey: `run-1-${storeName}` });
+      const run1 = await runtime.run(agentId, "first prompt", { idempotencyKey: `run-1-${storeName}` });
       await expect(run1.wait()).resolves.toMatchObject({ type: "completed" });
 
       const historyAfterRun1 = await runtime.history(agentId);
       const run1Assistant = historyAfterRun1.find((m): m is AssistantMessage => m.runId === run1.id && m.role === "assistant");
       expect(run1Assistant).toBeDefined();
 
-      const run2 = await runtime.start(agentId, "second prompt", { idempotencyKey: `run-2-${storeName}` });
+      const run2 = await runtime.run(agentId, "second prompt", { idempotencyKey: `run-2-${storeName}` });
       await run2Emitted;
       const cancelBoundary = await run2.cancel("Agent run stopped.");
       expect(cancelBoundary.type).toBe("cancelled");
@@ -1737,7 +1738,7 @@ for (const [storeName, createStore] of [
     const runtime = await AgentRuntime.init({ store, concurrency: 1 });
     try {
       const agentId = await simpleAgent(runtime, stream, { idempotencyKey: `failed-no-output-${storeName}` });
-      const run = await runtime.start(agentId, "hello world", { idempotencyKey: `run-failed-${storeName}` });
+      const run = await runtime.run(agentId, "hello world", { idempotencyKey: `run-failed-${storeName}` });
       const observedPromise = (async () => {
         const events: RunEvent[] = [];
         for await (const event of run.observe()) {
@@ -1825,7 +1826,7 @@ for (const [storeName, createStore] of [
         { idempotencyKey: `tool-fail-${storeName}` },
         { tools: [testTool] },
       );
-      const run = await runtime.start(agentId, "hello input", { idempotencyKey: `run-tool-fail-${storeName}` });
+      const run = await runtime.run(agentId, "hello input", { idempotencyKey: `run-tool-fail-${storeName}` });
       const boundary = await run.wait();
       expect(boundary.type).toBe("failed");
       if (boundary.type !== "failed") throw new Error("expected failed boundary");
@@ -1859,7 +1860,7 @@ for (const [storeName, createStore] of [
     const runtime = await AgentRuntime.init({ store, concurrency: 1 });
     try {
       const agentId = await simpleAgent(runtime, stream, { idempotencyKey: `cancel-withdraw-agent-${storeName}` });
-      const run = await runtime.start(agentId, "keep me on cancel", { idempotencyKey: `run-cancel-${storeName}` });
+      const run = await runtime.run(agentId, "keep me on cancel", { idempotencyKey: `run-cancel-${storeName}` });
       await runStarted;
       const boundary = await run.cancel("Cancelled by user");
       expect(boundary.type).toBe("cancelled");

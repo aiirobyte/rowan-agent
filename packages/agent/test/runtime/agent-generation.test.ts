@@ -57,7 +57,7 @@ test("AgentConfiguration.generation flows into LlmRequest with UserInput overrid
       stream,
     }, { idempotencyKey: "generation-agent" });
 
-    const first = await runtime.start(agentId, {
+    const first = await runtime.run(agentId, {
       content: "Use turn overrides",
       thinkingLevel: "off",
       providerOptions: {
@@ -68,7 +68,7 @@ test("AgentConfiguration.generation flows into LlmRequest with UserInput overrid
     }, { idempotencyKey: "generation-run-override" });
     await expect(first.wait()).resolves.toMatchObject({ type: "completed" });
 
-    const second = await runtime.start(agentId, "Use configuration generation", {
+    const second = await runtime.run(agentId, "Use configuration generation", {
       idempotencyKey: "generation-run-default",
     });
     await expect(second.wait()).resolves.toMatchObject({ type: "completed" });

@@ -39,7 +39,7 @@ test("AgentRuntime.start without phasePayload preserves entry Phase defaults", a
       { phases: new Map([[phase.name, phase]]), entryPhaseId: phase.name },
       { idempotencyKey: "phase-payload-no-start-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "phase-payload-no-start-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "phase-payload-no-start-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(observed).toEqual({ provider: "codex", enabled: true });
   } finally {
@@ -71,7 +71,7 @@ test("AgentRuntime.start sends its phasePayload through the entry Phase input pa
       { phases: new Map([[phase.name, phase]]), entryPhaseId: phase.name },
       { idempotencyKey: "phase-payload-start-agent" },
     );
-    const run = await runtime.start(agentId, "hello", {
+    const run = await runtime.run(agentId, "hello", {
       idempotencyKey: "phase-payload-start-run",
       phasePayload: { provider: "anthropic" },
     });
@@ -112,7 +112,7 @@ test("AgentRuntime.start rejects invalid entry Phase payloads before creating a 
       ["type", { timeout: "fast" }],
       ["unknown-key", { undeclared: true }],
     ] as const) {
-      await expect(runtime.start(agentId, "hello", {
+      await expect(runtime.run(agentId, "hello", {
         idempotencyKey: `phase-payload-invalid-start-${suffix}`,
         phasePayload,
       })).rejects.toThrow("Phase payload does not match the Phase input definition");
@@ -155,7 +155,7 @@ test("entry Phase payload survives a Runtime restart while its Phase is suspende
         { phases: new Map([[phase.name, phase]]), entryPhaseId: phase.name },
         { idempotencyKey: "phase-payload-restart-agent" },
       );
-      const run = await firstRuntime.start(createdAgentId, "hello", {
+      const run = await firstRuntime.run(createdAgentId, "hello", {
         idempotencyKey: "phase-payload-restart-run",
         phasePayload: { provider: "anthropic" },
       });
@@ -169,7 +169,7 @@ test("entry Phase payload survives a Runtime restart while its Phase is suspende
     const secondStore = new SqliteStore(filename);
     const secondRuntime = await AgentRuntime.init({ store: secondStore, configs: configProvider, concurrency: 1 });
     try {
-      const resumed = secondRuntime.run(runId as never);
+      const resumed = secondRuntime.getRun(runId as never);
       const waiting = await resumed.snapshot();
       expect(waiting.state).toBe("input_required");
       expect(waiting.phasePayload).toEqual({ provider: "anthropic", options: { includeTests: true } });
@@ -219,7 +219,7 @@ test("direct run Phases receive their effective input defaults", async () => {
       },
       { idempotencyKey: "phase-payload-direct-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "phase-payload-direct-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "phase-payload-direct-run" });
 
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(observed).toEqual({ provider: "codex", options: { includeTests: true } });
@@ -252,7 +252,7 @@ test("Run metadata phasePayload is not an entry Payload", async () => {
       },
       { idempotencyKey: "phase-payload-host-agent" },
     );
-    const run = await runtime.start(agentId, "hello", {
+    const run = await runtime.run(agentId, "hello", {
       idempotencyKey: "phase-payload-host-run",
       metadata: { phasePayload: { provider: "anthropic" } },
     });
@@ -290,7 +290,7 @@ test("Extension Phases read the same effective payload through the generic API",
       },
       { idempotencyKey: "phase-payload-extension-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "phase-payload-extension-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "phase-payload-extension-run" });
 
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(observed).toEqual({ provider: "codex", options: { includeTests: true } });
@@ -340,7 +340,7 @@ test("a serial Model route prepares the target payload before transition", async
       },
       { idempotencyKey: "phase-payload-serial-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "phase-payload-serial-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "phase-payload-serial-run" });
 
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(targetPayload).toEqual({ provider: "anthropic", options: { includeTests: true } });
@@ -387,7 +387,7 @@ test("a Model Phase receives one prepared payload context message", async () => 
       },
       { idempotencyKey: "phase-payload-model-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "phase-payload-model-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "phase-payload-model-run" });
 
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     const content = (targetRequest?.messages ?? [])
@@ -440,7 +440,7 @@ test("an invalid Model payload does not enter the target Phase", async () => {
       },
       { idempotencyKey: "phase-payload-invalid-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "phase-payload-invalid-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "phase-payload-invalid-run" });
 
     await expect(run.wait()).resolves.toMatchObject({
       type: "input_required",
@@ -486,7 +486,7 @@ test("a new serial route uses target defaults instead of inheriting payload", as
       },
       { idempotencyKey: "phase-payload-fresh-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "phase-payload-fresh-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "phase-payload-fresh-run" });
 
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(targetPayload).toEqual({ value: "target-default" });
@@ -521,7 +521,7 @@ test("continue retains the current invocation payload", async () => {
       },
       { idempotencyKey: "phase-payload-continue-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "phase-payload-continue-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "phase-payload-continue-run" });
 
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(observed).toEqual([{ value: "same" }, { value: "same" }]);
@@ -584,7 +584,7 @@ test("parallel routes prepare each target payload independently", async () => {
       },
       { idempotencyKey: "phase-payload-parallel-agent" },
     );
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "phase-payload-parallel-run" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "phase-payload-parallel-run" });
 
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(observed).toEqual({

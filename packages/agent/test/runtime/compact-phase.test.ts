@@ -58,7 +58,7 @@ test("compact as single entry Phase commits a compaction", async () => {
       });
 
       // Normal run where entryPhaseId is configured as "compact"
-      const run = await runtime.start(agentId, "Please compact the session", {
+      const run = await runtime.run(agentId, "Please compact the session", {
         idempotencyKey: "compact-single-run",
       });
       const boundary = await run.wait();
@@ -138,7 +138,7 @@ test("compact in a 2-entry parallel fan-out commits one compaction with coveredT
       });
 
       // Prior Turn 1: establish pre-Run conversation history
-      const priorRun = await runtime.start(agentId, "Turn 1 prior message", {
+      const priorRun = await runtime.run(agentId, "Turn 1 prior message", {
         idempotencyKey: "prior-turn-run",
       });
       await expect(priorRun.wait()).resolves.toMatchObject({ type: "completed" });
@@ -147,7 +147,7 @@ test("compact in a 2-entry parallel fan-out commits one compaction with coveredT
       spy.reset();
 
       // Turn 2: 2-entry parallel fan-out with compact and worker-b
-      const fanoutRun = await runtime.start(agentId, "Turn 2 fanout request", {
+      const fanoutRun = await runtime.run(agentId, "Turn 2 fanout request", {
         idempotencyKey: "fanout-compact-run",
         entryPhases: [
           { phase: "compact" },
@@ -218,7 +218,7 @@ test("control compact Run still commits exactly once", async () => {
       });
 
       // Establish conversation history
-      const initialRun = await runtime.start(agentId, "Hello agent", {
+      const initialRun = await runtime.run(agentId, "Hello agent", {
         idempotencyKey: "initial-run",
       });
       await expect(initialRun.wait()).resolves.toMatchObject({ type: "completed" });
@@ -228,7 +228,8 @@ test("control compact Run still commits exactly once", async () => {
       spy.reset();
 
       // Run control compact Run
-      const compactRun = await runtime.compactContext(agentId, {
+      const compactRun = await runtime.run(agentId, {
+        phase: "compact",
         input: "/compact Focus on key decisions",
         idempotencyKey: "manual-control-compact",
       });
@@ -309,7 +310,7 @@ test("compact in parallel fan-out on SqliteStore commits one compaction with pre
       });
 
       // Prior message
-      const priorRun = await runtime.start(agentId, "Prior sqlite turn", {
+      const priorRun = await runtime.run(agentId, "Prior sqlite turn", {
         idempotencyKey: "sqlite-prior-run",
       });
       await expect(priorRun.wait()).resolves.toMatchObject({ type: "completed" });
@@ -318,7 +319,7 @@ test("compact in parallel fan-out on SqliteStore commits one compaction with pre
       spy.reset();
 
       // Parallel fan-out with compact
-      const fanout = await runtime.start(agentId, "Sqlite fanout turn", {
+      const fanout = await runtime.run(agentId, "Sqlite fanout turn", {
         idempotencyKey: "sqlite-fanout-run",
         entryPhases: [
           { phase: "compact" },
@@ -387,7 +388,7 @@ test("compact as route target mid-Run commits a compaction", async () => {
         options: { idempotencyKey: "compact-route-agent" },
       });
 
-      const run = await runtime.start(agentId, "Trigger compaction via route", {
+      const run = await runtime.run(agentId, "Trigger compaction via route", {
         idempotencyKey: "route-compact-run",
       });
       await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
@@ -447,13 +448,14 @@ test("compact over a conversation whose last user message asks for work produces
 
       // Turn 1: User message asking for work
       const workMessage = "Please write a script in bash, create server.js, and delete old temp files.";
-      const run1 = await runtime.start(agentId, workMessage, {
+      const run1 = await runtime.run(agentId, workMessage, {
         idempotencyKey: "run-work-turn-1",
       });
       await expect(run1.wait()).resolves.toMatchObject({ type: "completed" });
 
       // Turn 2: Run compaction with additional instructions
-      const compactRun = await runtime.compactContext(agentId, {
+      const compactRun = await runtime.run(agentId, {
+        phase: "compact",
         input: "/compact Focus on architecture decisions and unfinished tasks.",
         idempotencyKey: "run-compact-turn-2",
       });
@@ -596,13 +598,14 @@ test("a bash call from compact goes through the hook path and a denying hook tur
       });
 
       // Prior run
-      const run1 = await runtime.start(agentId, "Please run bash command to delete files", {
+      const run1 = await runtime.run(agentId, "Please run bash command to delete files", {
         idempotencyKey: "prior-bash-run",
       });
       await expect(run1.wait()).resolves.toMatchObject({ type: "completed" });
 
       // Compaction run
-      const compactRun = await runtime.compactContext(agentId, {
+      const compactRun = await runtime.run(agentId, {
+        phase: "compact",
         idempotencyKey: "compact-bash-guard-run",
       });
       await expect(compactRun.wait()).resolves.toMatchObject({ type: "completed" });

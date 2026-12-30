@@ -1,7 +1,6 @@
 import type { ScopeRef } from "@rowan-agent/models";
 import type { AgentId, ConfigToken, ContextConfiguration, JsonObject, JsonValue, Message, MessageId, RunId, UserContent } from "../runtime-events";
 import { createId, deferred, type Deferred } from "../utils";
-import { COMPACT_PHASE_ID } from "../harness/phases/core-phases";
 import { preparePhasePayload } from "../harness/phases/input";
 import { RunInteractionCancelledError, type RunInteractionRequest } from "../harness/phases/interactions";
 import { InMemoryExtensionHost } from "../extensions/host";
@@ -17,9 +16,11 @@ import type {
   AgentSummary,
   ConfigProvider,
   ContextStatus,
+  ControlPhaseRunOptions,
   DurableConsumer,
   DurableRunEvent,
-  EntryPhaseSpec,
+  DurableRunOptions,
+  EphemeralRunOptions,
   EventCursor,
   ExecutionToken,
   HistorySeed,
@@ -28,8 +29,6 @@ import type {
   Page,
   RunBoundary,
   RunEvent,
-  RunOnceOptions,
-  RunOnceResult,
   RunRecord,
   RunSnapshot,
   RunState,
@@ -54,16 +53,17 @@ import { pageAgents, pageRuns } from "./read-models";
 import type { LoadResult, ResourceLoadInput, ResourceUnloadInput } from "./resource-registry";
 import {
   abortError,
+  computeRunUsage,
   controlRunPhase,
   executeDurableRun,
   isCompactControlRun,
   isYieldingControlPhaseRun,
   normalizePhaseRegistry,
   resolveContextWindowForConfig,
-  runOnceExecution,
+  startEphemeralRun,
   type ActiveExecution,
   type DurableRunExecutorHost,
-  type RunOnceHost,
+  type EphemeralRunHost,
 } from "./run-executor";
 import { startSessionFilesConsumer } from "./session-files";
 import { TransientRunEventHub } from "./transient-run-events";
@@ -94,6 +94,7 @@ type ConsumerSubscription = {
 
 type DurableRunDelegate = Readonly<{
   snapshot(runId: RunId): Promise<RunSnapshot>;
+  messages(runId: RunId): Promise<readonly Message[]>;
   observe(runId: RunId, options?: { after?: EventCursor; signal?: AbortSignal }): AsyncIterable<RunEvent>;
   wait(runId: RunId, options?: { signal?: AbortSignal }): Promise<RunBoundary>;
   respondInteraction(runId: RunId, input: {
@@ -125,8 +126,9 @@ export class AgentRuntime implements AgentRuntimeContract {
   private readonly delegation: DelegationCoordinator;
   private readonly tools: DurableToolExecutor;
   private readonly ephemeralControllers = new Set<AbortController>();
+  private readonly ephemeralTasks = new Set<Promise<void>>();
   private readonly preparationControllers = new Map<RunId, AbortController>();
-  private readonly runOnceHost: RunOnceHost;
+  private readonly ephemeralHost: EphemeralRunHost;
   private readonly durableExecutorHost: DurableRunExecutorHost;
   private heartbeat?: ReturnType<typeof setInterval>;
   private pumping = false;
@@ -159,7 +161,7 @@ export class AgentRuntime implements AgentRuntimeContract {
       commands: this.commands,
       assertOpen: () => this.assertOpen(),
       requireAgent: (agentId) => this.requireAgent(agentId),
-      start: (agentId, input, startOptions) => this.start(agentId, input, startOptions),
+      start: (agentId, input, startOptions) => this.startDurableRun(agentId, input, startOptions),
       hasConsumer: (consumerId) => this.consumers.has(consumerId),
       consume: (input) => this.consume(input),
     });
@@ -170,7 +172,7 @@ export class AgentRuntime implements AgentRuntimeContract {
       isClosed: () => this.closed,
       archiveDirFor: (agentId) => this.archiveDirFor(agentId),
     });
-    this.runOnceHost = {
+    this.ephemeralHost = {
       resources: this.resources,
       ...(options.resolveModelStream === undefined ? {} : { resolveModelStream: options.resolveModelStream }),
       assertOpen: () => this.assertOpen(),
@@ -179,6 +181,12 @@ export class AgentRuntime implements AgentRuntimeContract {
         this.ephemeralControllers.add(controller);
         return () => {
           this.ephemeralControllers.delete(controller);
+        };
+      },
+      registerTask: (task) => {
+        this.ephemeralTasks.add(task);
+        return () => {
+          this.ephemeralTasks.delete(task);
         };
       },
     };
@@ -212,7 +220,7 @@ export class AgentRuntime implements AgentRuntimeContract {
       liveInteract: (runId, request, signal, execution, expectedRevision, onRevision) =>
         this.liveInteract(runId, request, signal, execution, expectedRevision, onRevision),
       delegate: (parentAgentId, delegateOptions) => this.delegation.delegate(parentAgentId, delegateOptions),
-      start: (agentId, input, startOptions) => this.start(agentId, input, startOptions),
+      start: (agentId, input, startOptions) => this.startDurableRun(agentId, input, startOptions),
       pump: () => this.pump(),
       failQueued: (run, message) => this.failQueued(run, message),
       tools: this.tools,
@@ -241,7 +249,7 @@ export class AgentRuntime implements AgentRuntimeContract {
         contextStatus: (agentId, contextOptions) => runtime.contextStatus(agentId, contextOptions),
         listRuns: (input) => runtime.listRuns(input),
         snapshot: (runId) => runtime.snapshot(runId),
-        runPhase: (agentId, phaseOptions) => runtime.runPhase(agentId, phaseOptions),
+        runPhase: (agentId, phaseOptions) => runtime.run(agentId, phaseOptions),
         consume: (input) => runtime.consume(input),
       };
       runtime.resources.extensionRunner.setRuntime(extensionAgentsRuntimeDelegate);
@@ -348,16 +356,9 @@ export class AgentRuntime implements AgentRuntimeContract {
     return this.owned.contextStatus(agentId, contextWindow);
   }
 
-  async runPhase(
+  private async startControlPhaseRun(
     agentId: AgentId,
-    options: {
-      phase: string;
-      payload?: JsonValue;
-      input?: UserInput;
-      yieldToInput?: boolean;
-      idempotencyKey?: string;
-      metadata?: JsonObject;
-    },
+    options: ControlPhaseRunOptions,
   ): Promise<AgentRun> {
     this.assertOpen();
     if (options.metadata !== undefined) {
@@ -400,26 +401,10 @@ export class AgentRuntime implements AgentRuntimeContract {
     return this.createRunHandle(run.id);
   }
 
-  async compactContext(agentId: AgentId, options: { input?: UserInput; instructions?: string; idempotencyKey?: string } = {}): Promise<AgentRun> {
-    return this.runPhase(agentId, {
-      phase: COMPACT_PHASE_ID,
-      ...(options.instructions !== undefined ? { payload: { instructions: options.instructions } } : {}),
-      ...(options.input !== undefined ? { input: options.input } : {}),
-      ...(options.idempotencyKey !== undefined ? { idempotencyKey: options.idempotencyKey } : {}),
-    });
-  }
-
-  async start(
+  private async startDurableRun(
     agentId: AgentId,
     input: UserInput,
-    options: {
-      idempotencyKey: string;
-      metadata?: JsonObject;
-      scope?: ScopeRef;
-      cwd?: string;
-      phasePayload?: JsonValue;
-      entryPhases?: ReadonlyArray<EntryPhaseSpec>;
-    },
+    options: DurableRunOptions,
   ): Promise<AgentRun> {
     this.assertOpen();
     assertStartOptions(options);
@@ -517,13 +502,40 @@ export class AgentRuntime implements AgentRuntimeContract {
     return this.createRunHandle(run.id);
   }
 
-  run(runId: RunId): AgentRun {
+  run(agentId: AgentId, input: UserInput, options: DurableRunOptions): Promise<AgentRun>;
+  run(agentId: AgentId, options: ControlPhaseRunOptions): Promise<AgentRun>;
+  run(config: AgentConfiguration | ConfigurationSnapshot, input: UserInput, options?: EphemeralRunOptions): Promise<AgentRun>;
+  run(
+    first: AgentId | AgentConfiguration | ConfigurationSnapshot,
+    second: UserInput | ControlPhaseRunOptions,
+    third?: DurableRunOptions | EphemeralRunOptions,
+  ): Promise<AgentRun> {
+    if (typeof first === "string") {
+      if (third !== undefined) {
+        return this.startDurableRun(first, second as UserInput, third as DurableRunOptions);
+      }
+      if (
+        second === null
+        || typeof second !== "object"
+        || Array.isArray(second)
+        || typeof (second as { phase?: unknown }).phase !== "string"
+        || (second as { phase: string }).phase.trim().length === 0
+      ) {
+        throw new TypeError("Control phase run requires an options object with a non-empty string phase");
+      }
+      return this.startControlPhaseRun(first, second as ControlPhaseRunOptions);
+    }
+    return startEphemeralRun(this.ephemeralHost, first, second as UserInput, third as EphemeralRunOptions | undefined);
+  }
+
+  getRun(runId: RunId): AgentRun {
     return this.createRunHandle(runId);
   }
 
   private createRunHandle(runId: RunId): AgentRun {
     const delegate: DurableRunDelegate = {
       snapshot: (id) => this.snapshot(id),
+      messages: (id) => this.messages(id),
       observe: (id, options) => this.observe(id, options),
       wait: (id, options) => this.wait(id, options),
       respondInteraction: (id, input) => this.respondInteraction(id, input),
@@ -581,6 +593,9 @@ export class AgentRuntime implements AgentRuntimeContract {
       controller.abort(new RuntimeError("runtime_closed", null));
     }
     this.ephemeralControllers.clear();
+    if (this.ephemeralTasks.size > 0) {
+      await Promise.allSettled([...this.ephemeralTasks]);
+    }
     for (const controller of this.preparationControllers.values()) {
       controller.abort(new RuntimeError("runtime_closed", null));
     }
@@ -599,6 +614,11 @@ export class AgentRuntime implements AgentRuntimeContract {
   private async snapshot(runId: RunId): Promise<RunSnapshot> {
     this.assertOpen();
     return this.owned.snapshotRun(runId);
+  }
+
+  private async messages(runId: RunId): Promise<readonly Message[]> {
+    this.assertOpen();
+    return this.owned.runMessages(runId);
   }
 
   async history(agentId: AgentId): Promise<readonly Message[]> {
@@ -853,21 +873,28 @@ export class AgentRuntime implements AgentRuntimeContract {
     }
   }
 
+  private async boundaryForSnapshot(snapshot: RunSnapshot): Promise<RunBoundary> {
+    if (snapshot.state === "completed") {
+      const usage = computeRunUsage(await this.owned.runMessages(snapshot.runId));
+      return {
+        type: "completed",
+        outcome: snapshot.outcome,
+        ...(snapshot.output ? { output: snapshot.output } : {}),
+        ...(usage ? { usage } : {}),
+      };
+    }
+    return boundaryFromSnapshot(snapshot);
+  }
+
   private async wait(runId: RunId, options: { signal?: AbortSignal } = {}): Promise<RunBoundary> {
     while (true) {
       if (options.signal?.aborted) throw abortError();
       const snapshot = await this.snapshot(runId);
-      if (["input_required", "completed", "failed", "cancelled"].includes(snapshot.state)) return boundaryFromSnapshot(snapshot);
+      if (["input_required", "completed", "failed", "cancelled"].includes(snapshot.state)) {
+        return this.boundaryForSnapshot(snapshot);
+      }
       await delay(DEFAULT_POLL_MS);
     }
-  }
-
-  async runOnce(
-    config: AgentConfiguration | ConfigurationSnapshot,
-    input: UserInput,
-    options: RunOnceOptions = {},
-  ): Promise<RunOnceResult> {
-    return runOnceExecution(this.runOnceHost, config, input, options);
   }
 
   private assertOpen(): void {
@@ -940,6 +967,7 @@ export class AgentRuntime implements AgentRuntimeContract {
 class DurableRun implements AgentRun {
   constructor(private readonly runtime: DurableRunDelegate, readonly id: RunId) {}
   snapshot(): Promise<RunSnapshot> { return this.runtime.snapshot(this.id); }
+  messages(): Promise<readonly Message[]> { return this.runtime.messages(this.id); }
   observe(options?: { after?: EventCursor; signal?: AbortSignal }): AsyncIterable<RunEvent> { return this.runtime.observe(this.id, options); }
   wait(options?: { signal?: AbortSignal }): Promise<RunBoundary> { return this.runtime.wait(this.id, options); }
   respondInteraction(input: { interactionId: string; input?: JsonValue; cancel?: boolean; metadata?: JsonObject }): Promise<void> { return this.runtime.respondInteraction(this.id, input); }

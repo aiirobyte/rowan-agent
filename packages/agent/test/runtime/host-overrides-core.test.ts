@@ -110,7 +110,7 @@ test("Extension-registered Tool named edit directly replaces Core edit and leave
       options: { idempotencyKey: "ext-edit-override-agent" },
     });
 
-    const run = await runtime.start(agentId, "edit the file", {
+    const run = await runtime.run(agentId, "edit the file", {
       idempotencyKey: "ext-edit-override-run",
     });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
@@ -215,7 +215,7 @@ test("Host-resource Tool named edit directly replaces Core edit and leaves file 
       options: { idempotencyKey: "host-edit-override-agent" },
     });
 
-    const run = await runtime.start(agentId, "edit the file", {
+    const run = await runtime.run(agentId, "edit the file", {
       idempotencyKey: "host-edit-override-run",
     });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
@@ -298,7 +298,7 @@ test("The replacing Core Tool is available even when Agent Definition declares a
       options: { idempotencyKey: "replacing-tool-selection-agent" },
     });
 
-    const run = await runtime.start(agentId, "check tools", {
+    const run = await runtime.run(agentId, "check tools", {
       idempotencyKey: "replacing-tool-selection-run",
     });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
@@ -353,7 +353,7 @@ test("A host Phase named stop replaces the built-in stop Phase instead of throwi
       options: { idempotencyKey: "host-stop-phase-agent" },
     });
 
-    const run = await runtime.start(agentId, "do work and stop", {
+    const run = await runtime.run(agentId, "do work and stop", {
       idempotencyKey: "host-stop-phase-run",
     });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
@@ -408,7 +408,7 @@ test("A host Phase named default replaces the built-in default Phase instead of 
       options: { idempotencyKey: "host-default-phase-agent" },
     });
 
-    const run = await runtime.start(agentId, "start run", {
+    const run = await runtime.run(agentId, "start run", {
       idempotencyKey: "host-default-phase-run",
     });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
@@ -504,7 +504,7 @@ test("When a host replaces read, the compact Phase's summarizer is offered and e
       options: { idempotencyKey: "compact-host-read-agent" },
     });
 
-    const run = await runtime.start(agentId, "Please compact history", {
+    const run = await runtime.run(agentId, "Please compact history", {
       idempotencyKey: "compact-host-read-run",
     });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
@@ -578,7 +578,7 @@ test("Regression: with no host replacement, system prompt contains built-in Core
       options: { idempotencyKey: "regression-prompt-snippets-agent" },
     });
 
-    const run = await runtime.start(agentId, "hello", {
+    const run = await runtime.run(agentId, "hello", {
       idempotencyKey: "regression-prompt-snippets-run",
     });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });

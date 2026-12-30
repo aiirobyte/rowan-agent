@@ -128,7 +128,7 @@ test("config get scoped to own id and changed fires on scope change", async () =
 
   try {
     const agentId = await simpleAgent(runtime, createSimpleStream());
-    const run = await runtime.start(agentId, "test", { idempotencyKey: "run-config-1" });
+    const run = await runtime.run(agentId, "test", { idempotencyKey: "run-config-1" });
     await run.wait();
 
     // Verify alpha extension gets its layered config
@@ -206,7 +206,7 @@ test("run state is isolated per extension and dropped after run end", async () =
 
   try {
     const agentId = await simpleAgent(runtime, createSimpleStream());
-    const run = await runtime.start(agentId, "test", { idempotencyKey: "run-state-1" });
+    const run = await runtime.run(agentId, "test", { idempotencyKey: "run-state-1" });
     await run.wait();
 
     // ext2 must not see ext1's run state
@@ -269,7 +269,7 @@ test("agent state persists through the host and is private per extension", async
     const agentId = await simpleAgent(runtime, createSimpleStream());
 
     // Run 1: ext-x sets counter to 100, ext-y cannot see it
-    const run1 = await runtime.start(agentId, "run-1", { idempotencyKey: "run-agent-state-1" });
+    const run1 = await runtime.run(agentId, "run-1", { idempotencyKey: "run-agent-state-1" });
     await run1.wait();
 
     expect(extYSeenCounter).toBeUndefined();
@@ -277,7 +277,7 @@ test("agent state persists through the host and is private per extension", async
     expect(host.getAgentState("ext-y", agentId, "counter")).toBeUndefined();
 
     // Run 2: ext-x reads counter 100, updates to 150
-    const run2 = await runtime.start(agentId, "run-2", { idempotencyKey: "run-agent-state-2" });
+    const run2 = await runtime.run(agentId, "run-2", { idempotencyKey: "run-agent-state-2" });
     await run2.wait();
 
     expect(extXSeenCounterRun2).toBe(100);
@@ -388,7 +388,7 @@ test("run_start and run_end fire with specified payloads", async () => {
 
   try {
     const agentId = await simpleAgent(runtime, createSimpleStream());
-    const run = await runtime.start(agentId, "test prompt", {
+    const run = await runtime.run(agentId, "test prompt", {
       idempotencyKey: "run-lifecycle-1",
       metadata: { teamId: "t-1", projectId: "p-1", label: "experiment" },
     });
@@ -433,7 +433,7 @@ test("run_end fires on cancelled run", async () => {
 
   try {
     const agentId = await simpleAgent(runtime, createSimpleStream());
-    const run = await runtime.start(agentId, "test prompt", { idempotencyKey: "run-cancel-1" });
+    const run = await runtime.run(agentId, "test prompt", { idempotencyKey: "run-cancel-1" });
     await run.cancel("test cancellation");
 
     expect(endPayload).toBeDefined();
@@ -489,7 +489,7 @@ test("tool-call events carry scope and turn", async () => {
       { kind: "team", id: "team-alpha" },
       { kind: "project", id: "proj-beta" },
     ];
-    const run = await runtime.start(agentId, "run input", {
+    const run = await runtime.run(agentId, "run input", {
       idempotencyKey: "run-tool-scope-1",
       scope: testScope,
     });
@@ -534,7 +534,7 @@ test("default in-memory host works when host is omitted", async () => {
     expect(runtime.host).toBeInstanceOf(InMemoryExtensionHost);
 
     const agentId = await simpleAgent(runtime, createSimpleStream());
-    const run = await runtime.start(agentId, "test", { idempotencyKey: "run-default-host-1" });
+    const run = await runtime.run(agentId, "test", { idempotencyKey: "run-default-host-1" });
     await run.wait();
 
     expect(extSeenHostConfig).toBeNull();
@@ -582,7 +582,7 @@ test("throwing extension in run_start and run_end does not stop the run", async 
   try {
     const stream = createToolStream("resilient_tool");
     const agentId = await simpleAgent(runtime, stream);
-    const run = await runtime.start(agentId, "test", { idempotencyKey: "run-throwing-1" });
+    const run = await runtime.run(agentId, "test", { idempotencyKey: "run-throwing-1" });
     const result = await run.wait();
 
     expect(result.type).toBe("completed");
@@ -626,7 +626,7 @@ test("a before_tool_call handler that throws → the tool is not executed", asyn
   try {
     const stream = createToolStream("guarded_tool");
     const agentId = await simpleAgent(runtime, stream);
-    const run = await runtime.start(agentId, "test", { idempotencyKey: "run-gate-throw-1" });
+    const run = await runtime.run(agentId, "test", { idempotencyKey: "run-gate-throw-1" });
     const result = await run.wait();
 
     expect(result.type).toBe("completed");
@@ -697,7 +697,7 @@ test("a before_tool_call handler that throws blocks a multi-tool batch", async (
 
   try {
     const agentId = await simpleAgent(runtime, stream);
-    const run = await runtime.start(agentId, "test", { idempotencyKey: "run-gate-throw-batch" });
+    const run = await runtime.run(agentId, "test", { idempotencyKey: "run-gate-throw-batch" });
     const result = await run.wait();
 
     expect(result.type).toBe("completed");

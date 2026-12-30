@@ -23,7 +23,7 @@ export type ResolvedSnapshotStream = Readonly<{
   stream: StreamFn;
 }>;
 
-/** Resolve the exact model stream used by both durable Runs and ephemeral runOnce calls. */
+/** Resolve the exact model stream used by both durable and ephemeral Runs. */
 export async function resolveSnapshotStream(
   snapshot: Pick<ConfigurationSnapshot, "model" | "stream">,
 ): Promise<ResolvedSnapshotStream> {

@@ -36,31 +36,31 @@ test("AgentRuntime.start validates entryPhases arguments", async () => {
     );
 
     // Mutually exclusive with phasePayload
-    await expect(runtime.start(agentId, "hello", {
+    await expect(runtime.run(agentId, "hello", {
       idempotencyKey: "v1",
       phasePayload: { a: 1 },
       entryPhases: [{ phase: "entry" }],
     })).rejects.toThrow(TypeError);
 
     // Empty array
-    await expect(runtime.start(agentId, "hello", {
+    await expect(runtime.run(agentId, "hello", {
       idempotencyKey: "v2",
       entryPhases: [],
     })).rejects.toThrow(TypeError);
 
     // Blank phase name
-    await expect(runtime.start(agentId, "hello", {
+    await expect(runtime.run(agentId, "hello", {
       idempotencyKey: "v3",
       entryPhases: [{ phase: "" }],
     })).rejects.toThrow(TypeError);
 
-    await expect(runtime.start(agentId, "hello", {
+    await expect(runtime.run(agentId, "hello", {
       idempotencyKey: "v4",
       entryPhases: [{ phase: "   " }],
     })).rejects.toThrow(TypeError);
 
     // Non-JSON payload
-    await expect(runtime.start(agentId, "hello", {
+    await expect(runtime.run(agentId, "hello", {
       idempotencyKey: "v5",
       entryPhases: [{ phase: "entry", payload: (() => {}) as any }],
     })).rejects.toThrow(TypeError);
@@ -148,7 +148,7 @@ test("two entry phases run concurrently and join to entry phase with both output
       { idempotencyKey: "entry-fanout-2-agent" },
     );
 
-    const run = await runtime.start(agentId, "do parallel tasks", {
+    const run = await runtime.run(agentId, "do parallel tasks", {
       idempotencyKey: "entry-fanout-2-run",
       entryPhases: [
         { phase: "worker-a", payload: { custom: "custom-a" } },
@@ -226,7 +226,7 @@ test("exactly 1 entry behaves identically to entryPhaseId = that phase + phasePa
       { idempotencyKey: "entry-fanout-1-agent" },
     );
 
-    const run = await runtime.start(agentId, "run direct target", {
+    const run = await runtime.run(agentId, "run direct target", {
       idempotencyKey: "entry-fanout-1-run",
       entryPhases: [
         { phase: "direct-target", payload: { mode: "explicit-mode" } },
@@ -262,7 +262,7 @@ test("unknown phase names fail the Run clearly", async () => {
     );
 
     // 1 unknown entry
-    const runSingle = await runtime.start(agentId, "single unknown", {
+    const runSingle = await runtime.run(agentId, "single unknown", {
       idempotencyKey: "unknown-run-single",
       entryPhases: [{ phase: "mystery" }],
     });
@@ -273,7 +273,7 @@ test("unknown phase names fail the Run clearly", async () => {
     }
 
     // 2 entries with one unknown
-    const runMulti = await runtime.start(agentId, "multi unknown", {
+    const runMulti = await runtime.run(agentId, "multi unknown", {
       idempotencyKey: "unknown-run-multi",
       entryPhases: [{ phase: "known" }, { phase: "mystery2" }],
     });
@@ -353,7 +353,7 @@ test("resume after suspension mid-run does not re-dispatch completed parallel en
         { idempotencyKey: "resume-fanout-agent" },
       );
 
-      const run = await runtime1.start(agentId, "start and suspend", {
+      const run = await runtime1.run(agentId, "start and suspend", {
         idempotencyKey: "resume-fanout-run",
         entryPhases: [{ phase: "worker-a" }, { phase: "worker-b" }],
       });
@@ -370,7 +370,7 @@ test("resume after suspension mid-run does not re-dispatch completed parallel en
     // Now resume the run
     const runtime2 = await AgentRuntime.init({ store, concurrency: 2 });
     try {
-      const resumed = runtime2.run(runId as never);
+      const resumed = runtime2.getRun(runId as never);
       const snapshot = await resumed.snapshot();
       expect(snapshot.state).toBe("input_required");
 
@@ -430,7 +430,7 @@ test("model-backed parallel entry phases commit their replies and keep them out 
       { idempotencyKey: "entry-fanout-model-agent" },
     );
 
-    const run = await runtime.start(agentId, "fan out", {
+    const run = await runtime.run(agentId, "fan out", {
       idempotencyKey: "entry-fanout-model-run",
       entryPhases: [{ phase: "worker-a" }, { phase: "worker-b" }],
     });
@@ -453,7 +453,7 @@ test("model-backed parallel entry phases commit their replies and keep them out 
     expect(assistants.at(-1)).toEqual({ text: "joined summary", phase: "join-phase", parallel: false });
 
     requests.length = 0;
-    const next = await runtime.start(agentId, "and then?", { idempotencyKey: "entry-fanout-model-next" });
+    const next = await runtime.run(agentId, "and then?", { idempotencyKey: "entry-fanout-model-next" });
     expect((await next.wait()).type).toBe("completed");
     expect(requests).toHaveLength(1);
     expect(requests[0]).toContain("joined summary");

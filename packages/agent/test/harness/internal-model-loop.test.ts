@@ -183,12 +183,12 @@ test("compaction keeps the conversation context while marking its provider call 
       phases: { phases: new Map(), entryPhaseId: "default" },
       options: { idempotencyKey: "internal-loop-prefix-agent" },
     });
-    await (await runtime.start(agentId, "First request", { idempotencyKey: "turn-1" })).wait();
+    await (await runtime.run(agentId, "First request", { idempotencyKey: "turn-1" })).wait();
     const history = await runtime.history(agentId);
-    await (await runtime.start(agentId, "Second request", { idempotencyKey: "turn-2" })).wait();
+    await (await runtime.run(agentId, "Second request", { idempotencyKey: "turn-2" })).wait();
     const ordinaryContext = contexts.at(-1)!;
     const conversation = requests.at(-1)!;
-    await (await runtime.compactContext(agentId, { idempotencyKey: "compact" })).wait();
+    await (await runtime.run(agentId, { phase: "compact", idempotencyKey: "compact" })).wait();
     const internalContext = contexts.at(-1)!;
     const internal = requests.at(-1)!;
 

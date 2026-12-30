@@ -217,7 +217,7 @@ test("a configuration change made while a Turn streams leaves that Turn alone", 
       stream: streamA,
       tools: [tool("probe")],
     });
-    const first = await runtime.start(agentId, "first", { idempotencyKey: "first-run" });
+    const first = await runtime.run(agentId, "first", { idempotencyKey: "first-run" });
     for (let index = 0; index < 400 && requestsA.length === 0; index += 1) await Bun.sleep(5);
     if (requestsA.length === 0) throw new Error(JSON.stringify(await first.snapshot()));
 
@@ -238,7 +238,7 @@ test("a configuration change made while a Turn streams leaves that Turn alone", 
     expect(toolNames(requestsA[1]!)).not.toContain("added");
     expect(requestsB).toHaveLength(0);
 
-    const second = await runtime.start(agentId, "second", { idempotencyKey: "second-run" });
+    const second = await runtime.run(agentId, "second", { idempotencyKey: "second-run" });
     await expect(second.wait()).resolves.toMatchObject({ type: "completed" });
     expect(requestsB).toHaveLength(1);
     expect(requestsB[0]?.model.id).toBe("model-b");
@@ -265,7 +265,7 @@ test("a lossy stored prefix snapshot does not fail a new Turn", async () => {
       stream,
       tools: [tool("base")],
     });
-    await expect((await runtime.start(agentId, "first", { idempotencyKey: "lossy-r1" })).wait())
+    await expect((await runtime.run(agentId, "first", { idempotencyKey: "lossy-r1" })).wait())
       .resolves.toMatchObject({ type: "completed" });
     const firstUser = (await runtime.history(agentId)).find((message) =>
       message.role === "user" && message.content === "first");
@@ -274,7 +274,7 @@ test("a lossy stored prefix snapshot does not fail a new Turn", async () => {
     configs.markLossy(token);
 
     await runtime.load({ kind: "tool", sourceId: TEST_SOURCE, values: [tool("base"), tool("added")] });
-    await expect((await runtime.start(agentId, "second", { idempotencyKey: "lossy-r2" })).wait())
+    await expect((await runtime.run(agentId, "second", { idempotencyKey: "lossy-r2" })).wait())
       .resolves.toMatchObject({ type: "completed" });
 
     expect(requests).toHaveLength(2);
@@ -322,13 +322,13 @@ test("a resource change keeps the prefix bytes and removed Tools wait for compac
       stream,
       tools: [tool("x")],
     });
-    const first = await runtime.start(agentId, "first", { idempotencyKey: "r1" });
+    const first = await runtime.run(agentId, "first", { idempotencyKey: "r1" });
     await expect(first.wait()).resolves.toMatchObject({ type: "completed" });
     const r1 = requests[0]!;
 
     await runtime.load({ kind: "tool", sourceId: TEST_SOURCE, values: [] });
     await runtime.load({ kind: "skill", sourceId: TEST_SOURCE, values: [skill("s", "Skill S is available.")] });
-    const second = await runtime.start(agentId, "second", { idempotencyKey: "r2" });
+    const second = await runtime.run(agentId, "second", { idempotencyKey: "r2" });
     await expect(second.wait()).resolves.toMatchObject({ type: "completed" });
     const r2 = requests[1]!;
 
@@ -350,8 +350,8 @@ test("a resource change keeps the prefix bytes and removed Tools wait for compac
       expect(removedResult.content[0]?.result).toMatchObject({ error: 'Tool "x" was removed.' });
     }
 
-    await expect((await runtime.compactContext(agentId)).wait()).resolves.toMatchObject({ type: "completed" });
-    const third = await runtime.start(agentId, "third", { idempotencyKey: "r3" });
+    await expect((await runtime.run(agentId, { phase: "compact" })).wait()).resolves.toMatchObject({ type: "completed" });
+    const third = await runtime.run(agentId, "third", { idempotencyKey: "r3" });
     await expect(third.wait()).resolves.toMatchObject({ type: "completed" });
     const r3 = requests.at(-1)!;
     expect(r3.system).toContain("Skill S is available.");
@@ -379,8 +379,8 @@ test("nothing is added when nothing changed", async () => {
   const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const { agentId, config } = await createAgent(runtime, { identity: "no-change", stream });
-    await expect((await runtime.start(agentId, "one", { idempotencyKey: "one" })).wait()).resolves.toMatchObject({ type: "completed" });
-    await expect((await runtime.start(agentId, "two", { idempotencyKey: "two" })).wait()).resolves.toMatchObject({ type: "completed" });
+    await expect((await runtime.run(agentId, "one", { idempotencyKey: "one" })).wait()).resolves.toMatchObject({ type: "completed" });
+    await expect((await runtime.run(agentId, "two", { idempotencyKey: "two" })).wait()).resolves.toMatchObject({ type: "completed" });
 
     expect(requests[1]?.system).toBe(requests[0]?.system);
     expect(requests.every((request) => request.messages.every((message) => !textOf(message.content).includes(NOTICE_START)))).toBe(true);
@@ -396,7 +396,7 @@ test("nothing is added when nothing changed", async () => {
       model: config.model,
       stream,
     }), { idempotencyKey: "identical-update" });
-    await expect((await runtime.start(agentId, "three", { idempotencyKey: "three" })).wait()).resolves.toMatchObject({ type: "completed" });
+    await expect((await runtime.run(agentId, "three", { idempotencyKey: "three" })).wait()).resolves.toMatchObject({ type: "completed" });
     expect(requests.at(-1)?.system).toBe(requests[0]?.system);
     expect(requests.at(-1)?.messages.every((message) => !textOf(message.content).includes(NOTICE_START))).toBe(true);
   } finally {
@@ -456,7 +456,7 @@ test("after restart a permission inside a Turn keeps its configuration", async (
       });
       definition = created.definition;
       agentId = created.agentId;
-      const run = await firstRuntime.start(agentId, "run", { idempotencyKey: "run-1" });
+      const run = await firstRuntime.run(agentId, "run", { idempotencyKey: "run-1" });
       runId = run.id;
       await expect(run.wait()).resolves.toMatchObject({ type: "input_required" });
       await firstRuntime.updateAgentConfig(agentId, configuration({
@@ -480,7 +480,7 @@ test("after restart a permission inside a Turn keeps its configuration", async (
     });
     try {
       await seedAgentResources(secondRuntime, { definition, tools: [tool("guard")] });
-      const resumed = secondRuntime.run(runId as never);
+      const resumed = secondRuntime.getRun(runId as never);
       const waiting = await resumed.snapshot();
       if (waiting.state !== "input_required") throw new Error("Expected input_required");
       await resumed.respondInteraction({ interactionId: waiting.interactions[0]!.id, input: "allow" });
@@ -489,7 +489,7 @@ test("after restart a permission inside a Turn keeps its configuration", async (
       expect(requestsA[1]?.model.id).toBe("model-a");
       expect(requestsB).toHaveLength(0);
 
-      const next = await secondRuntime.start(agentId, "next", { idempotencyKey: "run-2" });
+      const next = await secondRuntime.run(agentId, "next", { idempotencyKey: "run-2" });
       await expect(next.wait()).resolves.toMatchObject({ type: "completed" });
       expect(requestsB).toHaveLength(1);
       expect(requestsB[0]?.model.id).toBe("model-b");
@@ -533,7 +533,7 @@ test("after restart a turn boundary reply uses the new configuration", async () 
       });
       definition = created.definition;
       agentId = created.agentId;
-      const firstRun = await firstRuntime.start(agentId, "hello", { idempotencyKey: "run-1" });
+      const firstRun = await firstRuntime.run(agentId, "hello", { idempotencyKey: "run-1" });
       firstRunId = firstRun.id;
       const firstBoundary = await firstRun.wait();
       expect(firstBoundary).toMatchObject({ type: "input_required" });
@@ -554,12 +554,12 @@ test("after restart a turn boundary reply uses the new configuration", async () 
     const secondRuntime = await AgentRuntime.init({ store: secondStore, configs, concurrency: 1 });
     try {
       await seedAgentResources(secondRuntime, { definition, phases: [plan], tools: [tool("added")] });
-      const beforeReply = await secondRuntime.run(firstRunId as never).snapshot();
+      const beforeReply = await secondRuntime.getRun(firstRunId as never).snapshot();
       expect(beforeReply).toMatchObject({ state: "input_required" });
       if (beforeReply.state === "input_required") {
         expect(beforeReply.interactions[0]).toMatchObject({ kind: "user_input", turnBoundary: true });
       }
-      const reply = await secondRuntime.start(agentId, "reply", { idempotencyKey: "run-2" });
+      const reply = await secondRuntime.run(agentId, "reply", { idempotencyKey: "run-2" });
       expect(reply.id).toBe(firstRunId);
       await expect(reply.wait()).resolves.toMatchObject({ type: "input_required" });
       expect(requestsB).toHaveLength(1);
@@ -592,7 +592,7 @@ test("a model switch also swaps the stream", async () => {
   const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const { agentId, config } = await createAgent(runtime, { identity: "model-switch", stream: streamA });
-    await expect((await runtime.start(agentId, "one", { idempotencyKey: "one" })).wait()).resolves.toMatchObject({ type: "completed" });
+    await expect((await runtime.run(agentId, "one", { idempotencyKey: "one" })).wait()).resolves.toMatchObject({ type: "completed" });
     await runtime.updateAgentConfig(agentId, configuration({
       identity: config.identity,
       definition: config.definition,
@@ -600,7 +600,7 @@ test("a model switch also swaps the stream", async () => {
       model: { provider: "test", id: "model-b" },
       stream: streamB,
     }), { idempotencyKey: "switch" });
-    await expect((await runtime.start(agentId, "two", { idempotencyKey: "two" })).wait()).resolves.toMatchObject({ type: "completed" });
+    await expect((await runtime.run(agentId, "two", { idempotencyKey: "two" })).wait()).resolves.toMatchObject({ type: "completed" });
     expect(seenA).toHaveLength(1);
     expect(seenB).toHaveLength(1);
     expect(seenB[0]?.model.id).toBe("model-b");
@@ -623,11 +623,11 @@ test("a removed current Phase restarts the Turn at the entry Phase", async () =>
       definition: { phases: { entryPhaseId: "p", phaseIds: ["p"] } },
       phases: [phase("p", "P phase content")],
     });
-    await expect((await runtime.start(agentId, "hello", { idempotencyKey: "run-1" })).wait())
+    await expect((await runtime.run(agentId, "hello", { idempotencyKey: "run-1" })).wait())
       .resolves.toMatchObject({ type: "input_required" });
 
     await runtime.load({ kind: "phase", sourceId: TEST_SOURCE, values: [phase("q", "Q phase content")] });
-    const reply = await runtime.start(agentId, "reply", { idempotencyKey: "run-2" });
+    const reply = await runtime.run(agentId, "reply", { idempotencyKey: "run-2" });
     await expect(reply.wait()).resolves.toMatchObject({ type: "input_required" });
     const latest = requests.at(-1)!;
     expect(messageTexts(latest).some((text) => text.includes("Execute the current user request"))).toBe(true);
@@ -653,7 +653,7 @@ test("a Run suspended in the Phase-less entry Loop starts a new entry Phase", as
       definition: { phases: { entryPhaseId: null, phaseIds: ["-default"] } },
       phases: [phase("p", "P phase content")],
     });
-    const first = await runtime.start(agentId, "hello", { idempotencyKey: "entry-r1" });
+    const first = await runtime.run(agentId, "hello", { idempotencyKey: "entry-r1" });
     await expect(first.wait()).resolves.toMatchObject({ type: "input_required" });
 
     await runtime.load({
@@ -669,7 +669,7 @@ test("a Run suspended in the Phase-less entry Loop starts a new entry Phase", as
       stream,
     }), { idempotencyKey: "entry-phase-update" });
 
-    const reply = await runtime.start(agentId, "reply", { idempotencyKey: "entry-r2" });
+    const reply = await runtime.run(agentId, "reply", { idempotencyKey: "entry-r2" });
     await expect(reply.wait()).resolves.toMatchObject({ type: "input_required" });
     expect(messageTexts(requests.at(-1)!).some((text) => text.includes("P phase content"))).toBe(true);
   } finally {
@@ -696,7 +696,7 @@ test("answering a turn-boundary interaction starts a new Turn with the notice", 
       definition: { phases: { entryPhaseId: "plan", phaseIds: ["plan"] } },
       phases: [phase("plan", "Plan phase")],
     });
-    const run = await runtime.start(agentId, "hello", { idempotencyKey: "run-1" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "run-1" });
     const boundary = await run.wait();
     if (boundary.type !== "input_required") throw new Error("Expected input_required");
 

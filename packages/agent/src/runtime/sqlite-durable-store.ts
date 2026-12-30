@@ -1478,6 +1478,13 @@ export class SqliteStore implements DurableStore {
     });
   }
 
+  runMessages(lease: OwnerLease, runId: RunId): readonly Message[] {
+    return this.withRead(lease, () => {
+      this.requireRun(runId);
+      return this.selectMessagesForRun(runId);
+    });
+  }
+
   history(lease: OwnerLease, agentId: AgentId): readonly Message[] {
     return this.withRead(lease, () => {
       this.requireAgentRow(agentId);
@@ -2663,6 +2670,10 @@ class SqliteOwnedStore implements OwnedStore {
 
   async snapshotRun(runId: RunId): Promise<RunSnapshot> {
     return this.store.snapshotRun(this.lease, runId);
+  }
+
+  async runMessages(runId: RunId): Promise<readonly Message[]> {
+    return this.store.runMessages(this.lease, runId);
   }
 
   async history(agentId: AgentId): Promise<readonly Message[]> {
