@@ -1,30 +1,30 @@
 import {
   AgentRuntime,
   InMemoryStore,
-} from "@rowan-agent/agent";
+} from "@rowan-agent/agent/runtime";
 import { createModelStream } from "@rowan-agent/models";
 
 const runtime = await AgentRuntime.init({
   store: new InMemoryStore(),
+  resolveModelStream: ({ snapshot }) => ({
+    kind: "available",
+    model: snapshot.model,
+    stream: createModelStream(),
+  }),
 });
 
 try {
   const agentId = await runtime.createAgent({
     identity: "example:concise-assistant",
     model: { provider: "openai", id: "gpt-4.1-mini" },
-    stream: createModelStream(),
-    definition: {
-      name: "concise-assistant",
-      description: "Draft concise responses.",
-      prompt: "You are a concise assistant.",
-    },
-    resources: {
-      tools: [],
-      skills: [],
-    },
+    name: "concise-assistant",
+    description: "Draft concise responses.",
+    prompt: "You are a concise assistant.",
+    tools: [],
+    skills: [],
   });
 
-  const run = await runtime.start(agentId, "Draft a release summary.", {
+  const run = await runtime.run(agentId, "Draft a release summary.", {
     idempotencyKey: "run-example-summary",
   });
 

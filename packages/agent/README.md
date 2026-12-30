@@ -20,7 +20,8 @@ const runtime = await AgentRuntime.init({
   store: new InMemoryStore(),
 });
 
-await runtime.loadAgents({
+await runtime.load({
+  kind: "agent",
   sourceId: "workspace",
   values: [{
     name: "workspace-assistant",
@@ -29,8 +30,9 @@ await runtime.loadAgents({
     contexts: ["workspace"],
   }],
 });
-await runtime.loadSkills({ sourceId: "workspace", values: skills });
-await runtime.loadPhases({
+await runtime.load({ kind: "skill", sourceId: "workspace", values: skills });
+await runtime.load({
+  kind: "phase",
   sourceId: "workspace",
   values: [...phases.phases.values()],
 });
@@ -57,7 +59,7 @@ const agentId = await runtime.createAgent({
   }],
 });
 
-const run = await runtime.start(agentId, "Summarize the workspace.", {
+const run = await runtime.run(agentId, "Summarize the workspace.", {
   idempotencyKey: "run-example", // One Agent can have multiple independent Runs
 });
 const observing = (async () => {
@@ -72,13 +74,16 @@ await runtime.close();
 
 ## Public lifecycle
 
-1. `AgentRuntime.init({ store })` opens a Runtime Owner with an in-memory Config Provider by default. Pass `configs` when configuration must survive process boundaries; implement optional `configs.delete({ agentId, signal })` to reclaim stored configs on `deleteAgent()`.
-2. `createAgent()` creates a persistent Agent identity and binds a configuration snapshot. `identity` and `resourceView` are optional (omitted `identity` derives a deterministic `auto:<sha256>` hash; omitted `resourceView` defaults to empty source lists), `definition` accepts either `{ name, layer? }` or `{ inline: InlineAgentDefinition }`, and `generation` sets Agent-level `AgentGenerationOptions` (`temperature`, `maxTokens`, `topP`, `stopSequences`, `thinkingLevel`, `thinkingMode`, `thinkingBudget`, `verbosity`, `serviceTier`, `cacheRetention`, `providerOptions`) that per-turn `UserInput` can override.
-3. `start()` creates a queued Run; `run(runId)` returns a stateless Run handle.
-4. `runOnce(config, input, options?)` executes a single-turn ephemeral run on the same `AgentRuntime` (sharing extensions, providers, hooks, and resource registry) without writing to the Durable Store, returning `{ agentId, runId, outcome, output, messages, usage }`.
+1. `AgentRuntime.init({ store, resolveModelStream? })` opens a Runtime Owner with the store's default Config Provider (in-memory for `InMemoryStore`, SQLite-backed for `SqliteStore`). Pass `configs` when configuration must live in an external service; implement optional `configs.delete({ agentId, signal })` to reclaim stored configs on `deleteAgent()`. Pass `resolveModelStream` to resolve model credentials and stream functions per Run without embedding secrets in stored config snapshots.
+2. `createAgent()` creates a persistent Agent identity and binds a configuration snapshot atomically. `AgentConfiguration` is flat: inline agents pass `prompt` (with optional `name`, `description`, `tools`, `skills`, `bundledSkills`, `phases`) directly on the config object; registered agents pass `definition: string | { name, layer? }`. `identity` and `resourceView` are optional (omitted `identity` derives a deterministic `auto:<sha256>` hash; omitted `resourceView` defaults to empty source lists). Call `runtime.resolveConfiguration(config)` to preview the resolved `ConfigurationSnapshot`.
+3. `runtime.run(...)` is the unified execution entry point:
+   - `runtime.run(agentId, input, durableOptions)` starts a durable Run;
+   - `runtime.run(agentId, controlOptions)` runs a Control Phase Run;
+   - `runtime.run(config, input, ephemeralOptions?)` executes an ephemeral Run without writing to the Durable Store.
+4. `getRun(runId)` returns a stateless Run handle for an existing Run.
 5. `observe()` follows display-oriented `RunEvent` values; `wait()` waits for an authoritative boundary.
 6. `respondInteraction()` continues an `input_required` Run; `cancel()` terminates an unfinished Run.
-7. `close()` seals the Owner, aborts in-flight durable and `runOnce` runs, and releases the Store.
+7. `close()` seals the Owner, aborts in-flight durable and ephemeral runs, and releases the Store.
 
 `AgentRuntime` does not expose process-local Agents, Sessions, Bindings,
 Mailboxes, or compatibility factories. The Durable Store is the source of truth;
@@ -159,7 +164,8 @@ const runtime = await AgentRuntime.init({
   },
 });
 
-await runtime.loadAgents({
+await runtime.load({
+  kind: "agent",
   sourceId: "workspace",
   values: [{
     name: "workspace-assistant",
@@ -187,8 +193,7 @@ const agentId = await runtime.createAgent({
 });
 ```
 
-Each `load*()` call replaces one source atomically; use `directory` or inline
-`values`. `resourceView` controls visibility, so same-name resources can live
+Each `load({ kind, sourceId, ... })` call replaces one source atomically; use `unload({ kind, sourceId })` to remove it, and pass `directory` or inline `values`. `resourceView` controls visibility, so same-name resources can live
 in isolated sources but collide when selected together. The Runtime supplies the
 core `read`/`bash`/`edit`/`write` Tools and built-in `default`/`stop`/`compact` Phases.
 Host-defined resources (including Tools and Phases registered by Extensions) replace
@@ -222,7 +227,7 @@ Registration, selection, and visibility have different jobs:
 
 - A **source** supplies resources. Tools carry their executable `execute()`,
   Skills and Phases carry their loaded content, and a Definition carries its
-  prompt. Register them with `runtime.loadAgents/loadSkills/loadPhases/loadTools`.
+  prompt. Register them with `runtime.load({ kind: "agent" | "skill" | "phase" | "tool", sourceId, ... })` and remove them with `runtime.unload({ kind, sourceId })`.
 - The **Definition** declares what one Agent uses. `tools`, `skills`,
   `contexts`, and `phases` are name-based selectors; they cannot create a
   resource that no selected source holds.
