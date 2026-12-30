@@ -62,19 +62,31 @@ import { executeOnce, resolveExecutionMode, type OneShotExecutionInput, type One
 import { interruptAssistantMessage, isParallelPhaseOutput, PARALLEL_PHASE_METADATA_KEY } from "./model-context";
 import { COMPACT_PHASE_ID } from "../harness/phases/core-phases";
 import { preparePhasePayload } from "../harness/phases/input";
-import type { PhaseRegistry } from "../harness/phases/types";
+import type { PhaseRegistry, PhaseStatus } from "../harness/phases/types";
 import { RunInteractionBoundary, RunInteractionCancelledError } from "../harness/phases/interactions";
 import type { RunInteractionRequest } from "../harness/phases/interactions";
 import type { DelegateOptions, DelegateResult } from "../loop/execution";
-import type { AgentContext, AgentRuntimePort, ToolBatchRunner, ToolRunnerInput } from "../loop/types";
+import type {
+  AgentContext,
+  AgentRuntimePort,
+  MessageDeltaNotification,
+  ModelRetryNotification,
+  ThinkingDeltaNotification,
+  ToolBatchRunner,
+  ToolCallDeltaNotification,
+  ToolRunnerInput,
+} from "../loop/types";
 import { RuntimeError } from "./errors";
 import { resolveSnapshotStream } from "./model-stream";
 import { createMergedToolCall, DurableToolExecutor, toolCallArgs, type ExecutionToolConfig } from "./durable-tool-executor";
 import { hasUserInput } from "./durable-store";
-import type { TransientRunEventHub } from "./transient-run-events";
+import type { TransientRunEvent, TransientRunEventHub } from "./transient-run-events";
 import { createId, createTimestamp, deferred, withAbort } from "../utils";
 
 const DEFAULT_POLL_MS = 25;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const MAX_AGENT_ID_LENGTH = 128;
+const OWNERSHIP_OR_STATE_CONFLICT = new Set(["run_state_conflict", "runtime_ownership_lost", "run_not_found"]);
 
 export type ActiveExecution = Readonly<{
   controller: AbortController;
@@ -139,6 +151,8 @@ export type EphemeralRunHost = Readonly<{
 
 type ExecutionMode = "single" | "phase";
 
+type ResolvedModelStream = Readonly<{ model: ModelRef; stream: StreamFn; contextWindow?: number }>;
+
 type ResolvedTurnPlan = Readonly<{
   snapshot: ConfigurationSnapshot;
   mode: ExecutionMode;
@@ -152,8 +166,34 @@ type ResolvedTurnPlan = Readonly<{
   entryPhases?: readonly EntryPhaseSpec[];
 }>;
 
-const MAX_TIMEOUT_MS = 2_147_483_647;
-const MAX_AGENT_ID_LENGTH = 128;
+type ExecuteTurnLifecycle = Omit<
+  OneShotExecutionInput,
+  "mode" | "canonicalMessages" | "context" | "model" | "generation" | "stream" | "beforeToolCall" | "afterToolCall" | "beforePhase" | "afterPhase" | "beforePrompt" | "initialPhasePayload" | "entryPhases"
+> & Readonly<{
+  context: AgentContext;
+  afterPhase?: OneShotExecutionInput["afterPhase"];
+}>;
+
+type RunTurnLifecycle = Readonly<{
+  buildContext(): Promise<AgentContext> | AgentContext;
+  beforeExecute?(): Promise<void> | void;
+  turnOptions(context: AgentContext): Omit<ExecuteTurnLifecycle, "context">;
+  abortSignal?: AbortSignal;
+  abortOnSignal?: boolean;
+  recoverFromFailure?(
+    result: Extract<OneShotExecutionResult, { type: "failed" }>,
+    context: AgentContext,
+    rerun: (nextContext: AgentContext) => Promise<OneShotExecutionResult>,
+  ): Promise<Readonly<{ result: OneShotExecutionResult; context: AgentContext }>>;
+  beforeSettle?(result: OneShotExecutionResult): Promise<void>;
+  isCancelled(): boolean;
+  settleCancelled(result: OneShotExecutionResult, context: AgentContext): Promise<void> | void;
+  settleInputRequired(result: Extract<OneShotExecutionResult, { type: "input_required" }>, context: AgentContext): Promise<void> | void;
+  settleCompleted(result: Extract<OneShotExecutionResult, { type: "completed" }>, context: AgentContext): Promise<void> | void;
+  settleFailed(result: Extract<OneShotExecutionResult, { type: "failed" }>, context: AgentContext): Promise<void> | void;
+  settleError(error: unknown): Promise<void> | void;
+  cleanup?(): Promise<void> | void;
+}>;
 
 function ephemeralArchiveDir(runId: RunId): string {
   return join(tmpdir(), "rowan-tool-results", "ephemeral", runId);
@@ -181,6 +221,18 @@ export function abortError(message = "Operation aborted."): Error {
   return error;
 }
 
+function abortReason(signal?: AbortSignal): unknown {
+  return signal?.reason !== undefined ? signal.reason : abortError("Ephemeral run aborted.");
+}
+
+function errorMessage(error: unknown, fallback = "Execution failed."): string {
+  return error instanceof Error ? error.message : String(error ?? fallback);
+}
+
+function failureOutcome(message: string, status: "failed" | "cancelled"): Readonly<Record<string, unknown>> {
+  return { id: createId("out"), status, message };
+}
+
 export function normalizePhaseRegistry(registry: PhaseRegistry | undefined): PhaseRegistry {
   for (const [name] of registry?.phases ?? []) {
     if (name === "continue" || name === "previous") {
@@ -191,18 +243,6 @@ export function normalizePhaseRegistry(registry: PhaseRegistry | undefined): Pha
     phases: new Map(registry?.phases ?? []),
     entryPhaseId: registry?.entryPhaseId ?? null,
   };
-}
-
-function combineTurnTools(
-  prefixTools: readonly DurableTool[],
-  turnTools: readonly DurableTool[],
-): DurableTool[] {
-  const turnByName = new Map(turnTools.map((tool) => [tool.name, tool]));
-  const prefixNames = new Set(prefixTools.map(({ name }) => name));
-  return [
-    ...prefixTools.map((tool) => turnByName.get(tool.name) ?? removedTool(tool)),
-    ...turnTools.filter(({ name }) => !prefixNames.has(name)),
-  ];
 }
 
 function removedTool(tool: DurableTool): DurableTool {
@@ -216,51 +256,13 @@ function removedTool(tool: DurableTool): DurableTool {
   };
 }
 
-async function prepareTurn(input: Readonly<{
-  snapshot: ConfigurationSnapshot;
-  extensionRunner: RuntimeBootstrapRegistry["extensionRunner"];
-  userInput: UserInput;
-  toolArchiveDir?: string;
-  scope?: ScopeRef;
-  assembly?: ExtensionAssembly;
-  resolvedModelStream?: Readonly<{ model: ModelRef; stream: StreamFn; contextWindow?: number }>;
-  controlPhase?: string;
-  phaseId?: string;
-  initialPhasePayload?: JsonValue;
-  entryPhases?: readonly EntryPhaseSpec[];
-}>): Promise<ResolvedTurnPlan> {
-  const assembly = input.assembly ?? assembleRegisteredExtensions(input.snapshot, input.extensionRunner, {
-    ...(input.toolArchiveDir === undefined ? {} : { toolArchiveDir: input.toolArchiveDir }),
-    ...(input.scope === undefined ? {} : { scope: input.scope }),
-  });
-  const mode = resolveExecutionMode({
-    phases: assembly.context.phases,
-    controlPhase: input.controlPhase,
-    phaseId: input.phaseId,
-    entryPhases: input.entryPhases,
-  });
-  // Direct single loop skips constructing or normalizing a PhaseRegistry.
-  const phaseRegistry = mode === "phase" ? normalizePhaseRegistry(assembly.context.phases) : undefined;
-  let initialPhasePayload = input.initialPhasePayload;
-  if (initialPhasePayload !== undefined && phaseRegistry) {
-    const entryPhaseId = input.phaseId ?? input.controlPhase ?? phaseRegistry.entryPhaseId;
-    const phase = entryPhaseId ? assembly.context.phases?.phases.get(entryPhaseId) : undefined;
-    initialPhasePayload = preparePhasePayload(phase?.input, initialPhasePayload);
-  }
-  const resolved = input.resolvedModelStream ?? await resolveSnapshotStream(input.snapshot);
-  const generation = resolveTurnGeneration(input.snapshot.generation, input.userInput);
-  return {
-    snapshot: input.snapshot,
-    mode,
-    assembly,
-    ...(phaseRegistry === undefined ? {} : { phaseRegistry }),
-    model: resolved.model,
-    stream: resolved.stream,
-    ...(input.resolvedModelStream?.contextWindow === undefined ? {} : { contextWindow: input.resolvedModelStream.contextWindow }),
-    ...(generation === undefined ? {} : { generation }),
-    ...(initialPhasePayload === undefined ? {} : { initialPhasePayload }),
-    ...(input.entryPhases === undefined ? {} : { entryPhases: input.entryPhases }),
-  };
+function combineTurnTools(prefixTools: readonly DurableTool[], turnTools: readonly DurableTool[]): DurableTool[] {
+  const turnByName = new Map(turnTools.map((tool) => [tool.name, tool]));
+  const prefixNames = new Set(prefixTools.map(({ name }) => name));
+  return [
+    ...prefixTools.map((tool) => turnByName.get(tool.name) ?? removedTool(tool)),
+    ...turnTools.filter(({ name }) => !prefixNames.has(name)),
+  ];
 }
 
 function resolveTurnGeneration(
@@ -315,13 +317,157 @@ function buildExecutionModelContext(input: {
   return { context: executionContext, tools: combinedTools };
 }
 
-type ExecuteTurnLifecycle = Omit<
+function createTransientEventHandlers(
+  runId: RunId,
+  executionId: ExecutionId,
+  emit: (event: TransientRunEvent) => void,
+  shouldEmit: () => boolean,
+  options?: Readonly<{
+    shouldEmitPhaseStatus?: () => boolean;
+    onToolReportRecord?: (event: Parameters<NonNullable<OneShotExecutionInput["onToolReport"]>>[0]) => void;
+  }>,
+): Pick<
   OneShotExecutionInput,
-  "mode" | "canonicalMessages" | "context" | "model" | "generation" | "stream" | "beforeToolCall" | "afterToolCall" | "beforePhase" | "afterPhase" | "beforePrompt" | "initialPhasePayload" | "entryPhases"
-> & Readonly<{
-  context: AgentContext;
-  afterPhase?: OneShotExecutionInput["afterPhase"];
-}>;
+  "onMessageDelta" | "onThinkingDelta" | "onToolCallDelta" | "onModelRetry" | "onPhaseStatus" | "onToolReport"
+> {
+  return {
+    onMessageDelta: (event: MessageDeltaNotification) => {
+      if (!shouldEmit()) return;
+      emit({ kind: "message_delta", durability: "transient", runId, executionId, messageId: event.messageId as MessageId, offset: event.offset, text: event.text });
+    },
+    onThinkingDelta: (event: ThinkingDeltaNotification) => {
+      if (!shouldEmit()) return;
+      emit({ kind: "thinking_delta", durability: "transient", runId, executionId, messageId: event.messageId as MessageId, blockIndex: event.blockIndex, offset: event.offset, text: event.text });
+    },
+    onToolCallDelta: (event: ToolCallDeltaNotification) => {
+      if (!shouldEmit()) return;
+      emit({ kind: "tool_call_delta", durability: "transient", runId, executionId, messageId: event.messageId as MessageId, providerToolCallId: event.providerToolCallId, toolName: event.toolName, arguments: event.arguments, args: event.args });
+    },
+    onModelRetry: (event: ModelRetryNotification) => {
+      if (!shouldEmit()) return;
+      emit({ kind: "model_retry", durability: "transient", runId, executionId, attempt: event.attempt, maxRetries: event.maxRetries, delayMs: event.delayMs, error: event.error });
+    },
+    onPhaseStatus: (phaseId: string, status: PhaseStatus) => {
+      if (!(options?.shouldEmitPhaseStatus ? options.shouldEmitPhaseStatus() : shouldEmit())) return;
+      emit({ kind: "phase_status", durability: "transient", runId, executionId, phaseId, status });
+    },
+    onToolReport: (event) => {
+      if (!shouldEmit()) return;
+      emit({
+        kind: "tool_state_changed",
+        durability: "transient",
+        runId: event.runId ?? runId,
+        executionId,
+        transition: { from: null, to: event.update.status ?? "in_progress" },
+        toolCall: event.update,
+        external: true,
+        ...(event.contentIndex === undefined ? {} : { contentIndex: event.contentIndex }),
+      });
+      options?.onToolReportRecord?.(event);
+    },
+  };
+}
+
+async function emitRunStartEvent(
+  extensionRunner: RuntimeBootstrapRegistry["extensionRunner"],
+  runId: RunId,
+  agentId: AgentId,
+  input: unknown,
+  metadata: Readonly<Record<string, unknown>> | undefined,
+): Promise<void> {
+  const turn: JsonObject = typeof input === "object" && input !== null && !Array.isArray(input)
+    ? input as JsonObject
+    : {};
+  await extensionRunner.emitRunStart({
+    runId,
+    agentId,
+    metadata: metadata ?? {},
+    turn,
+  });
+}
+
+async function resolveRunModelStream(input: Readonly<{
+  resolveModelStream?: AgentRuntimeOptions["resolveModelStream"];
+  snapshot: ConfigurationSnapshot;
+  agentId: AgentId;
+  agentMetadata?: JsonObject;
+  runId: RunId;
+  ephemeral: boolean;
+  signal: AbortSignal;
+}>): Promise<
+  | { kind: "skip" }
+  | { kind: "available"; resolved: ResolvedModelStream }
+  | { kind: "unavailable"; reason: string }
+  | { kind: "deferred"; retryAfterMs?: number }
+> {
+  if (input.snapshot.stream || !input.resolveModelStream) return { kind: "skip" };
+  const resolution = await input.resolveModelStream({
+    agentId: input.agentId,
+    ...(input.agentMetadata === undefined ? {} : { agentMetadata: input.agentMetadata }),
+    runId: input.runId,
+    snapshot: input.snapshot,
+    ephemeral: input.ephemeral,
+    signal: input.signal,
+  });
+  if (!resolution) return { kind: "skip" };
+  if (resolution.kind === "unavailable") return { kind: "unavailable", reason: resolution.reason };
+  if (resolution.kind === "deferred") return { kind: "deferred", retryAfterMs: resolution.retryAfterMs };
+  return {
+    kind: "available",
+    resolved: {
+      model: resolution.model,
+      stream: resolution.stream,
+      ...(resolution.contextWindow === undefined ? {} : { contextWindow: resolution.contextWindow }),
+    },
+  };
+}
+
+async function prepareTurn(input: Readonly<{
+  snapshot: ConfigurationSnapshot;
+  extensionRunner: RuntimeBootstrapRegistry["extensionRunner"];
+  userInput: UserInput;
+  toolArchiveDir?: string;
+  scope?: ScopeRef;
+  assembly?: ExtensionAssembly;
+  resolvedModelStream?: ResolvedModelStream;
+  controlPhase?: string;
+  phaseId?: string;
+  initialPhasePayload?: JsonValue;
+  entryPhases?: readonly EntryPhaseSpec[];
+}>): Promise<ResolvedTurnPlan> {
+  const assembly = input.assembly ?? assembleRegisteredExtensions(input.snapshot, input.extensionRunner, {
+    ...(input.toolArchiveDir === undefined ? {} : { toolArchiveDir: input.toolArchiveDir }),
+    ...(input.scope === undefined ? {} : { scope: input.scope }),
+  });
+  const mode = resolveExecutionMode({
+    phases: assembly.context.phases,
+    controlPhase: input.controlPhase,
+    phaseId: input.phaseId,
+    entryPhases: input.entryPhases,
+  });
+  // Direct single loop skips constructing or normalizing a PhaseRegistry.
+  const phaseRegistry = mode === "phase" ? normalizePhaseRegistry(assembly.context.phases) : undefined;
+  let initialPhasePayload = input.initialPhasePayload;
+  if (initialPhasePayload !== undefined && phaseRegistry) {
+    const entryPhaseId = input.phaseId ?? input.controlPhase ?? phaseRegistry.entryPhaseId;
+    const phase = entryPhaseId ? assembly.context.phases?.phases.get(entryPhaseId) : undefined;
+    initialPhasePayload = preparePhasePayload(phase?.input, initialPhasePayload);
+  }
+  const resolved = input.resolvedModelStream ?? await resolveSnapshotStream(input.snapshot);
+  const generation = resolveTurnGeneration(input.snapshot.generation, input.userInput);
+  return {
+    snapshot: input.snapshot,
+    mode,
+    assembly,
+    ...(phaseRegistry === undefined ? {} : { phaseRegistry }),
+    model: resolved.model,
+    stream: resolved.stream,
+    ...(input.resolvedModelStream?.contextWindow === undefined ? {} : { contextWindow: input.resolvedModelStream.contextWindow }),
+    ...(generation === undefined ? {} : { generation }),
+    ...(initialPhasePayload === undefined ? {} : { initialPhasePayload }),
+    ...(input.entryPhases === undefined ? {} : { entryPhases: input.entryPhases }),
+  };
+}
 
 async function executeTurn(
   plan: ResolvedTurnPlan,
@@ -349,12 +495,44 @@ async function executeTurn(
   });
 }
 
-function abortReason(signal?: AbortSignal): unknown {
-  return signal?.reason !== undefined ? signal.reason : abortError("Ephemeral run aborted.");
-}
-
-function failureOutcome(message: string, status: "failed" | "cancelled"): Readonly<Record<string, unknown>> {
-  return { id: createId("out"), status, message };
+async function runTurn(plan: ResolvedTurnPlan, lifecycle: RunTurnLifecycle): Promise<void> {
+  try {
+    let context = await lifecycle.buildContext();
+    await lifecycle.beforeExecute?.();
+    const invoke = async (targetContext: AgentContext): Promise<OneShotExecutionResult> => {
+      const promise = executeTurn(plan, { context: targetContext, ...lifecycle.turnOptions(targetContext) });
+      if (!lifecycle.abortOnSignal || !lifecycle.abortSignal) return promise;
+      void promise.catch(() => undefined);
+      return withAbort(promise, lifecycle.abortSignal);
+    };
+    let result = await invoke(context);
+    if (result.type === "failed" && lifecycle.recoverFromFailure) {
+      const recovered = await lifecycle.recoverFromFailure(result, context, invoke);
+      result = recovered.result;
+      context = recovered.context;
+    }
+    if (lifecycle.abortOnSignal && lifecycle.abortSignal?.aborted) {
+      throw lifecycle.abortSignal.reason ?? abortReason();
+    }
+    await lifecycle.beforeSettle?.(result);
+    if (lifecycle.isCancelled()) {
+      await lifecycle.settleCancelled(result, context);
+      return;
+    }
+    if (result.type === "input_required") {
+      await lifecycle.settleInputRequired(result, context);
+      return;
+    }
+    if (result.type === "completed") {
+      await lifecycle.settleCompleted(result, context);
+      return;
+    }
+    await lifecycle.settleFailed(result, context);
+  } catch (error) {
+    await lifecycle.settleError(error);
+  } finally {
+    await lifecycle.cleanup?.();
+  }
 }
 
 export function computeRunUsage(messages: readonly Message[]): LlmTokenUsage | undefined {
@@ -372,526 +550,27 @@ function countToolUses(message: Message): number {
   return message.content.filter((part) => part.type === "tool_use").length;
 }
 
-export async function startEphemeralRun(
-  host: EphemeralRunHost,
-  config: AgentConfiguration | ConfigurationSnapshot,
-  input: UserInput,
-  options: EphemeralRunOptions = {},
-): Promise<AgentRun> {
-  host.assertOpen();
-  if (
-    options.timeoutMs !== undefined
-    && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0 || options.timeoutMs > MAX_TIMEOUT_MS)
-  ) {
-    throw new RangeError(`timeoutMs must be a positive finite number no greater than ${MAX_TIMEOUT_MS}`);
-  }
-  assertStartOptions(options);
-  if (options.agentId !== undefined) assertEphemeralAgentId(options.agentId);
-  if (options.metadata !== undefined) {
-    assertMetadata(options.metadata, "metadata");
-  }
-  if (options.signal?.aborted) throw abortReason(options.signal);
-  if (options.signal != null && typeof options.signal.addEventListener !== "function") {
-    throw new TypeError("options.signal must be an AbortSignal");
-  }
-
-  const normalizedInput = normalizeUserInput(input);
-  const snapshot = isConfigurationSnapshot(config) ? config : resolveConfigurationSnapshot(host.resources, config);
-  const agentId = options.agentId ?? (createId("agent") as AgentId);
-  const runId = createId("run") as RunId;
-  const executionId = createId("exec") as ExecutionId;
-  const createdAt = createTimestamp();
-  let updatedAt = createdAt;
-  let revision = 1;
-  let eventSequence = 0;
-  let terminalBoundary: RunBoundary | undefined;
-  let terminalEmitted = false;
-  let toolCallCount = 0;
-  let lastOutput: AssistantMessage | undefined;
-
-  const messages: Message[] = [];
-  const emittedMessageIds = new Set<string>();
-  const eventLog: RunEvent[] = [];
-  const waiters = new Set<() => void>();
-  const doneDeferred = deferred<RunBoundary>();
-  const controller = new AbortController();
-
-  const nextCursor = (): EventCursor => `ephemeral:${runId}:${++eventSequence}` as EventCursor;
-  let lastCursor = `ephemeral:${runId}:0` as EventCursor;
-
-  const notifyWaiters = (): void => {
-    for (const wake of [...waiters]) {
-      waiters.delete(wake);
-      wake();
-    }
-  };
-
-  const pushEvent = (event: RunEvent): void => {
-    eventLog.push(event);
-    notifyWaiters();
-  };
-
-  const emitDurableLike = <T extends Record<string, unknown>>(payload: T): void => {
-    const cursor = nextCursor();
-    lastCursor = cursor;
-    pushEvent({
-      id: createId("evt") as EventId,
-      schemaVersion: 1,
-      cursor,
-      durability: "durable",
-      agentId,
-      runId,
-      runRevision: revision,
-      ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
-      createdAt: createTimestamp(),
-      ...payload,
-    } as unknown as RunEvent);
-  };
-
-  const commitMessage = (message: Message): void => {
-    if (emittedMessageIds.has(message.id)) return;
-    emittedMessageIds.add(message.id);
-    messages.push(message);
-    if (message.role === "assistant") {
-      lastOutput = message;
-      toolCallCount += countToolUses(message);
-    }
-    emitDurableLike({ kind: "message_committed", message });
-  };
-
-  const buildSnapshot = (): RunSnapshot => {
-    const base = {
-      runId,
-      agentId,
-      agentSequence: 0,
-      revision,
-      input: normalizedInput,
-      ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
-      ...(options.scope === undefined ? {} : { scope: options.scope }),
-      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-      ...(options.phasePayload === undefined ? {} : { phasePayload: options.phasePayload }),
-      ...(options.entryPhases === undefined ? {} : { entryPhases: options.entryPhases }),
-      messageCount: messages.length,
-      toolCallCount,
-      createdAt,
-      updatedAt,
-      cursor: lastCursor,
-    };
-    if (terminalBoundary?.type === "completed") {
-      return {
-        ...base,
-        state: "completed",
-        outcome: terminalBoundary.outcome,
-        ...(terminalBoundary.output === undefined ? {} : { output: terminalBoundary.output }),
-      };
-    }
-    if (terminalBoundary?.type === "failed") {
-      return { ...base, state: "failed", failure: terminalBoundary.failure };
-    }
-    if (terminalBoundary?.type === "cancelled") {
-      return {
-        ...base,
-        state: "cancelled",
-        ...(terminalBoundary.reason === undefined ? {} : { reason: terminalBoundary.reason }),
-      };
-    }
-    return { ...base, state: "running" };
-  };
-
-  if (hasUserInput(normalizedInput)) {
-    const inputObject = typeof normalizedInput === "string" ? { content: normalizedInput } : normalizedInput;
-    commitMessage({
-      id: createId("msg") as MessageId,
-      agentId,
-      runId,
-      role: "user",
-      content: inputObject.content,
-      ...(inputObject.metadata ? { metadata: inputObject.metadata } : {}),
-      ...(snapshot.additionalContexts.length > 0 ? { contexts: snapshot.additionalContexts } : {}),
-      sequenceWithinRun: 0,
-      createdAt,
-    });
-  }
-  const initialHistory = [...messages];
-
-  emitDurableLike({ kind: "run_state_changed", from: null, to: "running" });
-
-  let callerCancelled = false;
-  let cancelReason: string | undefined;
-  let timeoutError: Error | undefined;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let cleanupController: (() => void) | undefined;
-  let callerAbortListenerAttached = false;
-  let started = false;
-  let endOutcome: unknown;
-  let archiveDir: string | undefined;
-
-  const onCallerAbort = () => {
-    if (!controller.signal.aborted) controller.abort(abortReason(options.signal));
-  };
-
-  if (options.signal != null) {
-    options.signal.addEventListener("abort", onCallerAbort, { once: true });
-    callerAbortListenerAttached = true;
-  }
-  cleanupController = host.registerController(controller);
-  if (options.timeoutMs !== undefined) {
-    timer = setTimeout(() => {
-      if (controller.signal.aborted) return;
-      timeoutError = new Error(`Ephemeral run timed out after ${options.timeoutMs}ms.`);
-      timeoutError.name = "TimeoutError";
-      controller.abort(timeoutError);
-    }, options.timeoutMs);
-  }
-
-  const runBackground = async (): Promise<void> => {
-    let finalBoundary: RunBoundary | undefined;
-    try {
-      if (host.isClosed()) throw new RuntimeError("runtime_closed", null);
-      archiveDir = ephemeralArchiveDir(runId);
-      let resolvedModelStream: Readonly<{ model: ModelRef; stream: StreamFn }> | undefined;
-      if (!snapshot.stream && host.resolveModelStream) {
-        const modelResolution = await host.resolveModelStream({
-          agentId,
-          ...(options.metadata === undefined ? {} : { agentMetadata: options.metadata }),
-          runId,
-          snapshot,
-          ephemeral: true,
-          signal: controller.signal,
-        });
-        if (modelResolution?.kind === "unavailable") {
-          throw new RuntimeError("configuration_unavailable", {
-            agentId,
-            runId,
-            retryable: false,
-            reason: modelResolution.reason,
-          });
-        }
-        if (modelResolution?.kind === "deferred") {
-          throw new RuntimeError("configuration_unavailable", {
-            agentId,
-            runId,
-            retryable: true,
-            reason: `Model stream resolution deferred${modelResolution.retryAfterMs === undefined ? "" : ` for ${modelResolution.retryAfterMs}ms`}.`,
-          });
-        }
-        if (modelResolution?.kind === "available") {
-          resolvedModelStream = { model: modelResolution.model, stream: modelResolution.stream };
-        }
-      }
-      const plan = await prepareTurn({
-        snapshot,
-        extensionRunner: host.resources.extensionRunner,
-        userInput: normalizedInput,
-        toolArchiveDir: archiveDir,
-        ...(options.scope === undefined ? {} : { scope: options.scope }),
-        ...(resolvedModelStream === undefined ? {} : { resolvedModelStream }),
-        ...(options.phasePayload === undefined ? {} : { initialPhasePayload: options.phasePayload }),
-        ...(options.entryPhases === undefined ? {} : { entryPhases: options.entryPhases }),
-      });
-      const { context } = buildExecutionModelContext({
-        assembly: plan.assembly,
-        mode: plan.mode,
-        ...(plan.phaseRegistry === undefined ? {} : { phaseRegistry: plan.phaseRegistry }),
-        messages: initialHistory,
-      });
-      if (controller.signal.aborted) throw controller.signal.reason ?? abortReason();
-      if (host.isClosed()) throw new RuntimeError("runtime_closed", null);
-
-      const turn = typeof input === "object" && input !== null && !Array.isArray(input)
-        ? input as JsonObject
-        : {};
-      await host.resources.extensionRunner.emitRunStart({
-        runId,
-        agentId,
-        metadata: (options.metadata ?? {}) as Readonly<Record<string, unknown>>,
-        turn,
-      });
-      started = true;
-
-      const executionPromise = executeTurn(plan, {
-        context,
-        execution: {
-          agentId,
-          runId,
-          executionId,
-          input: typeof normalizedInput === "string" ? normalizedInput : normalizedInput.content,
-          ...(options.metadata === undefined ? {} : { runMetadata: options.metadata }),
-          ...(options.scope === undefined ? {} : { scope: options.scope }),
-          ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-        },
-        ...(snapshot.maxAttempts === undefined ? {} : { maxAttempts: snapshot.maxAttempts }),
-        signal: controller.signal,
-        onMessage: async (message) => {
-          commitMessage(message);
-        },
-        onMessageDelta: (event) => {
-          if (controller.signal.aborted) return;
-          pushEvent({
-            kind: "message_delta",
-            durability: "transient",
-            runId,
-            executionId,
-            messageId: event.messageId as MessageId,
-            offset: event.offset,
-            text: event.text,
-          });
-        },
-        onThinkingDelta: (event) => {
-          if (controller.signal.aborted) return;
-          pushEvent({
-            kind: "thinking_delta",
-            durability: "transient",
-            runId,
-            executionId,
-            messageId: event.messageId as MessageId,
-            blockIndex: event.blockIndex,
-            offset: event.offset,
-            text: event.text,
-          });
-        },
-        onToolCallDelta: (event) => {
-          if (controller.signal.aborted) return;
-          pushEvent({
-            kind: "tool_call_delta",
-            durability: "transient",
-            runId,
-            executionId,
-            messageId: event.messageId as MessageId,
-            providerToolCallId: event.providerToolCallId,
-            toolName: event.toolName,
-            arguments: event.arguments,
-            args: event.args,
-          });
-        },
-        onModelRetry: (event) => {
-          if (controller.signal.aborted) return;
-          pushEvent({
-            kind: "model_retry",
-            durability: "transient",
-            runId,
-            executionId,
-            attempt: event.attempt,
-            maxRetries: event.maxRetries,
-            delayMs: event.delayMs,
-            error: event.error,
-          });
-        },
-        onPhaseStatus: (phaseId, status) => {
-          if (controller.signal.aborted) return;
-          pushEvent({
-            kind: "phase_status",
-            durability: "transient",
-            runId,
-            executionId,
-            phaseId,
-            status,
-          });
-        },
-        onToolReport: (event) => {
-          if (controller.signal.aborted) return;
-          pushEvent({
-            kind: "tool_state_changed",
-            durability: "transient",
-            runId,
-            executionId,
-            transition: { from: null, to: event.update.status ?? "in_progress" },
-            toolCall: event.update,
-            external: true,
-            ...(event.contentIndex === undefined ? {} : { contentIndex: event.contentIndex }),
-          });
-        },
-      });
-      void executionPromise.catch(() => undefined);
-      const result = await withAbort(executionPromise, controller.signal);
-      if (controller.signal.aborted) throw controller.signal.reason ?? abortReason();
-      if (result.type === "input_required") {
-        const message = "Ephemeral run cannot suspend for input_required; use a durable Run instead.";
-        const failure: RunFailure = { code: "execution_failed", message };
-        endOutcome = failureOutcome(message, "failed");
-        finalBoundary = { type: "failed", failure };
-        return;
-      }
-      if (result.type === "failed") {
-        const error = result.error instanceof Error ? result.error : new Error(String(result.error));
-        const failure: RunFailure = { code: "execution_failed", message: error.message };
-        endOutcome = failureOutcome(error.message, "failed");
-        finalBoundary = { type: "failed", failure };
-        return;
-      }
-      for (const message of result.messages.slice(initialHistory.length)) {
-        commitMessage(message);
-      }
-      const usage = computeRunUsage(messages);
-      endOutcome = result.outcome;
-      finalBoundary = {
-        type: "completed",
-        outcome: result.outcome,
-        ...(lastOutput === undefined ? {} : { output: lastOutput }),
-        ...(usage === undefined ? {} : { usage }),
-      };
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      if (timeoutError !== undefined && options.timeoutMs !== undefined) {
-        const failure: RunFailure = {
-          code: "timeout",
-          message: timeoutError.message,
-          timeoutMs: options.timeoutMs,
-        };
-        endOutcome = failureOutcome(timeoutError.message, "failed");
-        finalBoundary = { type: "failed", failure };
-      } else if (callerCancelled || controller.signal.aborted) {
-        const reason = cancelReason
-          ?? (controller.signal.reason instanceof Error ? controller.signal.reason.message : errorMessage);
-        endOutcome = failureOutcome(reason, "cancelled");
-        finalBoundary = { type: "cancelled", reason };
-      } else if (error instanceof RuntimeError && error.code === "configuration_unavailable") {
-        const message = typeof error.details?.reason === "string" && error.details.reason.length > 0
-          ? error.details.reason
-          : error.message;
-        const failure: RunFailure = { code: "configuration_unavailable", message };
-        endOutcome = failureOutcome(message, "failed");
-        finalBoundary = { type: "failed", failure };
-      } else {
-        const failure: RunFailure = { code: "execution_failed", message: errorMessage };
-        endOutcome = failureOutcome(errorMessage, "failed");
-        finalBoundary = { type: "failed", failure };
-      }
-    } finally {
-      // Invariant: ALL cleanup MUST finish strictly BEFORE wait() resolves or observe() closes.
-      if (timer !== undefined) clearTimeout(timer);
-      if (callerAbortListenerAttached) options.signal?.removeEventListener?.("abort", onCallerAbort);
-      cleanupController?.();
-      if (started) {
-        await host.resources.extensionRunner.emitRunEnd({ runId, agentId, outcome: endOutcome }).catch(() => undefined);
-      }
-      host.resources.extensionRunner.dropRunState(runId);
-      if (archiveDir) {
-        await rm(archiveDir, { recursive: true, force: true }).catch(() => undefined);
-      }
-
-      const settledBoundary: RunBoundary = finalBoundary ?? {
-        type: "failed",
-        failure: { code: "execution_failed", message: "Ephemeral run ended unexpectedly." },
-      };
-      revision += 1;
-      updatedAt = createTimestamp();
-      terminalBoundary = settledBoundary;
-      if (settledBoundary.type === "completed") {
-        emitDurableLike({
-          kind: "run_state_changed",
-          from: "running",
-          to: "completed",
-          outcome: settledBoundary.outcome,
-          ...(settledBoundary.output === undefined ? {} : { output: settledBoundary.output }),
-        });
-      } else if (settledBoundary.type === "failed") {
-        emitDurableLike({
-          kind: "run_state_changed",
-          from: "running",
-          to: "failed",
-          failure: settledBoundary.failure,
-        });
-      } else if (settledBoundary.type === "cancelled") {
-        emitDurableLike({
-          kind: "run_state_changed",
-          from: "running",
-          to: "cancelled",
-          ...(settledBoundary.reason === undefined ? {} : { reason: settledBoundary.reason }),
-        });
-      }
-      terminalEmitted = true;
-      notifyWaiters();
-      doneDeferred.resolve(settledBoundary);
-    }
-  };
-
-  const backgroundTask = runBackground();
-  const cleanupTask = host.registerTask(backgroundTask);
-  void backgroundTask.finally(cleanupTask);
-
-  const waitForChange = (signal?: AbortSignal): Promise<void> =>
-    new Promise<void>((resolve, reject) => {
-      if (signal?.aborted) {
-        reject(abortError());
-        return;
-      }
-      const wake = () => {
-        signal?.removeEventListener("abort", onAbort);
-        resolve();
-      };
-      const onAbort = () => {
-        waiters.delete(wake);
-        reject(abortError());
-      };
-      waiters.add(wake);
-      signal?.addEventListener("abort", onAbort, { once: true });
-    });
-
-  return {
-    id: runId,
-    async snapshot(): Promise<RunSnapshot> {
-      return structuredClone(buildSnapshot());
-    },
-    async messages(): Promise<readonly Message[]> {
-      return structuredClone(messages);
-    },
-    async *observe(observeOptions?: { after?: EventCursor; signal?: AbortSignal }): AsyncIterable<RunEvent> {
-      if (observeOptions?.after !== undefined) {
-        throw new TypeError("Ephemeral runs do not support durable observe cursors (options.after).");
-      }
-      let index = 0;
-      while (true) {
-        if (index < eventLog.length) {
-          yield structuredClone(eventLog[index++]!);
-          continue;
-        }
-        if (terminalEmitted) return;
-        if (observeOptions?.signal?.aborted) throw abortError();
-        await waitForChange(observeOptions?.signal);
-      }
-    },
-    async wait(waitOptions?: { signal?: AbortSignal }): Promise<RunBoundary> {
-      if (waitOptions?.signal?.aborted) throw abortError();
-      if (!waitOptions?.signal) return structuredClone(await doneDeferred.promise);
-      return structuredClone(await withAbort(doneDeferred.promise, waitOptions.signal));
-    },
-    async respondInteraction(interactionInput: {
-      interactionId: string;
-      input?: JsonValue;
-      cancel?: boolean;
-      metadata?: JsonObject;
-    }): Promise<void> {
-      throw new RuntimeError("input_request_conflict", {
-        runId,
-        interactionId: interactionInput.interactionId,
-        reason: "not_found",
-      });
-    },
-    async cancel(reason?: string): Promise<RunBoundary> {
-      if (terminalEmitted && terminalBoundary) return structuredClone(terminalBoundary);
-      callerCancelled = true;
-      cancelReason = reason ?? "Agent run stopped.";
-      if (!controller.signal.aborted) {
-        controller.abort(abortError(cancelReason));
-      }
-      return structuredClone(await doneDeferred.promise);
-    },
-  };
+function rowanPhaseMetadata(run: RunRecord): Record<string, unknown> | undefined {
+  const rowan = run.metadata?.rowan;
+  if (typeof rowan !== "object" || rowan === null || (rowan as { kind?: unknown }).kind !== "phase") return undefined;
+  return rowan as Record<string, unknown>;
 }
 
-async function prefixAssemblyFor(
-  host: DurableRunExecutorHost,
-  input: Readonly<{
-    messages: readonly Message[];
-    agent: AgentRecord;
-    turnToken: ConfigToken;
-    scope: ScopeRef | undefined;
-  }>,
-): Promise<ExtensionAssembly | undefined> {
-  const prefix = prefixContextConfiguration(input.messages);
-  if (prefix === undefined || prefix.token === input.turnToken) return undefined;
-  return (await host.configurationAssemblyFor(input.agent, prefix.token, input.scope))?.assembly;
+export function controlRunPhase(run: RunRecord): string | undefined {
+  const phase = rowanPhaseMetadata(run)?.phase;
+  return typeof phase === "string" && phase.length > 0 ? phase : undefined;
+}
+
+function controlRunPayload(run: RunRecord): JsonValue | undefined {
+  return rowanPhaseMetadata(run)?.payload as JsonValue | undefined;
+}
+
+export function isYieldingControlPhaseRun(run: RunRecord): boolean {
+  return rowanPhaseMetadata(run)?.yieldToInput === true;
+}
+
+export function isCompactControlRun(run: RunRecord): boolean {
+  return controlRunPhase(run) === COMPACT_PHASE_ID;
 }
 
 export async function resolveContextWindowForConfig(config: ConfigurationSnapshot): Promise<number> {
@@ -929,66 +608,18 @@ function compactSummary(payload: unknown): string | undefined {
 function compactOutputInstructions(payload: unknown): string | undefined {
   if (typeof payload !== "object" || payload === null || !("instructions" in payload)) return undefined;
   const instructions = (payload as { instructions?: unknown }).instructions;
-  return typeof instructions === "string" && instructions.trim().length > 0
-    ? instructions.trim()
-    : undefined;
+  return typeof instructions === "string" && instructions.trim().length > 0 ? instructions.trim() : undefined;
 }
 
 function isCompactionOutcome(payload: unknown): boolean {
-  return typeof payload === "object"
-    && payload !== null
-    && "kind" in payload
-    && (payload as { kind?: unknown }).kind === "context_compaction";
-}
-
-export function controlRunPhase(run: RunRecord): string | undefined {
-  const rowan = run.metadata?.rowan;
-  if (typeof rowan !== "object" || rowan === null) return undefined;
-  if ((rowan as { kind?: unknown }).kind !== "phase") return undefined;
-  const phase = (rowan as { phase?: unknown }).phase;
-  return typeof phase === "string" && phase.length > 0 ? phase : undefined;
-}
-
-function controlRunPayload(run: RunRecord): JsonValue | undefined {
-  const rowan = run.metadata?.rowan;
-  if (typeof rowan !== "object" || rowan === null) return undefined;
-  if ((rowan as { kind?: unknown }).kind !== "phase") return undefined;
-  return (rowan as { payload?: JsonValue }).payload;
-}
-
-export function isYieldingControlPhaseRun(run: RunRecord): boolean {
-  const rowan = run.metadata?.rowan;
-  return typeof rowan === "object"
-    && rowan !== null
-    && (rowan as { kind?: unknown }).kind === "phase"
-    && (rowan as { yieldToInput?: unknown }).yieldToInput === true;
-}
-
-export function isCompactControlRun(run: RunRecord): boolean {
-  return controlRunPhase(run) === COMPACT_PHASE_ID;
-}
-
-async function cancelQueuedBeforeClaim(host: DurableRunExecutorHost, run: RunRecord): Promise<void> {
-  await host.owned.cancelRun({
-    runId: run.id,
-    expectedRevision: run.revision,
-    reason: host.cancellationReasons.get(run.id) ?? "Agent run stopped.",
-  }).catch((error) => {
-    if (!(error instanceof RuntimeError) || !["run_state_conflict", "runtime_ownership_lost", "run_not_found"].includes(error.code)) {
-      throw error;
-    }
-  });
+  return typeof payload === "object" && payload !== null && (payload as { kind?: unknown }).kind === "context_compaction";
 }
 
 function promptMessage(run: RunRecord, prompt: string, sequence: number): AssistantMessage {
   return { id: createId("msg") as MessageId, agentId: run.agentId, runId: run.id, role: "assistant", content: prompt, sequenceWithinRun: sequence, createdAt: new Date().toISOString() };
 }
 
-function latestAssistant(
-  messages: readonly Message[],
-  historyLength: number,
-  interrupted = false,
-): AssistantMessage | undefined {
+function latestAssistant(messages: readonly Message[], historyLength: number, interrupted = false): AssistantMessage | undefined {
   const message = [...messages.slice(historyLength)].reverse().find(
     (candidate): candidate is AssistantMessage => candidate.role === "assistant",
   );
@@ -1002,20 +633,409 @@ function hasVisibleAssistantText(message: AssistantMessage): boolean {
     : message.content.some((part) => part.type === "text" && part.text.length > 0);
 }
 
-export async function executeDurableRun(
+async function prefixAssemblyFor(
   host: DurableRunExecutorHost,
-  run: RunRecord,
-): Promise<void> {
+  input: Readonly<{ messages: readonly Message[]; agent: AgentRecord; turnToken: ConfigToken; scope: ScopeRef | undefined }>,
+): Promise<ExtensionAssembly | undefined> {
+  const prefix = prefixContextConfiguration(input.messages);
+  if (prefix === undefined || prefix.token === input.turnToken) return undefined;
+  return (await host.configurationAssemblyFor(input.agent, prefix.token, input.scope))?.assembly;
+}
+
+async function cancelQueuedBeforeClaim(host: DurableRunExecutorHost, run: RunRecord): Promise<void> {
+  await host.owned.cancelRun({
+    runId: run.id,
+    expectedRevision: run.revision,
+    reason: host.cancellationReasons.get(run.id) ?? "Agent run stopped.",
+  }).catch((error) => {
+    if (!(error instanceof RuntimeError) || !OWNERSHIP_OR_STATE_CONFLICT.has(error.code)) throw error;
+  });
+}
+
+export async function startEphemeralRun(
+  host: EphemeralRunHost,
+  config: AgentConfiguration | ConfigurationSnapshot,
+  input: UserInput,
+  options: EphemeralRunOptions = {},
+): Promise<AgentRun> {
+  host.assertOpen();
+  if (
+    options.timeoutMs !== undefined
+    && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0 || options.timeoutMs > MAX_TIMEOUT_MS)
+  ) {
+    throw new RangeError(`timeoutMs must be a positive finite number no greater than ${MAX_TIMEOUT_MS}`);
+  }
+  assertStartOptions(options);
+  if (options.agentId !== undefined) assertEphemeralAgentId(options.agentId);
+  if (options.metadata !== undefined) assertMetadata(options.metadata, "metadata");
+  if (options.signal?.aborted) throw abortReason(options.signal);
+  if (options.signal != null && typeof options.signal.addEventListener !== "function") {
+    throw new TypeError("options.signal must be an AbortSignal");
+  }
+
+  const normalizedInput = normalizeUserInput(input);
+  const snapshot = isConfigurationSnapshot(config) ? config : resolveConfigurationSnapshot(host.resources, config);
+  const agentId = options.agentId ?? (createId("agent") as AgentId);
+  const runId = createId("run") as RunId;
+  const executionId = createId("exec") as ExecutionId;
+  const createdAt = createTimestamp();
+  let updatedAt = createdAt;
+  let revision = 1;
+  let eventSequence = 0;
+  let terminalBoundary: RunBoundary | undefined;
+  let terminalEmitted = false;
+  let toolCallCount = 0;
+  let lastOutput: AssistantMessage | undefined;
+
+  const messages: Message[] = [];
+  const emittedMessageIds = new Set<string>();
+  const eventLog: RunEvent[] = [];
+  const waiters = new Set<() => void>();
+  const doneDeferred = deferred<RunBoundary>();
+  const controller = new AbortController();
+  let lastCursor = `ephemeral:${runId}:0` as EventCursor;
+
+  const notifyWaiters = (): void => {
+    for (const wake of [...waiters]) {
+      waiters.delete(wake);
+      wake();
+    }
+  };
+  const pushEvent = (event: RunEvent): void => {
+    eventLog.push(event);
+    notifyWaiters();
+  };
+  const emitDurableLike = (payload: Record<string, unknown>): void => {
+    const cursor = `ephemeral:${runId}:${++eventSequence}` as EventCursor;
+    lastCursor = cursor;
+    pushEvent({
+      id: createId("evt") as EventId,
+      schemaVersion: 1,
+      cursor,
+      durability: "durable",
+      agentId,
+      runId,
+      runRevision: revision,
+      ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
+      createdAt: createTimestamp(),
+      ...payload,
+    } as unknown as RunEvent);
+  };
+  const commitMessage = (message: Message): void => {
+    if (emittedMessageIds.has(message.id)) return;
+    emittedMessageIds.add(message.id);
+    messages.push(message);
+    if (message.role === "assistant") {
+      lastOutput = message;
+      toolCallCount += countToolUses(message);
+    }
+    emitDurableLike({ kind: "message_committed", message });
+  };
+  const buildSnapshot = (): RunSnapshot => {
+    const base = {
+      runId,
+      agentId,
+      agentSequence: 0,
+      revision,
+      input: normalizedInput,
+      ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
+      ...(options.scope === undefined ? {} : { scope: options.scope }),
+      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+      ...(options.phasePayload === undefined ? {} : { phasePayload: options.phasePayload }),
+      ...(options.entryPhases === undefined ? {} : { entryPhases: options.entryPhases }),
+      messageCount: messages.length,
+      toolCallCount,
+      createdAt,
+      updatedAt,
+      cursor: lastCursor,
+    };
+    if (terminalBoundary?.type === "completed") {
+      return { ...base, state: "completed", outcome: terminalBoundary.outcome, ...(terminalBoundary.output === undefined ? {} : { output: terminalBoundary.output }) };
+    }
+    if (terminalBoundary?.type === "failed") return { ...base, state: "failed", failure: terminalBoundary.failure };
+    if (terminalBoundary?.type === "cancelled") {
+      return { ...base, state: "cancelled", ...(terminalBoundary.reason === undefined ? {} : { reason: terminalBoundary.reason }) };
+    }
+    return { ...base, state: "running" };
+  };
+
+  if (hasUserInput(normalizedInput)) {
+    const inputObject = typeof normalizedInput === "string" ? { content: normalizedInput } : normalizedInput;
+    commitMessage({
+      id: createId("msg") as MessageId,
+      agentId,
+      runId,
+      role: "user",
+      content: inputObject.content,
+      ...(inputObject.metadata ? { metadata: inputObject.metadata } : {}),
+      ...(snapshot.additionalContexts.length > 0 ? { contexts: snapshot.additionalContexts } : {}),
+      sequenceWithinRun: 0,
+      createdAt,
+    });
+  }
+  const initialHistory = [...messages];
+  emitDurableLike({ kind: "run_state_changed", from: null, to: "running" });
+
+  let callerCancelled = false;
+  let cancelReason: string | undefined;
+  let timeoutError: Error | undefined;
+  let started = false;
+  let endOutcome: unknown;
+  let archiveDir: string | undefined;
+  let finalBoundary: RunBoundary | undefined;
+
+  const setFailed = (failure: RunFailure): void => {
+    endOutcome = failureOutcome(failure.message, "failed");
+    finalBoundary = { type: "failed", failure };
+  };
+
+  const onCallerAbort = () => {
+    if (!controller.signal.aborted) controller.abort(abortReason(options.signal));
+  };
+  const callerAbortListenerAttached = options.signal != null;
+  if (callerAbortListenerAttached) options.signal!.addEventListener("abort", onCallerAbort, { once: true });
+  const cleanupController = host.registerController(controller);
+  const timer = options.timeoutMs === undefined ? undefined : setTimeout(() => {
+    if (controller.signal.aborted) return;
+    timeoutError = new Error(`Ephemeral run timed out after ${options.timeoutMs}ms.`);
+    timeoutError.name = "TimeoutError";
+    controller.abort(timeoutError);
+  }, options.timeoutMs);
+
+  const transientHandlers = createTransientEventHandlers(
+    runId,
+    executionId,
+    (event) => pushEvent(event as unknown as RunEvent),
+    () => !controller.signal.aborted,
+  );
+
+  const cleanupAndSettle = async (): Promise<void> => {
+    // Invariant: ALL cleanup MUST finish strictly BEFORE wait() resolves or observe() closes.
+    if (timer !== undefined) clearTimeout(timer);
+    if (callerAbortListenerAttached) options.signal?.removeEventListener?.("abort", onCallerAbort);
+    cleanupController();
+    if (started) {
+      await host.resources.extensionRunner.emitRunEnd({ runId, agentId, outcome: endOutcome }).catch(() => undefined);
+    }
+    host.resources.extensionRunner.dropRunState(runId);
+    if (archiveDir) await rm(archiveDir, { recursive: true, force: true }).catch(() => undefined);
+
+    const settled: RunBoundary = finalBoundary ?? {
+      type: "failed",
+      failure: { code: "execution_failed", message: "Ephemeral run ended unexpectedly." },
+    };
+    revision += 1;
+    updatedAt = createTimestamp();
+    terminalBoundary = settled;
+    if (settled.type === "completed") {
+      emitDurableLike({ kind: "run_state_changed", from: "running", to: "completed", outcome: settled.outcome, ...(settled.output === undefined ? {} : { output: settled.output }) });
+    } else if (settled.type === "failed") {
+      emitDurableLike({ kind: "run_state_changed", from: "running", to: "failed", failure: settled.failure });
+    } else if (settled.type === "cancelled") {
+      emitDurableLike({ kind: "run_state_changed", from: "running", to: "cancelled", ...(settled.reason === undefined ? {} : { reason: settled.reason }) });
+    }
+    terminalEmitted = true;
+    notifyWaiters();
+    doneDeferred.resolve(settled);
+  };
+
+  const settleError = (error: unknown): void => {
+    const msg = errorMessage(error);
+    if (timeoutError !== undefined && options.timeoutMs !== undefined) {
+      setFailed({ code: "timeout", message: timeoutError.message, timeoutMs: options.timeoutMs });
+    } else if (callerCancelled || controller.signal.aborted) {
+      const reason = cancelReason ?? (controller.signal.reason instanceof Error ? controller.signal.reason.message : msg);
+      endOutcome = failureOutcome(reason, "cancelled");
+      finalBoundary = { type: "cancelled", reason };
+    } else if (error instanceof RuntimeError && error.code === "configuration_unavailable") {
+      const message = typeof error.details?.reason === "string" && error.details.reason.length > 0 ? error.details.reason : error.message;
+      setFailed({ code: "configuration_unavailable", message });
+    } else {
+      setFailed({ code: "execution_failed", message: msg });
+    }
+  };
+
+  const runBackground = async (): Promise<void> => {
+    let plan: ResolvedTurnPlan;
+    try {
+      if (host.isClosed()) throw new RuntimeError("runtime_closed", null);
+      archiveDir = ephemeralArchiveDir(runId);
+      const modelRes = await resolveRunModelStream({
+        resolveModelStream: host.resolveModelStream,
+        snapshot,
+        agentId,
+        ...(options.metadata === undefined ? {} : { agentMetadata: options.metadata }),
+        runId,
+        ephemeral: true,
+        signal: controller.signal,
+      });
+      if (modelRes.kind === "unavailable") {
+        throw new RuntimeError("configuration_unavailable", { agentId, runId, retryable: false, reason: modelRes.reason });
+      }
+      if (modelRes.kind === "deferred") {
+        throw new RuntimeError("configuration_unavailable", {
+          agentId,
+          runId,
+          retryable: true,
+          reason: `Model stream resolution deferred${modelRes.retryAfterMs === undefined ? "" : ` for ${modelRes.retryAfterMs}ms`}.`,
+        });
+      }
+      plan = await prepareTurn({
+        snapshot,
+        extensionRunner: host.resources.extensionRunner,
+        userInput: normalizedInput,
+        toolArchiveDir: archiveDir,
+        ...(options.scope === undefined ? {} : { scope: options.scope }),
+        ...(modelRes.kind === "available" ? { resolvedModelStream: modelRes.resolved } : {}),
+        ...(options.phasePayload === undefined ? {} : { initialPhasePayload: options.phasePayload }),
+        ...(options.entryPhases === undefined ? {} : { entryPhases: options.entryPhases }),
+      });
+    } catch (error) {
+      settleError(error);
+      await cleanupAndSettle();
+      return;
+    }
+
+    await runTurn(plan, {
+      buildContext: () => buildExecutionModelContext({
+        assembly: plan.assembly,
+        mode: plan.mode,
+        ...(plan.phaseRegistry === undefined ? {} : { phaseRegistry: plan.phaseRegistry }),
+        messages: initialHistory,
+      }).context,
+      beforeExecute: async () => {
+        if (controller.signal.aborted) throw controller.signal.reason ?? abortReason();
+        if (host.isClosed()) throw new RuntimeError("runtime_closed", null);
+        await emitRunStartEvent(host.resources.extensionRunner, runId, agentId, input, options.metadata);
+        started = true;
+      },
+      turnOptions: () => ({
+        execution: {
+          agentId,
+          runId,
+          executionId,
+          input: typeof normalizedInput === "string" ? normalizedInput : normalizedInput.content,
+          ...(options.metadata === undefined ? {} : { runMetadata: options.metadata }),
+          ...(options.scope === undefined ? {} : { scope: options.scope }),
+          ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+        },
+        ...(snapshot.maxAttempts === undefined ? {} : { maxAttempts: snapshot.maxAttempts }),
+        signal: controller.signal,
+        onMessage: async (message) => { commitMessage(message); },
+        ...transientHandlers,
+      }),
+      abortSignal: controller.signal,
+      abortOnSignal: true,
+      isCancelled: () => controller.signal.aborted,
+      settleCancelled: () => { throw controller.signal.reason ?? abortReason(); },
+      settleInputRequired: () => setFailed({ code: "execution_failed", message: "Ephemeral run cannot suspend for input_required; use a durable Run instead." }),
+      settleCompleted: (result) => {
+        for (const message of result.messages.slice(initialHistory.length)) commitMessage(message);
+        const usage = computeRunUsage(messages);
+        endOutcome = result.outcome;
+        finalBoundary = {
+          type: "completed",
+          outcome: result.outcome,
+          ...(lastOutput === undefined ? {} : { output: lastOutput }),
+          ...(usage === undefined ? {} : { usage }),
+        };
+      },
+      settleFailed: (result) => setFailed({ code: "execution_failed", message: errorMessage(result.error) }),
+      settleError,
+      cleanup: cleanupAndSettle,
+    });
+  };
+
+  const backgroundTask = runBackground();
+  const cleanupTask = host.registerTask(backgroundTask);
+  void backgroundTask.finally(cleanupTask);
+
+  const waitForChange = (signal?: AbortSignal): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) { reject(abortError()); return; }
+      const wake = () => { signal?.removeEventListener("abort", onAbort); resolve(); };
+      const onAbort = () => { waiters.delete(wake); reject(abortError()); };
+      waiters.add(wake);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+
+  return {
+    id: runId,
+    async snapshot(): Promise<RunSnapshot> { return structuredClone(buildSnapshot()); },
+    async messages(): Promise<readonly Message[]> { return structuredClone(messages); },
+    async *observe(observeOptions?: { after?: EventCursor; signal?: AbortSignal }): AsyncIterable<RunEvent> {
+      if (observeOptions?.after !== undefined) {
+        throw new TypeError("Ephemeral runs do not support durable observe cursors (options.after).");
+      }
+      let index = 0;
+      while (true) {
+        if (index < eventLog.length) { yield structuredClone(eventLog[index++]!); continue; }
+        if (terminalEmitted) return;
+        if (observeOptions?.signal?.aborted) throw abortError();
+        await waitForChange(observeOptions?.signal);
+      }
+    },
+    async wait(waitOptions?: { signal?: AbortSignal }): Promise<RunBoundary> {
+      if (waitOptions?.signal?.aborted) throw abortError();
+      return structuredClone(waitOptions?.signal ? await withAbort(doneDeferred.promise, waitOptions.signal) : await doneDeferred.promise);
+    },
+    async respondInteraction(interactionInput: { interactionId: string; input?: JsonValue; cancel?: boolean; metadata?: JsonObject }): Promise<void> {
+      throw new RuntimeError("input_request_conflict", { runId, interactionId: interactionInput.interactionId, reason: "not_found" });
+    },
+    async cancel(reason?: string): Promise<RunBoundary> {
+      if (terminalEmitted && terminalBoundary) return structuredClone(terminalBoundary);
+      callerCancelled = true;
+      cancelReason = reason ?? "Agent run stopped.";
+      if (!controller.signal.aborted) controller.abort(abortError(cancelReason));
+      return structuredClone(await doneDeferred.promise);
+    },
+  };
+}
+
+export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRecord): Promise<void> {
   let claim: RunClaim | undefined;
   let executionRevision = run.revision;
   let toolQueue = Promise.resolve();
+  const bumpRevision = (revision: number): void => {
+    if (revision > executionRevision) executionRevision = revision;
+  };
+  const queueToolWork = <T>(work: () => Promise<T>): Promise<T> => {
+    const task = toolQueue.then(work);
+    toolQueue = task.then(() => undefined, () => undefined);
+    return task;
+  };
+  const settleOuterError = async (error: unknown): Promise<void> => {
+    if (!claim && error instanceof RuntimeError && OWNERSHIP_OR_STATE_CONFLICT.has(error.code)) return;
+    if (!claim) throw error;
+    host.cancelLiveInteractions(run.id, errorMessage(error));
+    await toolQueue;
+    if (host.cancellationRequested.has(run.id)) {
+      const reason = host.cancellationReasons.get(run.id) ?? "Agent run stopped.";
+      await host.owned.cancelRun({ runId: run.id, expectedRevision: executionRevision, reason }).catch(() => undefined);
+      await host.handleRunEnd(run.id, run.agentId, failureOutcome(reason, "cancelled"));
+      return;
+    }
+    const failure: RunFailure = { code: "execution_failed", message: errorMessage(error) };
+    const committed = await host.owned.commitOutcome({
+      runId: run.id,
+      execution: claim.execution,
+      expectedRevision: executionRevision,
+      failure,
+    }).catch(async (commitError) => {
+      await host.owned.cancelRun({
+        runId: run.id,
+        reason: commitError instanceof Error ? commitError.message : "Run failure could not be committed.",
+      }).catch(() => undefined);
+      return undefined;
+    });
+    await host.handleRunEnd(run.id, run.agentId, { ...failureOutcome(failure.message, "failed"), error: committed?.failure ?? failure });
+  };
+
   try {
     const agent = await host.requireAgent(run.agentId);
     let token = run.pinnedConfigToken ?? agent.currentConfigToken;
-    if (!token) {
-      await host.failQueued(run, "Agent has no Config Token.");
-      return;
-    }
+    if (!token) { await host.failQueued(run, "Agent has no Config Token."); return; }
+
     let resolution;
     try {
       resolution = await host.commands.resolve({ agent, token });
@@ -1027,19 +1047,13 @@ export async function executeDurableRun(
       setTimeout(() => void host.pump(), Math.min(1_000, Math.max(0, resolution.retryAfterMs ?? DEFAULT_POLL_MS)));
       return;
     }
-    if (resolution.kind === "unavailable") {
-      await host.failQueued(run, resolution.reason);
-      return;
-    }
+    if (resolution.kind === "unavailable") { await host.failQueued(run, resolution.reason); return; }
+
     let resolvedConfig = resolution.config;
     if (!isConfigurationSnapshot(resolvedConfig)) {
       try {
         const snapshot = host.resolveConfig(resolvedConfig);
-        token = await host.commands.ensureSnapshotForDigest({
-          agent,
-          config: snapshot,
-          operationId: `run-snapshot:${run.id}`,
-        });
+        token = await host.commands.ensureSnapshotForDigest({ agent, config: snapshot, operationId: `run-snapshot:${run.id}` });
         resolvedConfig = snapshot;
       } catch (error) {
         await host.failQueued(run, error instanceof Error ? error.message : "Configuration Snapshot failed.");
@@ -1047,47 +1061,35 @@ export async function executeDurableRun(
       }
     }
     const config = host.resolveConfig(resolvedConfig);
-    let resolvedModelStream: Readonly<{ model: ModelRef; stream: StreamFn }> | undefined;
-    let resolvedContextWindow: number | undefined;
+
+    let resolvedModelStream: ResolvedModelStream | undefined;
     if (!config.stream && host.resolveModelStream) {
       const preparationController = new AbortController();
       const unregisterPreparation = host.registerPreparationController(run.id, preparationController);
-      if (host.isClosed() || host.cancellationRequested.has(run.id)) {
-        preparationController.abort();
-      }
+      if (host.isClosed() || host.cancellationRequested.has(run.id)) preparationController.abort();
       try {
-        const modelResolution = await host.resolveModelStream({
+        const modelRes = await resolveRunModelStream({
+          resolveModelStream: host.resolveModelStream,
+          snapshot: config,
           agentId: agent.id,
           ...(agent.metadata === undefined ? {} : { agentMetadata: agent.metadata }),
           runId: run.id,
-          snapshot: config,
           ephemeral: false,
           signal: preparationController.signal,
         });
         if (host.isClosed() || host.cancellationRequested.has(run.id)) {
-          if (host.cancellationRequested.has(run.id) && !host.isClosed()) {
-            await cancelQueuedBeforeClaim(host, run);
-          }
+          if (host.cancellationRequested.has(run.id) && !host.isClosed()) await cancelQueuedBeforeClaim(host, run);
           return;
         }
-        if (modelResolution?.kind === "unavailable") {
-          await host.failQueued(run, modelResolution.reason);
+        if (modelRes.kind === "unavailable") { await host.failQueued(run, modelRes.reason); return; }
+        if (modelRes.kind === "deferred") {
+          setTimeout(() => void host.pump(), Math.min(MAX_TIMEOUT_MS, Math.max(0, modelRes.retryAfterMs ?? DEFAULT_POLL_MS)));
           return;
         }
-        if (modelResolution?.kind === "deferred") {
-          const retryAfterMs = Math.min(2_147_483_647, Math.max(0, modelResolution.retryAfterMs ?? DEFAULT_POLL_MS));
-          setTimeout(() => void host.pump(), retryAfterMs);
-          return;
-        }
-        if (modelResolution?.kind === "available") {
-          resolvedModelStream = { model: modelResolution.model, stream: modelResolution.stream };
-          resolvedContextWindow = modelResolution.contextWindow;
-        }
+        if (modelRes.kind === "available") resolvedModelStream = modelRes.resolved;
       } catch (error) {
         if (host.isClosed() || host.cancellationRequested.has(run.id)) {
-          if (host.cancellationRequested.has(run.id) && !host.isClosed()) {
-            await cancelQueuedBeforeClaim(host, run);
-          }
+          if (host.cancellationRequested.has(run.id) && !host.isClosed()) await cancelQueuedBeforeClaim(host, run);
           return;
         }
         await host.failQueued(run, error instanceof Error ? error.message : "Model stream resolution failed.");
@@ -1096,34 +1098,24 @@ export async function executeDurableRun(
         unregisterPreparation();
       }
     }
+
     const controlPhase = controlRunPhase(run);
     const controlPayload = controlRunPayload(run);
-    if (!controlPhase
-      && config.resources.phases?.phases.has(COMPACT_PHASE_ID)
-      && !host.autoCompactionRuns.has(run.id)) {
-      const contextWindow = resolvedContextWindow ?? await resolveContextWindowForConfig(config);
+    if (!controlPhase && config.resources.phases?.phases.has(COMPACT_PHASE_ID) && !host.autoCompactionRuns.has(run.id)) {
+      const contextWindow = resolvedModelStream?.contextWindow ?? await resolveContextWindowForConfig(config);
       const status = await host.owned.contextStatus(run.agentId, contextWindow);
-      const inputTokens = estimateRunInputTokens(run.input);
-      if (status.thresholdTokens > 0 && status.tokens + inputTokens >= status.thresholdTokens) {
+      if (status.thresholdTokens > 0 && status.tokens + estimateRunInputTokens(run.input) >= status.thresholdTokens) {
         host.autoCompactionRuns.add(run.id);
         await host.owned.createRun({
           agentId: run.agentId,
           input: "",
-          metadata: {
-            rowan: {
-              kind: "phase",
-              phase: "compact",
-              payload: {
-                trigger: "auto",
-                sourceRunId: String(run.id),
-              },
-            },
-          },
+          metadata: { rowan: { kind: "phase", phase: "compact", payload: { trigger: "auto", sourceRunId: String(run.id) } } },
           idempotencyKey: `auto-compact:${run.id}`,
         });
         return;
       }
     }
+
     const archiveDir = host.archiveDirFor(run.agentId);
     const assembly = assembleRegisteredExtensions(config, host.resources.extensionRunner, {
       ...(archiveDir === undefined ? {} : { toolArchiveDir: archiveDir }),
@@ -1132,15 +1124,14 @@ export async function executeDurableRun(
     const turnView = configurationView(assembly.context);
     let configuration: import("../runtime-events").ContextConfiguration | undefined;
     if ((!controlPhase || hasUserInput(run.input)) && !run.checkpoint && !run.initialMessageId) {
-      const previousMessages = await host.owned.contextMessages(run.agentId);
       configuration = await decideContextConfiguration({
-        messages: previousMessages,
+        messages: await host.owned.contextMessages(run.agentId),
         token,
         view: turnView,
-        resolveView: async (configToken) =>
-          (await host.configurationAssemblyFor(agent, configToken, run.scope))?.view,
+        resolveView: async (configToken) => (await host.configurationAssemblyFor(agent, configToken, run.scope))?.view,
       });
     }
+
     const executionId = createId("exec") as ExecutionId;
     claim = await host.owned.claimRun({
       runId: run.id,
@@ -1148,16 +1139,15 @@ export async function executeDurableRun(
       executionId,
       configToken: token,
       ...(configuration === undefined ? {} : { configuration }),
-      ...(config.additionalContexts && config.additionalContexts.length > 0
-        ? { additionalContexts: config.additionalContexts }
-        : {}),
+      ...(config.additionalContexts && config.additionalContexts.length > 0 ? { additionalContexts: config.additionalContexts } : {}),
     });
     executionRevision = claim.run.revision;
+    const activeClaim = claim;
     const controller = new AbortController();
     host.executions.set(run.id, {
       controller,
       executionId,
-      onRevision: (revision) => { if (revision > executionRevision) executionRevision = revision; },
+      onRevision: bumpRevision,
       reservedToolCalls: new Set(),
       startedToolCalls: new Set(),
       providerToolCalls: new Map(),
@@ -1165,70 +1155,43 @@ export async function executeDurableRun(
     if (host.cancellationRequested.has(run.id)) controller.abort();
     if (!host.startedRuns.has(run.id)) {
       host.startedRuns.add(run.id);
-      const turn: JsonObject =
-        typeof run.input === "object" && run.input !== null && !Array.isArray(run.input)
-          ? (run.input as JsonObject)
-          : {};
-      await host.resources.extensionRunner.emitRunStart({
-        runId: run.id,
-        agentId: run.agentId,
-        metadata: (run.metadata ?? {}) as Readonly<Record<string, unknown>>,
-        turn,
-      });
+      await emitRunStartEvent(host.resources.extensionRunner, run.id, run.agentId, run.input, run.metadata);
     }
-    toolQueue = Promise.resolve();
+
     const plan = await prepareTurn({
       snapshot: config,
       extensionRunner: host.resources.extensionRunner,
       userInput: run.input,
       assembly,
-      ...(resolvedModelStream === undefined
-        ? {}
-        : {
-            resolvedModelStream: {
-              ...resolvedModelStream,
-              ...(resolvedContextWindow === undefined ? {} : { contextWindow: resolvedContextWindow }),
-            },
-          }),
+      ...(resolvedModelStream === undefined ? {} : { resolvedModelStream }),
       ...(controlPhase === undefined ? {} : { controlPhase }),
-      ...(claim!.run.phasePayload !== undefined || controlPayload !== undefined
-        ? { initialPhasePayload: claim!.run.phasePayload ?? controlPayload }
+      ...(activeClaim.run.phasePayload !== undefined || controlPayload !== undefined
+        ? { initialPhasePayload: activeClaim.run.phasePayload ?? controlPayload }
         : {}),
-      ...(claim!.run.entryPhases === undefined ? {} : { entryPhases: claim!.run.entryPhases }),
+      ...(activeClaim.run.entryPhases === undefined ? {} : { entryPhases: activeClaim.run.entryPhases }),
     });
-    const { model, stream, phaseRegistry } = plan;
+    const { model, phaseRegistry } = plan;
     if (controlPhase && !phaseRegistry?.phases.has(controlPhase)) {
-      const failure: RunFailure = {
-        code: "execution_failed",
-        message: `Phase "${controlPhase}" not found in Configuration Snapshot.`,
-      };
-      const committed = await host.owned.commitOutcome({
-        runId: run.id,
-        execution: claim.execution,
-        expectedRevision: executionRevision,
-        failure,
-      });
-      host.transientEvents.clear(run.id, claim.execution.executionId);
-      await host.handleRunEnd(run.id, run.agentId, {
-        id: createId("out"),
-        status: "failed",
-        message: failure.message,
-        error: committed.failure ?? failure,
-      });
+      const failure: RunFailure = { code: "execution_failed", message: `Phase "${controlPhase}" not found in Configuration Snapshot.` };
+      const committed = await host.owned.commitOutcome({ runId: run.id, execution: activeClaim.execution, expectedRevision: executionRevision, failure });
+      host.transientEvents.clear(run.id, activeClaim.execution.executionId);
+      await host.handleRunEnd(run.id, run.agentId, { ...failureOutcome(failure.message, "failed"), error: committed.failure ?? failure });
       return;
     }
-    let modelMessages = await host.owned.contextMessages(run.agentId);
+
     const turnDigest = configurationDigest(turnView);
+    const isActiveExecution = () => host.executions.get(run.id)?.executionId === activeClaim.execution.executionId;
+    const canPublish = () => !host.isClosed() && !controller.signal.aborted && isActiveExecution();
     let executionTools: ExecutionToolConfig = {
       tools: assembly.context.tools,
       beforeToolCall: assembly.beforeToolCall,
       afterToolCall: assembly.afterToolCall,
     };
-    const buildExecutionContext = async (messages: readonly Message[], phaseId?: string) => {
+    const buildExecutionContext = async (messages: readonly Message[], phaseId?: string): Promise<AgentContext> => {
       const prefix = await prefixAssemblyFor(host, {
         messages,
         agent,
-        turnToken: claim!.run.pinnedConfigToken ?? token,
+        turnToken: activeClaim.run.pinnedConfigToken ?? token,
         scope: run.scope,
       });
       const built = buildExecutionModelContext({
@@ -1240,102 +1203,223 @@ export async function executeDurableRun(
         ...(controlPhase === undefined ? {} : { controlPhase }),
         ...(phaseId === undefined ? {} : { phaseId }),
       });
-      executionTools = {
-        tools: built.tools,
-        beforeToolCall: assembly.beforeToolCall,
-        afterToolCall: assembly.afterToolCall,
-      };
+      executionTools = { tools: built.tools, beforeToolCall: assembly.beforeToolCall, afterToolCall: assembly.afterToolCall };
       return built.context;
     };
-    let executionContext = await buildExecutionContext(modelMessages);
-    let phaseVisit = (await host.owned.listEvents())
-      .filter((event) => event.runId === run.id && event.kind === "phase_entered").length;
-    const executeModel = (context: Awaited<ReturnType<typeof buildExecutionContext>>) => executeTurn(plan, {
-      context,
-      execution: {
-        agentId: run.agentId,
-        runId: run.id,
-        executionId: claim!.execution.executionId,
-        input: typeof run.input === "string" ? run.input : run.input.content,
-        ...(agent.metadata === undefined ? {} : { agentMetadata: agent.metadata }),
-        ...(run.metadata === undefined ? {} : { runMetadata: run.metadata }),
-        ...(run.scope === undefined ? {} : { scope: run.scope }),
-        ...(run.cwd === undefined ? {} : { cwd: run.cwd }),
+    let phaseVisit = (await host.owned.listEvents()).filter((event) => event.runId === run.id && event.kind === "phase_entered").length;
+
+    const transientHandlers = createTransientEventHandlers(
+      run.id,
+      activeClaim.execution.executionId,
+      (event) => host.transientEvents.publish(event),
+      canPublish,
+      {
+        shouldEmitPhaseStatus: isActiveExecution,
+        onToolReportRecord: (event) => void queueToolWork(async () => {
+          if (!canPublish()) return;
+          const recorded = await host.owned.recordToolCall({
+            runId: run.id,
+            execution: activeClaim.execution,
+            update: event.update,
+            external: true,
+            ...(event.contentIndex === undefined ? {} : { contentIndex: event.contentIndex }),
+          });
+          executionRevision = recorded.runRevision;
+        }),
       },
-      maxAttempts: config.maxAttempts,
-      checkpoint: claim!.run.checkpoint,
-      interactionAnswers: claim!.run.interactionAnswers,
-      signal: controller.signal,
-      afterPhase: async (phaseId, output) => {
-        const extAfter = assembly.afterPhase ? await assembly.afterPhase(phaseId, output) : {};
-        const effectiveOutput = extAfter.output ?? output;
-        if (
-          !extAfter.abort
-          && (phaseId === COMPACT_PHASE_ID || isCompactionOutcome(effectiveOutput.payload))
-        ) {
-          const active = host.executions.get(run.id);
-          if (
-            active?.executionId === claim!.execution.executionId
-            && !host.cancellationRequested.has(run.id)
-            && !controller.signal.aborted
-          ) {
+    );
+
+    const runBatch = async (
+      input: Readonly<{
+        toolCalls: Parameters<ToolBatchRunner>[0]["toolCalls"];
+        contentBlocks: Parameters<ToolBatchRunner>[0]["contentBlocks"];
+        driver: Parameters<ToolBatchRunner>[0]["driver"];
+        options: Parameters<ToolBatchRunner>[0]["options"];
+        model?: ModelRef;
+        usage?: Parameters<ToolBatchRunner>[0]["usage"];
+        phase?: Parameters<ToolBatchRunner>[0]["phase"];
+        providerInitiated?: boolean;
+        interactionIds?: string[];
+      }>,
+    ) => {
+      const execution = await host.tools.executeToolBatch({
+        run,
+        agentMetadata: agent.metadata,
+        execution: activeClaim.execution,
+        expectedRevision: executionRevision,
+        toolConfig: executionTools,
+        toolCalls: input.toolCalls,
+        contentBlocks: input.contentBlocks,
+        signal: controller.signal,
+        driver: input.driver,
+        options: input.options,
+        ...(input.providerInitiated ? { providerInitiated: true, interactionIds: input.interactionIds } : {}),
+        model: input.model ?? model,
+        usage: input.usage,
+        phase: input.phase,
+        onRevision: (rev) => { executionRevision = rev; },
+      });
+      executionRevision = execution.revision;
+      return execution.results;
+    };
+
+    const failToolCall = async (toolCallId: ToolCallId, name: string, error: string): Promise<void> => {
+      const committed = await host.owned.commitToolResult({
+        runId: run.id,
+        execution: activeClaim.execution,
+        expectedRevision: executionRevision,
+        toolCallId,
+        state: "failed",
+        result: { ok: false, content: null, error },
+        title: name,
+        kind: "other",
+      });
+      executionRevision = committed.run.revision;
+    };
+
+    const runtimePort: AgentRuntimePort = {
+      interact: (request) => host.liveInteract(run.id, request, controller.signal, activeClaim.execution, executionRevision, bumpRevision),
+      delegate: (options) => host.delegate(run.agentId, options),
+      tools: ({ toolCall, contentBlocks, driver, options, providerInitiated, model: callModel, usage: callUsage, phase: callPhase }: ToolRunnerInput) =>
+        queueToolWork(async () => {
+          if (!providerInitiated) {
+            return (await runBatch({ toolCalls: [toolCall], contentBlocks, driver, options, model: callModel, usage: callUsage, phase: callPhase }))[0]!;
+          }
+          const interactionIds: string[] = [];
+          try {
+            while (true) {
+              try {
+                return (await runBatch({ toolCalls: [toolCall], contentBlocks, driver, options, model: callModel, usage: callUsage, phase: callPhase, providerInitiated: true, interactionIds }))[0]!;
+              } catch (error) {
+                if (error instanceof RunInteractionBoundary) {
+                  try {
+                    for (const interaction of error.interactions) {
+                      interactionIds.push(interaction.id);
+                      const answer = await host.liveInteract(run.id, interaction, controller.signal, activeClaim.execution, executionRevision, bumpRevision);
+                      driver?.answer?.(interaction.id, answer);
+                    }
+                    driver?.clearCheckpoint();
+                    continue;
+                  } catch (waitError) {
+                    const active = host.executions.get(run.id);
+                    const toolCallId = active?.providerToolCalls.get(toolCall.id) ?? (error.interactions[0]?.toolCallId as ToolCallId);
+                    const isCancel = waitError instanceof RunInteractionCancelledError;
+                    const reason = isCancel ? waitError.message : "Tool execution aborted.";
+                    if (toolCallId) {
+                      await failToolCall(toolCallId, toolCall.name, reason);
+                      if (options?.onUpdate) {
+                        try {
+                          options.onUpdate(createMergedToolCall(toolCallId, "failed", { rawInput: toolCallArgs(toolCall) }, toolCall.name, "other"));
+                        } catch (err) {
+                          console.warn("Error in tool call onUpdate callback:", err);
+                        }
+                      }
+                    }
+                    if (!controller.signal.aborted && isCancel) return { ok: false as const, content: null, error: reason };
+                    throw waitError;
+                  }
+                }
+                const active = host.executions.get(run.id);
+                const toolCallId = active?.providerToolCalls.get(toolCall.id);
+                if (toolCallId && (active?.reservedToolCalls.has(toolCallId) || active?.startedToolCalls.has(toolCallId))) {
+                  await failToolCall(toolCallId, toolCall.name, error instanceof Error ? error.message : "Tool execution failed.").catch(() => undefined);
+                }
+                throw error;
+              }
+            }
+          } finally {
+            driver?.clearCheckpoint();
+            for (const id of interactionIds) driver?.clearAnswer?.(id);
+            host.executions.get(run.id)?.providerToolCalls.delete(toolCall.id);
+          }
+        }),
+      toolsBatch: ({ toolCalls, contentBlocks, driver, options, model: batchModel, usage: batchUsage, phase: batchPhase }: Parameters<ToolBatchRunner>[0]) =>
+        queueToolWork(() => runBatch({ toolCalls, contentBlocks, driver, options, model: batchModel, usage: batchUsage, phase: batchPhase })),
+    };
+
+    const commitOutcomeAndEnd = async (
+      failure: RunFailure | undefined,
+      outcome: Parameters<OwnedStore["commitOutcome"]>[0]["outcome"] | undefined,
+      output: AssistantMessage | undefined,
+      preserveTransient = false,
+    ): Promise<void> => {
+      const committed = await host.owned.commitOutcome({
+        runId: run.id,
+        execution: activeClaim.execution,
+        expectedRevision: executionRevision,
+        ...(failure === undefined ? {} : { failure }),
+        ...(outcome === undefined ? {} : { outcome }),
+        ...(output === undefined ? {} : { output }),
+      });
+      host.transientEvents.clear(run.id, activeClaim.execution.executionId, preserveTransient);
+      await host.handleRunEnd(
+        run.id,
+        run.agentId,
+        failure ? { ...failureOutcome(failure.message, "failed"), error: committed.failure ?? failure } : outcome,
+      );
+    };
+
+    await runTurn(plan, {
+      buildContext: async () => buildExecutionContext(await host.owned.contextMessages(run.agentId)),
+      turnOptions: () => ({
+        execution: {
+          agentId: run.agentId,
+          runId: run.id,
+          executionId: activeClaim.execution.executionId,
+          input: typeof run.input === "string" ? run.input : run.input.content,
+          ...(agent.metadata === undefined ? {} : { agentMetadata: agent.metadata }),
+          ...(run.metadata === undefined ? {} : { runMetadata: run.metadata }),
+          ...(run.scope === undefined ? {} : { scope: run.scope }),
+          ...(run.cwd === undefined ? {} : { cwd: run.cwd }),
+        },
+        maxAttempts: config.maxAttempts,
+        checkpoint: activeClaim.run.checkpoint,
+        interactionAnswers: activeClaim.run.interactionAnswers,
+        signal: controller.signal,
+        retryDelayMs: host.retryDelayMs,
+        onContext: assembly.setContext,
+        runtime: runtimePort,
+        afterPhase: async (phaseId, output) => {
+          const extAfter = assembly.afterPhase ? await assembly.afterPhase(phaseId, output) : {};
+          const effectiveOutput = extAfter.output ?? output;
+          if (!extAfter.abort && (phaseId === COMPACT_PHASE_ID || isCompactionOutcome(effectiveOutput.payload))
+            && isActiveExecution() && !host.cancellationRequested.has(run.id) && !controller.signal.aborted) {
             const summary = compactSummary(effectiveOutput.payload);
-            const instructions = compactOutputInstructions(effectiveOutput.payload);
             if (summary) {
-              const covered = claim!.history.at(-1);
+              const covered = activeClaim.history.at(-1);
+              const instructions = compactOutputInstructions(effectiveOutput.payload);
               const record: ContextCompactionRecord = {
                 id: createId("compact"),
                 agentId: run.agentId,
                 summary,
                 ...(covered ? { coveredThrough: { messageId: covered.id, sequence: covered.sequenceWithinRun } } : {}),
                 ...(instructions ? { instructions } : {}),
-                ...(claim!.run.pinnedConfigToken === undefined
+                ...(activeClaim.run.pinnedConfigToken === undefined
                   ? {}
-                  : { configuration: { token: claim!.run.pinnedConfigToken, digest: turnDigest } }),
+                  : { configuration: { token: activeClaim.run.pinnedConfigToken, digest: turnDigest } }),
                 createdAt: new Date().toISOString(),
               };
               await host.owned.commitContextCompaction(record);
             }
           }
-        }
-        return extAfter;
-      },
-      onPhaseEntered: async (phaseId) => {
-        const active = host.executions.get(run.id);
-        if (active?.executionId !== claim!.execution.executionId) return;
-        const entered = await host.owned.commitPhaseEntered({
-          runId: run.id,
-          execution: claim!.execution,
-          expectedRevision: executionRevision,
-          phaseId,
-          visit: ++phaseVisit,
-        });
-        executionRevision = entered.revision;
-      },
-      onPhaseStatus: (phaseId, status) => {
-        const active = host.executions.get(run.id);
-        if (active?.executionId !== claim!.execution.executionId) return;
-        host.transientEvents.publish({
-          kind: "phase_status",
-          durability: "transient",
-          runId: run.id,
-          executionId: claim!.execution.executionId,
-          phaseId,
-          status,
-        });
-      },
-      onParallelPhaseOutput: (message, invocation) => {
-        // Serialised with Tool commits: concurrent Phases share one execution revision.
-        const task = toolQueue.then(async () => {
-          const active = host.executions.get(run.id);
-          if (
-            host.isClosed()
-            || controller.signal.aborted
-            || active?.executionId !== claim!.execution.executionId
-          ) return;
+          return extAfter;
+        },
+        onPhaseEntered: async (phaseId) => {
+          if (!isActiveExecution()) return;
+          const entered = await host.owned.commitPhaseEntered({
+            runId: run.id,
+            execution: activeClaim.execution,
+            expectedRevision: executionRevision,
+            phaseId,
+            visit: ++phaseVisit,
+          });
+          executionRevision = entered.revision;
+        },
+        onParallelPhaseOutput: (message, invocation) => queueToolWork(async () => {
+          if (!canPublish()) return;
           const committed = await host.owned.commitPhaseOutput({
             runId: run.id,
-            execution: claim!.execution,
+            execution: activeClaim.execution,
             expectedRevision: executionRevision,
             message: {
               ...(message as AssistantMessage),
@@ -1351,423 +1435,76 @@ export async function executeDurableRun(
             },
           });
           executionRevision = committed.revision;
-        });
-        toolQueue = task.then(() => undefined, () => undefined);
-        return task;
+        }),
+        ...transientHandlers,
+      }),
+      recoverFromFailure: async (result, context, rerun) => {
+        if (controlPhase || !config.resources.phases?.phases.has(COMPACT_PHASE_ID) || !isContextOverflowError(result.error)) {
+          return { result, context };
+        }
+        const compactContext = await buildExecutionContext(await host.owned.contextMessages(run.agentId), COMPACT_PHASE_ID);
+        const compactResult = await rerun(compactContext);
+        if (compactResult.type !== "completed" || !compactSummary(compactResult.outcome.payload)) {
+          return { result, context };
+        }
+        const nextContext = await buildExecutionContext(await host.owned.contextMessages(run.agentId));
+        return { result: await rerun(nextContext), context: nextContext };
       },
-      onMessageDelta: (event) => {
-        const active = host.executions.get(run.id);
-        if (
-          host.isClosed()
-          || controller.signal.aborted
-          || active?.executionId !== claim!.execution.executionId
-        ) return;
-        host.transientEvents.publish({
-          kind: "message_delta",
-          durability: "transient",
-          runId: run.id,
-          executionId: claim!.execution.executionId,
-          messageId: event.messageId as MessageId,
-          offset: event.offset,
-          text: event.text,
-        });
+      beforeSettle: async (result) => {
+        if (result.type !== "input_required") {
+          host.cancelLiveInteractions(run.id, result.type === "failed" ? errorMessage(result.error, "Model execution failed.") : "Run ended.");
+        }
+        await toolQueue;
       },
-      onThinkingDelta: (event) => {
-        const active = host.executions.get(run.id);
-        if (
-          host.isClosed()
-          || controller.signal.aborted
-          || active?.executionId !== claim!.execution.executionId
-        ) return;
-        host.transientEvents.publish({
-          kind: "thinking_delta",
-          durability: "transient",
-          runId: run.id,
-          executionId: claim!.execution.executionId,
-          messageId: event.messageId as MessageId,
-          blockIndex: event.blockIndex,
-          offset: event.offset,
-          text: event.text,
-        });
-      },
-      onToolCallDelta: (event) => {
-        const active = host.executions.get(run.id);
-        if (
-          host.isClosed()
-          || controller.signal.aborted
-          || active?.executionId !== claim!.execution.executionId
-        ) return;
-        host.transientEvents.publish({
-          kind: "tool_call_delta",
-          durability: "transient",
-          runId: run.id,
-          executionId: claim!.execution.executionId,
-          messageId: event.messageId as MessageId,
-          providerToolCallId: event.providerToolCallId,
-          toolName: event.toolName,
-          arguments: event.arguments,
-          args: event.args,
-        });
-      },
-      onModelRetry: (event) => {
-        const active = host.executions.get(run.id);
-        if (
-          host.isClosed()
-          || controller.signal.aborted
-          || active?.executionId !== claim!.execution.executionId
-        ) return;
-        host.transientEvents.publish({
-          kind: "model_retry",
-          durability: "transient",
-          runId: run.id,
-          executionId: claim!.execution.executionId,
-          attempt: event.attempt,
-          maxRetries: event.maxRetries,
-          delayMs: event.delayMs,
-          error: event.error,
-        });
-      },
-      onToolReport: (event) => {
-        const active = host.executions.get(run.id);
-        if (
-          host.isClosed()
-          || controller.signal.aborted
-          || active?.executionId !== claim!.execution.executionId
-        ) return;
-        host.transientEvents.publish({
-          kind: "tool_state_changed",
-          durability: "transient",
-          runId: event.runId,
-          executionId: claim!.execution.executionId,
-          transition: { from: null, to: event.update.status ?? "in_progress" },
-          toolCall: event.update,
-          external: true,
-          ...(event.contentIndex === undefined ? {} : { contentIndex: event.contentIndex }),
-        });
-        const task = toolQueue.then(async () => {
-          const active = host.executions.get(run.id);
-          if (
-            host.isClosed()
-            || controller.signal.aborted
-            || active?.executionId !== claim!.execution.executionId
-          ) return;
-          const recorded = await host.owned.recordToolCall({
-            runId: run.id,
-            execution: claim!.execution,
-            update: event.update,
-            external: true,
-            ...(event.contentIndex === undefined ? {} : { contentIndex: event.contentIndex }),
-          });
-          executionRevision = recorded.runRevision;
-        });
-        toolQueue = task.then(() => undefined, () => undefined);
-      },
-      retryDelayMs: host.retryDelayMs,
-      onContext: assembly.setContext,
-      runtime: {
-        interact: (request) => host.liveInteract(
-          run.id,
-          request,
-          controller.signal,
-          claim!.execution,
-          executionRevision,
-          (revision) => { if (revision > executionRevision) executionRevision = revision; },
-        ),
-        delegate: (options) => host.delegate(run.agentId, options),
-        tools: ({ toolCall, contentBlocks, driver, options, providerInitiated, model: callModel, usage: callUsage, phase: callPhase }: ToolRunnerInput) => {
-          const task = toolQueue.then(async () => {
-            if (!providerInitiated) {
-              const execution = await host.tools.executeToolBatch({
-                run,
-                agentMetadata: agent.metadata,
-                execution: claim!.execution,
-                expectedRevision: executionRevision,
-                toolConfig: executionTools,
-                toolCalls: [toolCall],
-                contentBlocks,
-                signal: controller.signal,
-                driver,
-                options,
-                model: callModel ?? model,
-                usage: callUsage,
-                phase: callPhase,
-                onRevision: (rev) => { executionRevision = rev; },
-              });
-              executionRevision = execution.revision;
-              return execution.results[0]!;
-            }
-
-            const interactionIds: string[] = [];
-            try {
-              while (true) {
-                try {
-                  const execution = await host.tools.executeToolBatch({
-                    run,
-                    agentMetadata: agent.metadata,
-                    execution: claim!.execution,
-                    expectedRevision: executionRevision,
-                    toolConfig: executionTools,
-                    toolCalls: [toolCall],
-                    contentBlocks,
-                    signal: controller.signal,
-                    driver,
-                    options,
-                    providerInitiated: true,
-                    interactionIds,
-                    model: callModel ?? model,
-                    usage: callUsage,
-                    phase: callPhase,
-                    onRevision: (rev) => { executionRevision = rev; },
-                  });
-                  executionRevision = execution.revision;
-                  return execution.results[0]!;
-                } catch (error) {
-                  if (error instanceof RunInteractionBoundary) {
-                    try {
-                      for (const interaction of error.interactions) {
-                        interactionIds.push(interaction.id);
-                        const answer = await host.liveInteract(
-                          run.id,
-                          interaction,
-                          controller.signal,
-                          claim!.execution,
-                          executionRevision,
-                          (revision) => { if (revision > executionRevision) executionRevision = revision; },
-                        );
-                        driver?.answer?.(interaction.id, answer);
-                      }
-                      driver?.clearCheckpoint();
-                      continue;
-                    } catch (waitError) {
-                      const active = host.executions.get(run.id);
-                      const toolCallId = active?.providerToolCalls.get(toolCall.id) ?? (error.interactions[0]?.toolCallId as ToolCallId);
-                      const isCancel = waitError instanceof RunInteractionCancelledError;
-                      const reason = isCancel ? waitError.message : "Tool execution aborted.";
-                      if (toolCallId) {
-                        const committed = await host.owned.commitToolResult({
-                          runId: run.id,
-                          execution: claim!.execution,
-                          expectedRevision: executionRevision,
-                          toolCallId,
-                          state: "failed",
-                          result: { ok: false, content: null, error: reason },
-                          title: toolCall.name,
-                          kind: "other",
-                        });
-                        executionRevision = committed.run.revision;
-                        if (options?.onUpdate) {
-                          try {
-                            options.onUpdate(createMergedToolCall(
-                              toolCallId,
-                              "failed",
-                              { rawInput: toolCallArgs(toolCall) },
-                              toolCall.name,
-                              "other",
-                            ));
-                          } catch (err) {
-                            console.warn("Error in tool call onUpdate callback:", err);
-                          }
-                        }
-                      }
-                      if (!controller.signal.aborted && isCancel) {
-                        return {
-                          ok: false as const,
-                          content: null,
-                          error: reason,
-                        };
-                      }
-                      throw waitError;
-                    }
-                  }
-                  const active = host.executions.get(run.id);
-                  const toolCallId = active?.providerToolCalls.get(toolCall.id);
-                  if (toolCallId && (active?.reservedToolCalls.has(toolCallId) || active?.startedToolCalls.has(toolCallId))) {
-                    try {
-                      const committed = await host.owned.commitToolResult({
-                        runId: run.id,
-                        execution: claim!.execution,
-                        expectedRevision: executionRevision,
-                        toolCallId,
-                        state: "failed",
-                        result: { ok: false, content: null, error: error instanceof Error ? error.message : "Tool execution failed." },
-                        title: toolCall.name,
-                        kind: "other",
-                      });
-                      executionRevision = committed.run.revision;
-                    } catch {}
-                  }
-                  throw error;
-                }
-              }
-            } finally {
-              driver?.clearCheckpoint();
-              for (const id of interactionIds) driver?.clearAnswer?.(id);
-              const active = host.executions.get(run.id);
-              active?.providerToolCalls.delete(toolCall.id);
-            }
-          });
-          toolQueue = task.then(() => undefined, () => undefined);
-          return task;
-        },
-        toolsBatch: ({ toolCalls, contentBlocks, driver, options, model: batchModel, usage: batchUsage, phase: batchPhase }: Parameters<ToolBatchRunner>[0]) => {
-          const task = toolQueue.then(async () => {
-            const execution = await host.tools.executeToolBatch({
-              run,
-              agentMetadata: agent.metadata,
-              execution: claim!.execution,
-              expectedRevision: executionRevision,
-              toolConfig: executionTools,
-              toolCalls,
-              contentBlocks,
-              signal: controller.signal,
-              driver,
-              options,
-              model: batchModel ?? model,
-              usage: batchUsage,
-              phase: batchPhase,
-              onRevision: (rev) => { executionRevision = rev; },
-            });
-            executionRevision = execution.revision;
-            return execution.results;
-          });
-          toolQueue = task.then(() => undefined, () => undefined);
-          return task;
-        },
-      } satisfies AgentRuntimePort,
-    });
-    let result = await executeModel(executionContext);
-    if (!controlPhase
-      && config.resources.phases?.phases.has(COMPACT_PHASE_ID)
-      && result.type === "failed"
-      && isContextOverflowError(result.error)) {
-      const compactContext = await buildExecutionContext(await host.owned.contextMessages(run.agentId), COMPACT_PHASE_ID);
-      const compactResult = await executeModel(compactContext);
-      const summary = compactResult.type === "completed" ? compactSummary(compactResult.outcome.payload) : undefined;
-      if (summary) {
-        modelMessages = await host.owned.contextMessages(run.agentId);
-        executionContext = await buildExecutionContext(modelMessages);
-        result = await executeModel(executionContext);
-      }
-    }
-    if (result.type !== "input_required") {
-      host.cancelLiveInteractions(run.id, result.type === "failed" ? (result.error instanceof Error ? result.error.message : "Model execution failed.") : "Run ended.");
-    }
-    await toolQueue;
-    if (host.cancellationRequested.has(run.id) || controller.signal.aborted) {
-      const output = latestAssistant(result.messages, executionContext.messages.length, true);
-      const reason = host.cancellationReasons.get(run.id) ?? "Agent run stopped.";
-      await host.owned.cancelRun({
-        runId: run.id,
-        expectedRevision: executionRevision,
-        reason,
-        ...(output && hasVisibleAssistantText(output) ? { output } : {}),
-      });
-      host.transientEvents.clear(run.id, claim.execution.executionId);
-      await host.handleRunEnd(run.id, run.agentId, {
-        id: createId("out"),
-        status: "cancelled",
-        message: reason,
-      });
-      return;
-    }
-    if (result.type === "input_required") {
-      const interactionCheckpoint = result.checkpoint.state.interactions?.checkpoint;
-      const interactionCheckpointObj = interactionCheckpoint && typeof interactionCheckpoint === "object" && !Array.isArray(interactionCheckpoint)
-        ? interactionCheckpoint as Record<string, JsonValue>
-        : undefined;
-      let pendingToolCallIds = Array.isArray(interactionCheckpointObj?.toolCallIds)
-        ? interactionCheckpointObj.toolCallIds as ToolCallId[]
-        : [];
-      if (pendingToolCallIds.length === 0 && result.interactions.length > 0 && result.interactions.every(({ toolCallId }) => toolCallId !== undefined)) {
-        pendingToolCallIds = result.interactions.map(({ toolCallId }) => toolCallId as ToolCallId);
-      }
-      const isToolCallInteraction = result.interactions?.some((i) => i.toolCallId !== undefined);
-      const output = isToolCallInteraction
-        ? undefined
-        : latestAssistant(
-            result.messages,
-            executionContext.messages.length,
-          );
-      const prompt = isToolCallInteraction
-        ? undefined
-        : (output ?? (result.interactions[0]?.prompt ? promptMessage(run, result.interactions[0].prompt, result.messages.length) : undefined));
-      await host.owned.commitInputRequired({
-        runId: run.id,
-        execution: claim.execution,
-        expectedRevision: executionRevision,
-        phase: result.interactions[0]?.phase ?? "default",
-        ...(prompt ? { prompt } : {}),
-        checkpoint: result.checkpoint,
-        interactions: result.interactions,
-        interactionAnswers: claim.run.interactionAnswers,
-        ...(pendingToolCallIds.length === 0 ? {} : { pendingToolCallIds }),
-      });
-      host.transientEvents.clear(run.id, claim.execution.executionId);
-      return;
-    }
-    if (result.type === "completed") {
-      const output = latestAssistant(result.messages, executionContext.messages.length);
-      await host.owned.commitOutcome({ runId: run.id, execution: claim.execution, expectedRevision: executionRevision, outcome: result.outcome, ...(output ? { output } : {}) });
-      host.transientEvents.clear(run.id, claim.execution.executionId, true);
-      await host.handleRunEnd(run.id, run.agentId, result.outcome);
-      return;
-    }
-    const output = latestAssistant(result.messages, executionContext.messages.length);
-    const failure: RunFailure = { code: "execution_failed", message: result.error instanceof Error ? result.error.message : "Execution failed." };
-    const committed = await host.owned.commitOutcome({
-      runId: run.id,
-      execution: claim.execution,
-      expectedRevision: executionRevision,
-      failure,
-      ...(output ? { output } : {}),
-    });
-    host.transientEvents.clear(run.id, claim.execution.executionId);
-    await host.handleRunEnd(run.id, run.agentId, {
-      id: createId("out"),
-      status: "failed",
-      message: failure.message,
-      error: committed.failure ?? failure,
-    });
-  } catch (error) {
-    if (!claim && error instanceof RuntimeError && ["run_state_conflict", "runtime_ownership_lost", "run_not_found"].includes(error.code)) return;
-    if (claim) {
-      host.cancelLiveInteractions(run.id, error instanceof Error ? error.message : "Execution failed.");
-      await toolQueue;
-      if (host.cancellationRequested.has(run.id)) {
+      isCancelled: () => host.cancellationRequested.has(run.id) || controller.signal.aborted,
+      settleCancelled: async (result, context) => {
+        const output = latestAssistant(result.messages, context.messages.length, true);
         const reason = host.cancellationReasons.get(run.id) ?? "Agent run stopped.";
         await host.owned.cancelRun({
           runId: run.id,
           expectedRevision: executionRevision,
           reason,
-        }).catch(() => undefined);
-        await host.handleRunEnd(run.id, run.agentId, {
-          id: createId("out"),
-          status: "cancelled",
-          message: reason,
+          ...(output && hasVisibleAssistantText(output) ? { output } : {}),
         });
-        return;
-      }
-      const failureMessage = error instanceof Error ? error.message : "Execution failed.";
-      const committed = await host.owned.commitOutcome({
-        runId: run.id,
-        execution: claim.execution,
-        expectedRevision: executionRevision,
-        failure: { code: "execution_failed", message: failureMessage },
-      }).catch(async (commitError) => {
-        await host.owned.cancelRun({
+        host.transientEvents.clear(run.id, activeClaim.execution.executionId);
+        await host.handleRunEnd(run.id, run.agentId, failureOutcome(reason, "cancelled"));
+      },
+      settleInputRequired: async (result, context) => {
+        const cp = result.checkpoint.state.interactions?.checkpoint;
+        const cpObj = cp && typeof cp === "object" && !Array.isArray(cp) ? cp as Record<string, JsonValue> : undefined;
+        let pendingToolCallIds = Array.isArray(cpObj?.toolCallIds) ? cpObj.toolCallIds as ToolCallId[] : [];
+        if (pendingToolCallIds.length === 0 && result.interactions.length > 0 && result.interactions.every(({ toolCallId }) => toolCallId !== undefined)) {
+          pendingToolCallIds = result.interactions.map(({ toolCallId }) => toolCallId as ToolCallId);
+        }
+        const isToolCallInteraction = result.interactions?.some((i) => i.toolCallId !== undefined);
+        const output = isToolCallInteraction ? undefined : latestAssistant(result.messages, context.messages.length);
+        const prompt = isToolCallInteraction
+          ? undefined
+          : (output ?? (result.interactions[0]?.prompt ? promptMessage(run, result.interactions[0].prompt, result.messages.length) : undefined));
+        await host.owned.commitInputRequired({
           runId: run.id,
-          reason: commitError instanceof Error ? commitError.message : "Run failure could not be committed.",
-        }).catch(() => undefined);
-        return undefined;
-      });
-      await host.handleRunEnd(run.id, run.agentId, {
-        id: createId("out"),
-        status: "failed",
-        message: failureMessage,
-        error: committed?.failure ?? { code: "execution_failed", message: failureMessage },
-      });
-      return;
-    }
-    throw error;
+          execution: activeClaim.execution,
+          expectedRevision: executionRevision,
+          phase: result.interactions[0]?.phase ?? "default",
+          ...(prompt ? { prompt } : {}),
+          checkpoint: result.checkpoint,
+          interactions: result.interactions,
+          interactionAnswers: activeClaim.run.interactionAnswers,
+          ...(pendingToolCallIds.length === 0 ? {} : { pendingToolCallIds }),
+        });
+        host.transientEvents.clear(run.id, activeClaim.execution.executionId);
+      },
+      settleCompleted: (result, context) =>
+        commitOutcomeAndEnd(undefined, result.outcome, latestAssistant(result.messages, context.messages.length), true),
+      settleFailed: (result, context) =>
+        commitOutcomeAndEnd(
+          { code: "execution_failed", message: result.error instanceof Error ? result.error.message : "Execution failed." },
+          undefined,
+          latestAssistant(result.messages, context.messages.length),
+        ),
+      settleError: settleOuterError,
+    });
+  } catch (error) {
+    await settleOuterError(error);
   }
 }
