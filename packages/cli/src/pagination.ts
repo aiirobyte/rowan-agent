@@ -1,4 +1,4 @@
-import type { Page } from "@rowan-agent/agent";
+import type { Page } from "@mori-ai/rowan-agent";
 
 /** Read every page from a cursor-based Runtime read model. */
 export async function collectPages<T, Cursor>(read: (after?: Cursor) => Promise<Page<T, Cursor>>): Promise<T[]> {

@@ -39,5 +39,5 @@ run as Control Phase Runs.
 
 ## Packages
 
-- `@rowan-agent/agent` 0.25.0
+- `@mori-ai/rowan-agent` 0.25.0
 - Other package versions unchanged

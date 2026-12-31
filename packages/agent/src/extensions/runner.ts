@@ -12,14 +12,14 @@ import type { ToolCallPhase } from "../runtime/contracts";
 
 import { execFile } from "node:child_process";
 import { dirname, resolve } from "node:path";
-import type { ProviderConfig } from "@rowan-agent/models";
+import type { ProviderConfig } from "@mori-ai/models";
 import {
   parseAuthMode,
   pickGenerationOptions,
   registerModel,
   unregisterProviderModels,
   registerApiProvider,
-} from "@rowan-agent/models";
+} from "@mori-ai/models";
 import type {
   ExecOptions,
   ExecResult,
@@ -39,7 +39,7 @@ import type {
 import { InMemoryExtensionHost, scopeToKey } from "./host";
 import type { JsonObject, JsonValue } from "../runtime-events";
 import { assertJsonValue } from "../runtime/json";
-import type { ToolResult } from "@rowan-agent/models";
+import type { ToolResult } from "@mori-ai/models";
 import type { AgentContext } from "../loop/types";
 import type { Phase, PhaseContext, PhaseOutput, PhaseRegistry } from "../harness/phases/types";
 import type { Skill } from "../protocol";

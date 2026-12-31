@@ -6,4 +6,4 @@ The `respond_interaction` Core Tool from 0.36.0 is removed. Who may answer a chi
 
 ## Packages
 
-- `@rowan-agent/agent` 0.36.1
+- `@mori-ai/rowan-agent` 0.36.1

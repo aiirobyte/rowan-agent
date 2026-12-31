@@ -1,7 +1,7 @@
 import type { Phase, PhaseContext } from "./types";
 import type { InternalModelLoopOptions, ModelInvokeOutput, PhaseExecution } from "../../loop/execution";
 import { PhaseRouteTool } from "../tools/route-tool";
-import type { LlmToolCall } from "@rowan-agent/models";
+import type { LlmToolCall } from "@mori-ai/models";
 import type { ToolCallId, ToolResultRecord } from "../../runtime-events";
 import { contentBlocksToMessageContent, createMessage } from "../../loop/messages";
 

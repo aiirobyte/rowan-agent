@@ -7,7 +7,7 @@ import {
   type ModelGenerationOptions,
   type ModelRef,
   type StreamFn,
-} from "@rowan-agent/models";
+} from "@mori-ai/models";
 import type { AgentDefinition, PhaseRegistrySelection } from "../harness/definitions";
 import { mergeSkills, selectResources, type ResourceSelection } from "../harness/resource-selection";
 import type { Phase, PhaseRegistry } from "../harness/phases/types";

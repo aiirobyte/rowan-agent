@@ -27,7 +27,7 @@ test("runtime public value exports snapshot", () => {
   expect(typeof runtimeExports.parseFrontmatter).toBe("function");
 });
 
-test("models.X reachable from @rowan-agent/agent", () => {
+test("models.X reachable from @mori-ai/rowan-agent", () => {
   expect(agentExports.models).toBeDefined();
   expect(typeof agentExports.models.registerModel).toBe("function");
   expect(typeof agentExports.models.getModel).toBe("function");

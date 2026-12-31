@@ -2,9 +2,9 @@ import { createId, createTimestamp } from "../../utils";
 import type { JsonObject, JsonValue } from "../../runtime-events";
 import type { ExecutionState } from "../../loop/types";
 import { assertJsonValue, canonicalJson } from "../../runtime/json";
-import type { RunInteractionKind, RunInteractionRequest } from "@rowan-agent/models";
+import type { RunInteractionKind, RunInteractionRequest } from "@mori-ai/models";
 
-export type { RunInteractionKind, RunInteractionRequest } from "@rowan-agent/models";
+export type { RunInteractionKind, RunInteractionRequest } from "@mori-ai/models";
 
 export type RunInteractionStatus = "pending" | "answered" | "replied" | "cancelled";
 

@@ -1,8 +1,8 @@
 import {
   AgentRuntime,
   InMemoryStore,
-} from "@rowan-agent/agent/runtime";
-import { createModelStream } from "@rowan-agent/models";
+} from "@mori-ai/rowan-agent/runtime";
+import { createModelStream } from "@mori-ai/models";
 
 const runtime = await AgentRuntime.init({
   store: new InMemoryStore(),

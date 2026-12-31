@@ -1,4 +1,4 @@
-# @rowan-agent/agent
+# @mori-ai/rowan-agent
 
 Durable Agent Runtime. The public interface consists of `AgentRuntime`, Durable
 Stores, Config Providers, Run handles, and Run Events. An Agent is a persistent
@@ -12,7 +12,7 @@ import {
   InMemoryStore,
   loadPhases,
   loadSkills,
-} from "@rowan-agent/agent/runtime";
+} from "@mori-ai/rowan-agent/runtime";
 
 const skills = await loadSkills("./.rowan/skills");
 const phases = await loadPhases("./.rowan/phases");

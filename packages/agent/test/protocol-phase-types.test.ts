@@ -1,5 +1,5 @@
 import type { PhaseOutput } from "../src/harness/phases/types";
-import type { LlmRequest, LlmStreamEvent } from "@rowan-agent/models";
+import type { LlmRequest, LlmStreamEvent } from "@mori-ai/models";
 
 const chatOutput: PhaseOutput = {
   route: "stop",

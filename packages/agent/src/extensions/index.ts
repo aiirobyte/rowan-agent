@@ -7,7 +7,7 @@
  * Extension typically only need the types from `./context`:
  *
  * ```typescript
- * import type { ExtensionAPI } from "@rowan-agent/agent";
+ * import type { ExtensionAPI } from "@mori-ai/rowan-agent";
  *
  * export default function(api: ExtensionAPI) {
  *   api.hooks.on("before_tool_call", (event) => {

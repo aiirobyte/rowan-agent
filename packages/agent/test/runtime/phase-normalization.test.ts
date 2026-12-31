@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { StreamFn } from "@rowan-agent/models";
+import type { StreamFn } from "@mori-ai/models";
 import { AgentRuntime, InMemoryStore } from "../../src/runtime/index";
 import type { Phase, PhaseRegistry } from "../../src/harness/phases/types";
 import type { ResourceLoadInput } from "../../src/runtime/resource-registry";

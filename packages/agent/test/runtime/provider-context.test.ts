@@ -2,18 +2,18 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createModelStream, isValidToolProgress, type ProviderCallContext, type ProviderStreamFn, type StreamFn, type ToolCall, type ToolProgress, type ToolResult } from "@rowan-agent/models";
+import { createModelStream, isValidToolProgress, type ProviderCallContext, type ProviderStreamFn, type StreamFn, type ToolCall, type ToolProgress, type ToolResult } from "@mori-ai/models";
 import Type from "typebox";
 import {
   AgentRuntime,
   InMemoryStore,
   SqliteStore,
-} from "@rowan-agent/agent/runtime";
+} from "@mori-ai/rowan-agent/runtime";
 import type {
   RunSnapshot,
   ToolCallPresentationInput,
   ToolCallPresentationOutput,
-} from "@rowan-agent/agent";
+} from "@mori-ai/rowan-agent";
 import { loadExtensionFromFactory } from "../../src/extensions/loader";
 import { createAgentWith } from "../fixtures/configuration";
 import { stopResponse } from "./route-test-utils";

@@ -13,7 +13,7 @@ import {
 import {
   type WorkspacePaths,
 } from "../src/workspace";
-import { getModel } from "@rowan-agent/models";
+import { getModel } from "@mori-ai/models";
 import { clearModels } from "../../models/src/models";
 
 function ws(dir: string): WorkspacePaths {

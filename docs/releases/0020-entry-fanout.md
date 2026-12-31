@@ -6,5 +6,5 @@ This release introduces `entryPhases?: ReadonlyArray<{ phase: string; payload?: 
 
 ## Packages
 
-- `@rowan-agent/agent` 0.15.0
+- `@mori-ai/rowan-agent` 0.15.0
 - Other package versions unchanged

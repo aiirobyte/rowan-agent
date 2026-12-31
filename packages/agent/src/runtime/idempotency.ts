@@ -1,4 +1,4 @@
-import type { ScopeRef } from "@rowan-agent/models";
+import type { ScopeRef } from "@mori-ai/models";
 import type { AgentId, JsonObject, JsonValue } from "../runtime-events";
 import type { EntryPhaseSpec, UserInput } from "./contracts";
 import { assertUtf8ByteLimit, canonicalJson } from "./json";

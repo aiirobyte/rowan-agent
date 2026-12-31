@@ -1,6 +1,6 @@
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync } from "fs";
 import { dirname, join } from "path";
-import type { ContentBlock } from "@rowan-agent/models";
+import type { ContentBlock } from "@mori-ai/models";
 import type {
   AgentId,
   AgentRuntime,

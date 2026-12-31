@@ -29,7 +29,7 @@ import type {
   RunSummary,
   UserInput,
 } from "../runtime/contracts";
-import type { ProviderConfig } from "@rowan-agent/models";
+import type { ProviderConfig } from "@mori-ai/models";
 
 // ---------------------------------------------------------------------------
 // ExtensionAPI - Main API for extension developers

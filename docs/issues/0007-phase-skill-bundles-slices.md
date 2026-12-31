@@ -16,7 +16,7 @@ artifact the release pipeline produces:
 
 - Packing both packages the way `scripts/publish.ts` does — rewrite
   `workspace:*` to the released versions, then `npm pack` — and installing the
-  agent tarball into a clean project resolves `@rowan-agent/models` from the
+  agent tarball into a clean project resolves `@mori-ai/models` from the
   registry. The artifact carries no absolute or cross-repository path.
 - The packed artifact exposes the intended loader and types: `loadPhase`
   returns a Phase whose direct child `SKILL.md` directories arrive as

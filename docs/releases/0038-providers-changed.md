@@ -8,4 +8,4 @@ The model registry had no change signal, so a host that lists registered Provide
 
 ## Packages
 
-- `@rowan-agent/agent` 0.34.0
+- `@mori-ai/rowan-agent` 0.34.0

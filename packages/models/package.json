@@ -1,7 +1,10 @@
 {
-  "name": "@rowan-agent/models",
+  "name": "@mori-ai/models",
   "version": "0.18.0",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/aiirobyte/rowan-agent.git",

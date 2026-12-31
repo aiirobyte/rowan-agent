@@ -1,4 +1,4 @@
-import type { TextBlock } from "@rowan-agent/models";
+import type { TextBlock } from "@mori-ai/models";
 import type {
   AssistantContent,
   AssistantMessage,

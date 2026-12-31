@@ -10,7 +10,7 @@
   ],
   "scripts": {
     "build": "tsc --noEmit",
-    "build:packages": "bun run --filter '@rowan-agent/*' build",
+    "build:packages": "bun run --filter '@mori-ai/*' build",
     "test": "bun test packages",
     "rowan": "bun packages/cli/src/cli.ts",
     "release": "bun run build:packages && bun run publish:packages",

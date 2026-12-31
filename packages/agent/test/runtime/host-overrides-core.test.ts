@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Type from "typebox";
-import type { StreamFn } from "@rowan-agent/models";
+import type { StreamFn } from "@mori-ai/models";
 import { AgentRuntime, InMemoryStore } from "../../src/runtime/index";
 import { ResourceRegistry } from "../../src/runtime/resource-registry";
 import { createAgentWith, seedResources, TEST_SOURCE } from "../fixtures/configuration";
@@ -139,7 +139,7 @@ test("Host-resource Tool named edit directly replaces Core edit and leaves file 
 
   let hostEditCalled = false;
   let receivedToolResultContent: unknown;
-  let observedModelRequest: import("@rowan-agent/models").LlmRequest | undefined;
+  let observedModelRequest: import("@mori-ai/models").LlmRequest | undefined;
 
   const hostEditTool = {
     name: "edit",
@@ -315,7 +315,7 @@ test("The replacing Core Tool is available even when Agent Definition declares a
 });
 
 test("A host Phase named stop replaces the built-in stop Phase instead of throwing and its content reaches the model", async () => {
-  let observedStopRequest: import("@rowan-agent/models").LlmRequest | undefined;
+  let observedStopRequest: import("@mori-ai/models").LlmRequest | undefined;
 
   const customStop: Phase = {
     name: "stop",
@@ -371,7 +371,7 @@ test("A host Phase named stop replaces the built-in stop Phase instead of throwi
 });
 
 test("A host Phase named default replaces the built-in default Phase instead of throwing and its content reaches the model", async () => {
-  let observedDefaultRequest: import("@rowan-agent/models").LlmRequest | undefined;
+  let observedDefaultRequest: import("@mori-ai/models").LlmRequest | undefined;
 
   const customDefault: Phase = {
     name: "default",
@@ -534,7 +534,7 @@ test("Existing Scope override behaviour for non-core resources is unchanged: pee
 });
 
 test("Regression: with no host replacement, system prompt contains built-in Core Tools snippets, guidelines, and Extension tool promptSnippet", async () => {
-  let observedRequest: import("@rowan-agent/models").LlmRequest | undefined;
+  let observedRequest: import("@mori-ai/models").LlmRequest | undefined;
 
   const extension = {
     ...loadExtensionFromFactory((api) => {

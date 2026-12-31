@@ -48,5 +48,5 @@ When a Run fails before committing any assistant message or tool result/call (fo
 
 ## Packages
 
-- `@rowan-agent/agent` 0.17.0
+- `@mori-ai/rowan-agent` 0.17.0
 - Other package versions unchanged

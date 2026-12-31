@@ -1,4 +1,4 @@
-import { parseModelRef, type ModelRef } from "@rowan-agent/models";
+import { parseModelRef, type ModelRef } from "@mori-ai/models";
 import { parseFrontmatter } from "./loader";
 import type { Skill } from "../protocol";
 import type { JsonValue } from "../runtime-events";

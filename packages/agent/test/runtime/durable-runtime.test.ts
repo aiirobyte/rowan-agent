@@ -8,14 +8,14 @@ import {
   SqliteStore,
   type AgentConfiguration,
   type DurableStore,
-} from "@rowan-agent/agent/runtime";
+} from "@mori-ai/rowan-agent/runtime";
 import type {
   RunEvent,
   Tool,
   ToolInvocationContext,
-} from "@rowan-agent/agent";
+} from "@mori-ai/rowan-agent";
 import Type from "typebox";
-import type { StreamFn } from "@rowan-agent/models";
+import type { StreamFn } from "@mori-ai/models";
 import type { AssistantMessage, ModelRetry, RunId, ToolCallDelta } from "../../src/runtime-events";
 import type { Phase } from "../../src/harness/phases/types";
 import { loadExtensionFromFactory } from "../../src/extensions/loader";

@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
-import type { ModelRef, ProviderStreamFn, StreamFn } from "@rowan-agent/models";
-import { AgentRuntime, InMemoryStore } from "@rowan-agent/agent/runtime";
+import type { ModelRef, ProviderStreamFn, StreamFn } from "@mori-ai/models";
+import { AgentRuntime, InMemoryStore } from "@mori-ai/rowan-agent/runtime";
 import { loadExtensionFromFactory } from "../../src/extensions/loader";
 import { configuration, seedResources, testDefinition } from "../fixtures/configuration";
 import { stopResponse } from "./route-test-utils";

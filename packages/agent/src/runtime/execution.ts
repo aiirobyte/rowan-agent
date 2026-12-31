@@ -8,7 +8,7 @@ import type {
 } from "./contracts";
 import type { Message, Outcome } from "../runtime-events";
 import type { AgentContext } from "../loop/types";
-import type { ModelRef, StreamFn } from "@rowan-agent/models";
+import type { ModelRef, StreamFn } from "@mori-ai/models";
 import type { AgentGenerationOptions } from "./configuration-snapshot";
 import { snapshotMessages } from "../loop/state";
 import { startPhaseLoop, startSingleLoop } from "../loop/runners";

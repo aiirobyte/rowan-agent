@@ -6,5 +6,5 @@ Hosts that still write `metadata.phasePayload` see the entry Phase's declared de
 
 ## Packages
 
-- `@rowan-agent/agent` 0.14.0
+- `@mori-ai/rowan-agent` 0.14.0
 - Other package versions unchanged

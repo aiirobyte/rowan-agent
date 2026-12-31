@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { StreamFn } from "@rowan-agent/models";
+import type { StreamFn } from "@mori-ai/models";
 import {
   AgentRuntime,
   InMemoryExtensionHost,
@@ -10,7 +10,7 @@ import {
   loadPhase,
   type ExtensionHost,
   type LoadedExtension,
-} from "@rowan-agent/agent/runtime";
+} from "@mori-ai/rowan-agent/runtime";
 import type {
   ExtensionAPI,
   ExtensionFactory,
@@ -18,7 +18,7 @@ import type {
   RunEndEvent,
   RunStartEvent,
   ScopeRef,
-} from "@rowan-agent/agent";
+} from "@mori-ai/rowan-agent";
 import { createExtensionRunner } from "../../src/extensions";
 import { createAgentWith } from "../fixtures/configuration";
 import { stopResponse } from "./route-test-utils";

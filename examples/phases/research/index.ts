@@ -6,7 +6,7 @@
  *
  * The PHASE.md in this directory defines the phase metadata and system prompt.
  */
-import type { ExtensionAPI } from "@rowan-agent/agent";
+import type { ExtensionAPI } from "@mori-ai/rowan-agent";
 
 export default async function(api: ExtensionAPI) {
   api.on("before_phase", () => {

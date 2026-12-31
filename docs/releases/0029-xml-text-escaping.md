@@ -7,5 +7,5 @@ element text; attribute values continue escaping all five XML entities.
 
 ## Packages
 
-- `@rowan-agent/agent` 0.25.1
+- `@mori-ai/rowan-agent` 0.25.1
 - Other package versions unchanged

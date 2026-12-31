@@ -79,7 +79,7 @@ export async function run(context, execution) {
 **`index.ts` — Extension Phase** (full extension lifecycle + programmatic execution):
 
 ```typescript
-import type { ExtensionAPI } from "@rowan-agent/agent";
+import type { ExtensionAPI } from "@mori-ai/rowan-agent";
 
 export default function(api: ExtensionAPI) {
   // Use api.hooks.on(), api.tools.register(), etc.
@@ -269,7 +269,7 @@ Export a default function (`ExtensionFactory`). Activated once per Scope in whic
 
 ```typescript
 // .rowan/phases/coder/index.ts
-import type { ExtensionAPI } from "@rowan-agent/agent";
+import type { ExtensionAPI } from "@mori-ai/rowan-agent";
 
 export default function(api: ExtensionAPI) {
   // Register a phase-specific tool
@@ -618,7 +618,7 @@ loadPhases(targetPath: string): Promise<PhaseRegistry>
 Register the loaded phases under a source and select them on the Definition:
 
 ```typescript
-import { loadPhases, AgentRuntime } from "@rowan-agent/agent/runtime";
+import { loadPhases, AgentRuntime } from "@mori-ai/rowan-agent/runtime";
 
 const phases = await loadPhases("./.rowan/phases");
 await runtime.loadAgents({

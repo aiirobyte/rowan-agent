@@ -10,7 +10,7 @@ import type {
   StreamBlock,
   TextBlock,
   ToolCallBlock,
-} from "@rowan-agent/models";
+} from "@mori-ai/models";
 import type { ModelInvokeOutput, PhaseMessageManager } from "./execution";
 import type { ThinkingDeltaNotification, ToolCallDeltaNotification } from "./types";
 import { parsePartialJson } from "./partial-json";
@@ -110,7 +110,7 @@ async function collectStreamResult(input: {
   onThinkingDelta?: (event: ThinkingDeltaNotification) => void;
   onToolCallDelta?: (event: ToolCallDeltaNotification) => void;
   position: { contentIndex: number };
-  model?: import("@rowan-agent/models").ModelRef;
+  model?: import("@mori-ai/models").ModelRef;
 }): Promise<StreamCollectionResult> {
   const persistAssistant = input.output !== "internal";
   let activeMessageId: string | undefined;

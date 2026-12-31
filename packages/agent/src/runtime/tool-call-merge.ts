@@ -7,7 +7,7 @@ import type {
   ToolKind,
   ToolProgress,
   ToolResult,
-} from "@rowan-agent/models";
+} from "@mori-ai/models";
 
 export type ToolCallPresentationInput = Readonly<{
   status: ToolCallStatus;

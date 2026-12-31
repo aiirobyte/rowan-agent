@@ -19,5 +19,5 @@ This patch fixes a cold-restart regression where JSON-deserialized
 
 ## Packages
 
-- `@rowan-agent/agent` 0.48.1
-- `@rowan-agent/models` 0.18.0 (unchanged since v0.47.0)
+- `@mori-ai/rowan-agent` 0.48.1
+- `@mori-ai/models` 0.18.0 (unchanged since v0.47.0)

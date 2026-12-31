@@ -1,4 +1,4 @@
-import type { LlmResponse } from "@rowan-agent/models";
+import type { LlmResponse } from "@mori-ai/models";
 
 export function routeResponse(
   decision: Array<{ phase: string; reason?: string; payload?: unknown }>,

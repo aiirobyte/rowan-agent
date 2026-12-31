@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import Type from "typebox";
-import type { ProviderCallContext, StreamFn } from "@rowan-agent/models";
+import type { ProviderCallContext, StreamFn } from "@mori-ai/models";
 import { AgentRuntime, InMemoryStore } from "../../src/runtime/index";
 import type { Phase } from "../../src/harness/phases/types";
 import { createAgentWith, seedResources, configuration } from "../fixtures/configuration";

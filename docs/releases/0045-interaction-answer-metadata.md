@@ -11,4 +11,4 @@ The SQLite store schema is unchanged.
 
 ## Packages
 
-- `@rowan-agent/agent` 0.36.2
+- `@mori-ai/rowan-agent` 0.36.2

@@ -7,8 +7,8 @@ import type {
   ModelRef,
   JsonObject,
   JsonValue,
-} from "@rowan-agent/models";
-import { pickGenerationOptions } from "@rowan-agent/models";
+} from "@mori-ai/models";
+import { pickGenerationOptions } from "@mori-ai/models";
 import type { AgentGenerationOptions } from "../../runtime/configuration-snapshot";
 import type { Message } from "../../runtime-events";
 import { isParallelPhaseOutput, renderInteractionText } from "../../runtime/model-context";

@@ -34,5 +34,5 @@ by unifying store transition logic, storing SQLite state directly on canonical
 
 ## Packages
 
-- `@rowan-agent/agent` 0.48.0
-- `@rowan-agent/models` 0.18.0 (unchanged since v0.47.0)
+- `@mori-ai/rowan-agent` 0.48.0
+- `@mori-ai/models` 0.18.0 (unchanged since v0.47.0)

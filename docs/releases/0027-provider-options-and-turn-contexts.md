@@ -29,6 +29,6 @@ Definition-selected `contexts` are unchanged.
 
 ## Packages
 
-- `@rowan-agent/models` 0.9.0
-- `@rowan-agent/agent` 0.20.0
+- `@mori-ai/models` 0.9.0
+- `@mori-ai/rowan-agent` 0.20.0
 - Other package versions unchanged

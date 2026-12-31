@@ -4,7 +4,7 @@
  * Registers an LLM-callable tool that the model can invoke.
  * Place in .rowan/extensions/ to activate.
  */
-import type { ExtensionAPI } from "@rowan-agent/agent";
+import type { ExtensionAPI } from "@mori-ai/rowan-agent";
 
 export default function customTool(api: ExtensionAPI) {
   api.tool.register({

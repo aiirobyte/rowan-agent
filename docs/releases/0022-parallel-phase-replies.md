@@ -8,5 +8,5 @@ The Run's final output is now located against the projected model context rather
 
 ## Packages
 
-- `@rowan-agent/agent` 0.15.4
+- `@mori-ai/rowan-agent` 0.15.4
 - Other package versions unchanged

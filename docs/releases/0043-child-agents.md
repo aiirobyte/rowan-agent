@@ -17,4 +17,4 @@ The SQLite store schema is now `rowan.agent.runtime:3`; databases of earlier ver
 
 ## Packages
 
-- `@rowan-agent/agent` 0.36.0
+- `@mori-ai/rowan-agent` 0.36.0

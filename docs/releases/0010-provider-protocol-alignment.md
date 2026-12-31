@@ -25,8 +25,8 @@ A provider that fails after HTTP 200 now fails the Run with its own message inst
 
 ## Packages
 
-- `@rowan-agent/models` 0.7.0
-- `@rowan-agent/agent` 0.12.0
+- `@mori-ai/models` 0.7.0
+- `@mori-ai/rowan-agent` 0.12.0
 
 ## Compatibility
 

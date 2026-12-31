@@ -13,10 +13,10 @@
       },
     },
     "packages/agent": {
-      "name": "@rowan-agent/agent",
-      "version": "0.46.0",
+      "name": "@mori-ai/rowan-agent",
+      "version": "0.49.0",
       "dependencies": {
-        "@rowan-agent/models": "workspace:*",
+        "@mori-ai/models": "workspace:*",
         "jiti": "2.7.0",
         "typebox": "^1.0.0",
         "yaml": "^2.7.0",
@@ -32,9 +32,9 @@
         "rowan": "./src/cli.ts",
       },
       "dependencies": {
-        "@rowan-agent/agent": "workspace:*",
+        "@mori-ai/models": "workspace:*",
+        "@mori-ai/rowan-agent": "workspace:*",
         "@rowan-agent/logging": "workspace:*",
-        "@rowan-agent/models": "workspace:*",
         "yaml": "^2.7.0",
       },
     },
@@ -42,13 +42,13 @@
       "name": "@rowan-agent/logging",
       "version": "0.6.3",
       "dependencies": {
-        "@rowan-agent/agent": "workspace:*",
+        "@mori-ai/rowan-agent": "workspace:*",
         "pino": "^10.3.1",
       },
     },
     "packages/models": {
-      "name": "@rowan-agent/models",
-      "version": "0.17.0",
+      "name": "@mori-ai/models",
+      "version": "0.18.0",
       "devDependencies": {
         "tsup": "^8.5.1",
       },
@@ -115,6 +115,10 @@
 
     "@jridgewell/trace-mapping": ["@jridgewell/trace-mapping@0.3.31", "", { "dependencies": { "@jridgewell/resolve-uri": "^3.1.0", "@jridgewell/sourcemap-codec": "^1.4.14" } }, "sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw=="],
 
+    "@mori-ai/models": ["@mori-ai/models@workspace:packages/models"],
+
+    "@mori-ai/rowan-agent": ["@mori-ai/rowan-agent@workspace:packages/agent"],
+
     "@pinojs/redact": ["@pinojs/redact@0.4.0", "", {}, "sha512-k2ENnmBugE/rzQfEcdWHcCY+/FM3VLzH9cYEsbdsoqrvzAKRhUZeRNhAZvB8OitQJ1TBed3yqWtdjzS6wJKBwg=="],
 
     "@rollup/rollup-android-arm-eabi": ["@rollup/rollup-android-arm-eabi@4.61.1", "", { "os": "android", "cpu": "arm" }, "sha512-JnBB8MdXj45cajvTuO5FmPlvFVJRQgvrz1uSEl3NwqFnReAPGwb8EanbGi4z2nRaqLzjJSv5/JmycoTKlRZxHA=="],
@@ -167,13 +171,9 @@
 
     "@rollup/rollup-win32-x64-msvc": ["@rollup/rollup-win32-x64-msvc@4.61.1", "", { "os": "win32", "cpu": "x64" }, "sha512-X+zaP2x+j4RXGfbp/seSoRHWnPxzApilDszisZxbYH5C/jTxFhCtDNdPGZb9lJyYPs24wGxruPF7Y+sIXt9Gzw=="],
 
-    "@rowan-agent/agent": ["@rowan-agent/agent@workspace:packages/agent"],
-
     "@rowan-agent/cli": ["@rowan-agent/cli@workspace:packages/cli"],
 
     "@rowan-agent/logging": ["@rowan-agent/logging@workspace:packages/logging"],
-
-    "@rowan-agent/models": ["@rowan-agent/models@workspace:packages/models"],
 
     "@types/bun": ["@types/bun@1.3.13", "", { "dependencies": { "bun-types": "1.3.13" } }, "sha512-9fqXWk5YIHGGnUau9TEi+qdlTYDAnOj+xLCmSTwXfAIqXr2x4tytJb43E9uCvt09zJURKXwAtkoH4nLQfzeTXw=="],
 

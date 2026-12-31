@@ -82,7 +82,7 @@ semantics.
 - Existing Agent/Run scheduling, Store, Tool, event, interruption, and recovery
   contracts remain unchanged.
 - Build and public-interface checks prove the breaking declarations before
-  publishing `@rowan-agent/agent@0.8.5`.
+  publishing `@mori-ai/rowan-agent@0.8.5`.
 
 ## Non-goals
 

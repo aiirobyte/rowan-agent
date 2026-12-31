@@ -219,7 +219,7 @@ function modelFromConfig(
 export type ModelStreamOptions = {
   /** Host-owned OAuth credential persistence. Never serialized with configuration. */
   oauthCredentialStore?: OAuthCredentialStore;
-  /** Static catalog for pricing and metadata; pass MODELS from @rowan-agent/models/catalog. */
+  /** Static catalog for pricing and metadata; pass MODELS from @mori-ai/models/catalog. */
   catalog?: ModelCatalog;
 };
 

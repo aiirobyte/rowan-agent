@@ -6,4 +6,4 @@ No new events, fields, or options.
 
 ## Packages
 
-- `@rowan-agent/agent` 0.36.4
+- `@mori-ai/rowan-agent` 0.36.4

@@ -36,5 +36,5 @@ keyless local servers can now remove their placeholder key.
 
 ## Packages
 
-- `@rowan-agent/agent` 0.41.0
-- `@rowan-agent/models` 0.14.0
+- `@mori-ai/rowan-agent` 0.41.0
+- `@mori-ai/models` 0.14.0

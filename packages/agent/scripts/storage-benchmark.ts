@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Type from "typebox";
-import type { StreamFn } from "@rowan-agent/models";
+import type { StreamFn } from "@mori-ai/models";
 import { AgentRuntime, SqliteStore } from "../src/runtime/index";
 import type { Tool } from "../src/index";
 

@@ -10,7 +10,7 @@
   "clean": true,
   "outDir": "dist",
   "external": [
-    "@rowan-agent/models",
+    "@mori-ai/models",
     "bun:sqlite"
   ]
 }

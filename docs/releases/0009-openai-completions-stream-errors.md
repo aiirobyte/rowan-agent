@@ -7,8 +7,8 @@ An OpenAI-compatible gateway can accept a streaming request with HTTP 200 and th
 
 ## Packages
 
-- `@rowan-agent/models` 0.6.8
-- `@rowan-agent/agent` 0.11.1
+- `@mori-ai/models` 0.6.8
+- `@mori-ai/rowan-agent` 0.11.1
 
 ## Compatibility
 

@@ -5,7 +5,7 @@ import type {
   ModelRef,
   StreamBlock,
   ToolResult,
-} from "@rowan-agent/models";
+} from "@mori-ai/models";
 import type { AssistantContent, Message, ToolMessageContent, ToolResultRecord } from "../runtime-events";
 import type { PhaseOutput, PhaseContext, PhaseStatus } from "../harness/phases/types";
 import type { RunInteractionDriver } from "../harness/phases/interactions";

@@ -12,7 +12,7 @@ Rowan adds execution identity and run metadata to tool hook events, and enables 
 Mori (the primary consumer of Rowan) is building a host permission system: before a Tool executes, a host policy decides whether to allow, deny, or ask the user. For "ask", the Run must pause, surface a typed permission interaction to the user, and resume when answered.
 
 Previously, Rowan could not support this upstream:
-1. `BeforeToolCallEvent` and `AfterToolCallEvent` in `@rowan-agent/agent` only carried `{ tool, args }` (and `result` on after). Although the runtime had `context.agentId/runId/toolCallId` internally, it was not passed to extension hooks. Mori had to monkey-patch `AgentRuntime.execute` using `AsyncLocalStorage` and read private runtime state to correlate tool calls to Runs.
+1. `BeforeToolCallEvent` and `AfterToolCallEvent` in `@mori-ai/rowan-agent` only carried `{ tool, args }` (and `result` on after). Although the runtime had `context.agentId/runId/toolCallId` internally, it was not passed to extension hooks. Mori had to monkey-patch `AgentRuntime.execute` using `AsyncLocalStorage` and read private runtime state to correlate tool calls to Runs.
 2. `BeforeToolCallResult` was limited to `{ allow, reason }`. While Phases could suspend into `input_required` using `PhaseInteractionDriver` (ADR-0010), tools had no suspension mechanism.
 
 ## Decision

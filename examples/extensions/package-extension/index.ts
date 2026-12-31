@@ -4,7 +4,7 @@
  * Discovered via package.json "rowan" manifest field.
  * Can bundle multiple extensions in a single directory.
  */
-import type { ExtensionAPI } from "@rowan-agent/agent";
+import type { ExtensionAPI } from "@mori-ai/rowan-agent";
 
 export default function databaseExtension(api: ExtensionAPI) {
   api.tool.register({

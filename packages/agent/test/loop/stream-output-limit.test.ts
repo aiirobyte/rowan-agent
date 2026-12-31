@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { StreamFn } from "@rowan-agent/models";
+import type { StreamFn } from "@mori-ai/models";
 import { invokeModel, type ModelInvokerInput } from "../../src/loop/stream-collector";
 import type { PhaseMessageManager } from "../../src/loop/execution";
 import type { AgentConfig } from "../../src/loop/types";

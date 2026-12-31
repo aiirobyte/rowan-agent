@@ -71,12 +71,12 @@ rowan-agent/
 
 ```
 @rowan-agent/cli
-    ├── @rowan-agent/agent
-    │       └── @rowan-agent/models
-    ├── @rowan-agent/models
+    ├── @mori-ai/rowan-agent
+    │       └── @mori-ai/models
+    ├── @mori-ai/models
     └── @rowan-agent/logging
-            └── @rowan-agent/agent
-                    └── @rowan-agent/models
+            └── @mori-ai/rowan-agent
+                    └── @mori-ai/models
 ```
 
 ## CLI & Configuration Examples

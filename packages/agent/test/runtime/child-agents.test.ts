@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { StreamFn } from "@rowan-agent/models";
+import type { StreamFn } from "@mori-ai/models";
 import { AgentRuntime, InMemoryConfigProvider, InMemoryStore, RunInteractionCancelledError, SqliteStore } from "../../src/runtime/index";
 import type { DurableStore } from "../../src/runtime/index";
 import type { OwnedStore } from "../../src/runtime/contracts";

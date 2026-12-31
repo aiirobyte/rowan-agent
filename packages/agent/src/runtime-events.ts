@@ -25,7 +25,7 @@ import type {
   ToolKind,
   ToolProgress,
   ToolResult,
-} from "@rowan-agent/models";
+} from "@mori-ai/models";
 
 export type {
   AudioBlock,
@@ -52,7 +52,7 @@ export type {
   ToolKind,
   ToolProgress,
   ToolResult,
-} from "@rowan-agent/models";
+} from "@mori-ai/models";
 
 declare const opaqueIdBrand: unique symbol;
 

@@ -1,17 +1,17 @@
 import { expect, test } from "bun:test";
 import Type from "typebox";
-import type { LlmToolDefinition, StreamFn, ToolCallContent } from "@rowan-agent/models";
+import type { LlmToolDefinition, StreamFn, ToolCallContent } from "@mori-ai/models";
 import {
   AgentRuntime,
   InMemoryStore,
   mergeToolCall,
-} from "@rowan-agent/agent/runtime";
+} from "@mori-ai/rowan-agent/runtime";
 import { isValidPresentationOutput } from "../../src/runtime/tool-call-merge";
 import type {
   ToolCallPresentationInput,
   ToolCallPresentationOutput,
-} from "@rowan-agent/agent";
-import { InMemoryExtensionHost } from "@rowan-agent/agent/runtime";
+} from "@mori-ai/rowan-agent";
+import { InMemoryExtensionHost } from "@mori-ai/rowan-agent/runtime";
 import { createAgentWith } from "../fixtures/configuration";
 import { stopResponse } from "./route-test-utils";
 

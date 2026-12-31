@@ -7,7 +7,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname } from "node:path";
-import type { DurableRunEvent } from "@rowan-agent/agent";
+import type { DurableRunEvent } from "@mori-ai/rowan-agent";
 import { redactSecrets } from "./redact";
 import {
   createDurableRunEventLogFields,

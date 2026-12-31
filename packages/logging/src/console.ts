@@ -1,4 +1,4 @@
-import type { DurableRunEvent } from "@rowan-agent/agent";
+import type { DurableRunEvent } from "@mori-ai/rowan-agent";
 import {
   DURABLE_RUN_EVENT_LOG_LEVEL_VALUES,
   createDurableRunEventLogFields,

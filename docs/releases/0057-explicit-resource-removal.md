@@ -38,5 +38,5 @@ the same set.
 
 ## Packages
 
-- `@rowan-agent/agent` 0.43.0
-- `@rowan-agent/models` 0.15.0
+- `@mori-ai/rowan-agent` 0.43.0
+- `@mori-ai/models` 0.15.0

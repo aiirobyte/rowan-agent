@@ -3,7 +3,7 @@ import { basename, dirname, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import Type from "typebox";
 import Schema from "typebox/schema";
-import type { JsonObject, JsonValue, LlmToolCall, ToolResult } from "@rowan-agent/models";
+import type { JsonObject, JsonValue, LlmToolCall, ToolResult } from "@mori-ai/models";
 import type {
   AfterToolCall,
   BeforeToolCall,

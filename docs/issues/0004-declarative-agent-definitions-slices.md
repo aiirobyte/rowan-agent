@@ -44,7 +44,7 @@ Depends on: Slice 2.
 
 - Migrate Rowan examples and internal fixtures to the new public API.
 - Run tests, typecheck, build, public-interface verification, and diff checks.
-- Inspect the packed artifact and publish `@rowan-agent/agent@0.8.5` only after
+- Inspect the packed artifact and publish `@mori-ai/rowan-agent@0.8.5` only after
   all declarations and release contents are verified.
 
 Depends on: Slices 1–3.

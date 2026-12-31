@@ -8,5 +8,5 @@
 
 ## Packages
 
-- `@rowan-agent/agent` 0.38.0
-- `@rowan-agent/models` 0.13.0
+- `@mori-ai/rowan-agent` 0.38.0
+- `@mori-ai/models` 0.13.0

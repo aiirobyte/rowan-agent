@@ -1,15 +1,15 @@
 # Rowan Agent 0.47.0 - Lightweight Runtime, Modern Models & Normalized Agent Configuration
 
-This release splits the static model catalog out of the core `@rowan-agent/models`
+This release splits the static model catalog out of the core `@mori-ai/models`
 entry, refreshes model coverage and generation options across all built-in
 providers, simplifies `AgentConfiguration`, and introduces `AgentRuntime.runOnce`
 alongside a decomposed runtime core.
 
 ## Highlights
 
-- **Optional static catalog (`@rowan-agent/models/catalog`)**: `MODELS`,
-  `findCatalogModel`, and `resolveCatalogCost` moved to `@rowan-agent/models/catalog`.
-  The core `@rowan-agent/models` entry and `@rowan-agent/agent/runtime` no longer
+- **Optional static catalog (`@mori-ai/models/catalog`)**: `MODELS`,
+  `findCatalogModel`, and `resolveCatalogCost` moved to `@mori-ai/models/catalog`.
+  The core `@mori-ai/models` entry and `@mori-ai/rowan-agent/runtime` no longer
   eagerly load the 1,400+ model table (core bundle shrinks by ~76%; the runtime
   lazy-loads the catalog only on the fallback non-custom-stream path).
 - **Updated catalog & modern generation options**: refreshed the static catalog
@@ -39,5 +39,5 @@ alongside a decomposed runtime core.
 
 ## Packages
 
-- `@rowan-agent/agent` 0.47.0
-- `@rowan-agent/models` 0.18.0
+- `@mori-ai/rowan-agent` 0.47.0
+- `@mori-ai/models` 0.18.0

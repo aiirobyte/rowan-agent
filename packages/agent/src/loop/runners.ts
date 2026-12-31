@@ -5,7 +5,7 @@ import type {
   StreamBlock,
   ToolCallOptions,
   ToolResult,
-} from "@rowan-agent/models";
+} from "@mori-ai/models";
 import type {
   AgentId,
   AssistantContent,
@@ -405,7 +405,7 @@ function createMessageManager(
       if (!active || active.message.role !== "assistant") return;
       active.message = { ...active.message, content };
     },
-    async end(messageId, meta?: { model?: import("@rowan-agent/models").ModelRef; usage?: import("@rowan-agent/models").LlmTokenUsage }) {
+    async end(messageId, meta?: { model?: import("@mori-ai/models").ModelRef; usage?: import("@mori-ai/models").LlmTokenUsage }) {
       const active = activeMessages.get(messageId);
       if (!active) return;
       let finalized = active.message;
@@ -1401,8 +1401,8 @@ async function executeToolCalls(input: {
   toolCalls: readonly LlmToolCall[];
   contentBlocks?: readonly StreamBlock[];
   driver?: RunInteractionDriver;
-  model?: import("@rowan-agent/models").ModelRef;
-  usage?: import("@rowan-agent/models").LlmTokenUsage;
+  model?: import("@mori-ai/models").ModelRef;
+  usage?: import("@mori-ai/models").LlmTokenUsage;
   phase?: ToolCallPhase;
 }): Promise<readonly ToolResultRecord[]> {
   if (input.config.runtime?.toolsBatch) {
@@ -1616,7 +1616,7 @@ function createPhaseExecution(
       phaseContext: AgentContext,
       toolCalls: readonly LlmToolCall[],
       contentBlocks?: readonly StreamBlock[],
-      meta?: { model?: import("@rowan-agent/models").ModelRef; usage?: import("@rowan-agent/models").LlmTokenUsage },
+      meta?: { model?: import("@mori-ai/models").ModelRef; usage?: import("@mori-ai/models").LlmTokenUsage },
     ): Promise<readonly ToolResultRecord[]> {
       return runTurn(async () => {
         const tools = phaseContext.tools.filter((tool) => tool.name !== PhaseRouteTool);

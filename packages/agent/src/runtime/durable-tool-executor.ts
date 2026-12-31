@@ -18,7 +18,7 @@ import {
   type ToolKind,
   type ToolProgress,
   type ToolResult,
-} from "@rowan-agent/models";
+} from "@mori-ai/models";
 import type {
   AgentId,
   JsonValue as RuntimeJsonValue,

@@ -8,5 +8,5 @@ The effective Payload is stored with the Run and survives Runtime restart, inclu
 
 ## Packages
 
-- `@rowan-agent/agent` 0.13.2
+- `@mori-ai/rowan-agent` 0.13.2
 - Other package versions unchanged

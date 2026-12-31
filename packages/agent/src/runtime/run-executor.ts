@@ -1,8 +1,8 @@
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { addTokenUsage } from "@rowan-agent/models";
-import type { LlmTokenUsage, ModelRef, ScopeRef, StreamFn } from "@rowan-agent/models";
+import { addTokenUsage } from "@mori-ai/models";
+import type { LlmTokenUsage, ModelRef, ScopeRef, StreamFn } from "@mori-ai/models";
 import type {
   AgentId,
   AssistantMessage,

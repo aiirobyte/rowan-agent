@@ -1,4 +1,4 @@
-# @rowan-agent/models
+# @mori-ai/models
 
 Model descriptors, protocol Provider dispatch, SSE streaming, and cost
 calculation. The Agent Runtime uses this package through `ModelConfig` or
@@ -7,7 +7,7 @@ calculation. The Agent Runtime uses this package through `ModelConfig` or
 ## Model registry
 
 ```ts
-import { registerModel, resolveModel, stream } from "@rowan-agent/models";
+import { registerModel, resolveModel, stream } from "@mori-ai/models";
 
 registerModel({
   id: "gpt-4o",
@@ -38,11 +38,11 @@ returns a Runtime-compatible `StreamFn`. Both dispatch only through the model's
 ## Static catalog
 
 The generated pi-ai catalog is an optional subpath, so importing
-`@rowan-agent/models` or `@rowan-agent/models/providers` does not load it:
+`@mori-ai/models` or `@mori-ai/models/providers` does not load it:
 
 ```ts
-import { createModelStream } from "@rowan-agent/models";
-import { findCatalogModel, MODELS, resolveCatalogCost } from "@rowan-agent/models/catalog";
+import { createModelStream } from "@mori-ai/models";
+import { findCatalogModel, MODELS, resolveCatalogCost } from "@mori-ai/models/catalog";
 
 const model = findCatalogModel(config);
 const cost = resolveCatalogCost(config);
@@ -68,7 +68,7 @@ per-request data for the provider.
 ## Provider registry
 
 ```ts
-import { registerApiProvider } from "@rowan-agent/models";
+import { registerApiProvider } from "@mori-ai/models";
 
 registerApiProvider({ protocol: "my-api", stream: myStream });
 ```
@@ -143,7 +143,7 @@ List the models the signed-in account can use with one provider id and its
 credential store:
 
 ```ts
-import { listOAuthModels } from "@rowan-agent/models";
+import { listOAuthModels } from "@mori-ai/models";
 
 const models = await listOAuthModels("xai", store, { signal });
 // [{ id: "grok-4.7", name: "Grok 4.7", contextWindow: 256000 }]
@@ -177,7 +177,7 @@ so Gemini 3 can verify replayed calls.
 
 This package defines model requests and responses, content blocks, Tool calls,
 and stream events. Agent identities, Runs, Durable Events, and Tool lifecycle
-contracts belong to `@rowan-agent/agent`.
+contracts belong to `@mori-ai/rowan-agent`.
 
 ```ts
 type StreamFn = (

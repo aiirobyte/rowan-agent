@@ -17,7 +17,7 @@ export type {
   ToolCallUpdate,
   ToolKind,
   ToolProgress,
-} from "@rowan-agent/models";
+} from "@mori-ai/models";
 
 export * from "./model";
 export * from "./turn";

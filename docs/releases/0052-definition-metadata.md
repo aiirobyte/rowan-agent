@@ -27,5 +27,5 @@ unchanged, including its original metadata.
 
 ## Packages
 
-- `@rowan-agent/agent` 0.39.0
-- `@rowan-agent/models` 0.13.0
+- `@mori-ai/rowan-agent` 0.39.0
+- `@mori-ai/models` 0.13.0

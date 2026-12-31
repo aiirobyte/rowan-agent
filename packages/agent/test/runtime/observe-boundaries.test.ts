@@ -1,17 +1,17 @@
 import { expect, test } from "bun:test";
-import type { StreamFn } from "@rowan-agent/models";
+import type { StreamFn } from "@mori-ai/models";
 import type { Phase } from "../../src/harness/phases/types";
 import Type from "typebox";
 import {
   AgentRuntime,
   InMemoryStore,
-} from "@rowan-agent/agent/runtime";
+} from "@mori-ai/rowan-agent/runtime";
 import type {
   EventCursor,
   RunEvent,
   Tool,
   ToolInvocationContext,
-} from "@rowan-agent/agent";
+} from "@mori-ai/rowan-agent";
 import { createAgentWith } from "../fixtures/configuration";
 import { stopResponse } from "./route-test-utils";
 

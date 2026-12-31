@@ -1,4 +1,4 @@
-import type { StreamBlock } from "@rowan-agent/models";
+import type { StreamBlock } from "@mori-ai/models";
 import type {
   AgentId,
   AssistantContent,

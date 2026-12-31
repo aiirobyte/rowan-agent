@@ -13,5 +13,5 @@ catalog base URL. Requests still go to `/v1/messages`.
 
 ## Packages
 
-- `@rowan-agent/agent` 0.44.0
-- `@rowan-agent/models` 0.16.0
+- `@mori-ai/rowan-agent` 0.44.0
+- `@mori-ai/models` 0.16.0

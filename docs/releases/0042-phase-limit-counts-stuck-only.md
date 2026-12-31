@@ -9,4 +9,4 @@ Now:
 
 ## Packages
 
-- `@rowan-agent/agent` 0.35.3
+- `@mori-ai/rowan-agent` 0.35.3

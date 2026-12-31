@@ -53,7 +53,7 @@ function jitiAliases(): Record<string, string> {
   if (!existsSync(agentSourcePath)) {
     return {};
   }
-  return { "@rowan-agent/agent": agentSourcePath };
+  return { "@mori-ai/rowan-agent": agentSourcePath };
 }
 
 /** Shared jiti instance — created once, reused across all extension loads. */

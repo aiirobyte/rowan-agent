@@ -7,7 +7,7 @@ Run persistence, or lifecycle state.
 ## Extension factory
 
 ```ts
-import type { ExtensionFactory } from "@rowan-agent/agent";
+import type { ExtensionFactory } from "@mori-ai/rowan-agent";
 
 const extension: ExtensionFactory = async (api) => {
   api.tools.register({
@@ -93,8 +93,8 @@ are removed by Rowan when the Extension is disposed.
 ## Loading
 
 ```ts
-import { loadExtensions, AgentRuntime } from "@rowan-agent/agent/runtime";
-import type { ExtensionFactory } from "@rowan-agent/agent";
+import { loadExtensions, AgentRuntime } from "@mori-ai/rowan-agent/runtime";
+import type { ExtensionFactory } from "@mori-ai/rowan-agent";
 
 const { extensions, errors } = await loadExtensions(".rowan/extensions");
 const runtime = await AgentRuntime.init({ store, configs });
@@ -121,7 +121,7 @@ Hosts integrate with extensions by providing an `ExtensionHost` implementation t
 default in-memory host when `host` is omitted.
 
 ```ts
-import { AgentRuntime, InMemoryExtensionHost } from "@rowan-agent/agent/runtime";
+import { AgentRuntime, InMemoryExtensionHost } from "@mori-ai/rowan-agent/runtime";
 
 const host = new InMemoryExtensionHost({
   configs: {

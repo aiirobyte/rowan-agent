@@ -1,4 +1,4 @@
-import type { MessageContent, ToolResult } from "@rowan-agent/agent";
+import type { MessageContent, ToolResult } from "@mori-ai/rowan-agent";
 
 type CliToolResult = Readonly<{ toolCallId: string; toolName: string } & ToolResult>;
 

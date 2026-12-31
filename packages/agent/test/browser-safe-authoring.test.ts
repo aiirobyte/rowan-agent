@@ -33,7 +33,7 @@ test("browser-safe authoring check accepts relative chunks and the models packag
   try {
     const entry = join(root, "index.js");
     const chunk = join(root, "chunk.js");
-    await writeFile(entry, 'import { value } from "./chunk.js"; import * as models from "@rowan-agent/models"; export { value, models };\n');
+    await writeFile(entry, 'import { value } from "./chunk.js"; import * as models from "@mori-ai/models"; export { value, models };\n');
     await writeFile(chunk, 'export const value = 1;\n');
     await expect(assertBrowserSafeEntry(entry)).resolves.toBeUndefined();
   } finally {

@@ -8,7 +8,7 @@ import {
   createModelStream,
   registerBuiltInApiProviders,
   registerModel,
-} from "@rowan-agent/models";
+} from "@mori-ai/models";
 import {
   AgentRuntime,
   SqliteStore,
@@ -21,7 +21,7 @@ import {
   type PhaseRegistry,
   type ResourceView,
   type Skill,
-} from "@rowan-agent/agent/runtime";
+} from "@mori-ai/rowan-agent/runtime";
 import type {
   AgentId,
   AgentListCursor,
@@ -30,8 +30,8 @@ import type {
   RunBoundary,
   RunListCursor,
   RunSnapshot,
-} from "@rowan-agent/agent";
-import type { ModelRef } from "@rowan-agent/models";
+} from "@mori-ai/rowan-agent";
+import type { ModelRef } from "@mori-ai/models";
 import {
   pinoDurableRunEventLogger,
   type DurableRunEventLogLevel,
@@ -529,7 +529,7 @@ async function createConfiguredAgent(
     defaultModelRef = { provider, id: modelId };
   }
   if (configFile) {
-    const { getModel } = await import("@rowan-agent/models");
+    const { getModel } = await import("@mori-ai/models");
     const existing = getModel(defaultModelRef.provider, defaultModelRef.id);
     if (!existing) {
       throw new Error(`Model "${defaultModelRef.provider}/${defaultModelRef.id}" not found in registry.`);

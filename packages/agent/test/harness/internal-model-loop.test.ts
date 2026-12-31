@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { LlmRequest, LlmToolCall, ProviderCallContext, StreamFn } from "@rowan-agent/models";
+import type { LlmRequest, LlmToolCall, ProviderCallContext, StreamFn } from "@mori-ai/models";
 import type { Tool } from "../../src/runtime/contracts";
 import type { Message, ToolResultRecord } from "../../src/runtime-events";
 import { createMessage } from "../../src/loop/messages";

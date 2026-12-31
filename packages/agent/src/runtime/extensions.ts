@@ -3,7 +3,7 @@ import type { ResolvedAgentContext, AfterToolCall, BeforeToolCall, Tool } from "
 import type { ConfigurationSnapshot } from "./configuration-snapshot";
 import type { JsonValue } from "../runtime-events";
 import type { BeforePhaseHook, AfterPhaseHook, BeforePromptHook, AgentContext } from "../loop/types";
-import type { ToolResult } from "@rowan-agent/models";
+import type { ToolResult } from "@mori-ai/models";
 import { CORE_TOOL_ORDER, createRuntimeCoreTools } from "./core-tools";
 
 export type ExtensionAssembly = Readonly<{
@@ -22,7 +22,7 @@ export type ExtensionAssembly = Readonly<{
 export function assembleRegisteredExtensions(
   snapshot: ConfigurationSnapshot,
   runner: import("../extensions").ExtensionRunner,
-  options: Readonly<{ toolArchiveDir?: string; scope?: import("@rowan-agent/models").ScopeRef }> = {},
+  options: Readonly<{ toolArchiveDir?: string; scope?: import("@mori-ai/models").ScopeRef }> = {},
 ): ExtensionAssembly {
   // Extension contributions reach this assembly the way every other resource
   // does: through the Resource View's implicit Extension source. The assembly
@@ -90,7 +90,7 @@ function resolveDefinitionContext(
   snapshot: ConfigurationSnapshot,
   assembled: readonly Tool[],
   runner?: import("../extensions").ExtensionRunner,
-  scope?: import("@rowan-agent/models").ScopeRef,
+  scope?: import("@mori-ai/models").ScopeRef,
 ): ResolvedAgentContext {
   const skills = [...snapshot.resources.skills];
   // Definition-selected Context goes into the System Prompt. Turn-scoped

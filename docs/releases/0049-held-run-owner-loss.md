@@ -12,4 +12,4 @@ Removed: the fingerprint replay path for lost held executions, including `Active
 
 ## Packages
 
-- `@rowan-agent/agent` 0.37.1
+- `@mori-ai/rowan-agent` 0.37.1

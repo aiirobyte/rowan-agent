@@ -8,7 +8,7 @@ import {
   createOpenAICompletionsStream,
   createOpenAIResponsesStream,
 } from "../../../models/src/providers";
-import type { LlmRequest, StreamBlock, StreamFn } from "@rowan-agent/models";
+import type { LlmRequest, StreamBlock, StreamFn } from "@mori-ai/models";
 import { AgentRuntime, InMemoryStore, SqliteStore } from "../../src/runtime/index";
 import type { DurableStore } from "../../src/runtime/index";
 import type { AgentId, AssistantMessage, Message, RunId } from "../../src/runtime-events";

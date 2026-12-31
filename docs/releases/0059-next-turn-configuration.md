@@ -44,5 +44,5 @@ retrying a `start` that carries `phasePayload` across this upgrade can report
 
 ## Packages
 
-- `@rowan-agent/agent` 0.45.0
-- `@rowan-agent/models` 0.16.0
+- `@mori-ai/rowan-agent` 0.45.0
+- `@mori-ai/models` 0.16.0

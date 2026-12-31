@@ -10,6 +10,6 @@ A new message sent while a Run waits on an open Interaction now records that mes
 
 ## Packages
 
-- `@rowan-agent/agent` 0.14.2
-- `@rowan-agent/models` 0.7.1
+- `@mori-ai/rowan-agent` 0.14.2
+- `@mori-ai/models` 0.7.1
 - Other package versions unchanged

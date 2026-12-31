@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Type from "typebox";
-import { getModel } from "@rowan-agent/models";
+import { getModel } from "@mori-ai/models";
 import { clearModels } from "../../models/src/models";
 import {
   createExtensionRunner,
@@ -72,7 +72,7 @@ test("loadExtensionsFromPath loads TypeScript extensions from a directory", asyn
       rowan: { extensions: ["./index.ts"] },
     }));
     await writeFile(join(extDir, "index.ts"), `
-      import type { ExtensionFactory } from "@rowan-agent/agent";
+      import type { ExtensionFactory } from "@mori-ai/rowan-agent";
       const extension: ExtensionFactory = async (ctx) => {
         await ctx.phases.register("./phase");
       };

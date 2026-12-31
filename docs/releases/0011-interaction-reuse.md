@@ -8,7 +8,7 @@ A stored request is now reused only while it is still open (pending or answered)
 
 ## Packages
 
-- `@rowan-agent/agent` 0.12.1
+- `@mori-ai/rowan-agent` 0.12.1
 
 ## Compatibility
 

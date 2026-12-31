@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Type from "typebox";
-import type { LlmRequest, StreamFn } from "@rowan-agent/models";
+import type { LlmRequest, StreamFn } from "@mori-ai/models";
 import {
   AgentRuntime,
   InMemoryConfigProvider,

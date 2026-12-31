@@ -4,5 +4,5 @@ A Run that ends a Phase without routing and waits for the next user message stil
 
 ## Packages
 
-- `@rowan-agent/agent` 0.14.1
+- `@mori-ai/rowan-agent` 0.14.1
 - Other package versions unchanged

@@ -12,7 +12,7 @@ Rowan will make `AgentDefinition` the declarative resource-selection contract fo
 
 `AgentConfig` supplies the Definition and concrete Resource Candidates instead of a preselected `context`. At execution, Rowan resolves selected Extensions first, assembles their Tools and Phases with ordinary candidates, then applies the same name resolver to Agent and Phase selections. An omitted list inherits all candidates, `[]` selects none, and a present list selects matching names with set semantics. Missing names warn and are skipped. A missing entry Phase warns and falls back to Rowan `default`; ambiguous duplicate executable names and structurally invalid definitions remain fatal.
 
-The Config Provider still owns immutable executable Configuration Snapshots, and a Run remains pinned to the snapshot that produced an Input Request. The change is deliberately breaking: `AgentConfig.context`, `AgentDefinitionContext`, and any parallel compatibility path are removed in `@rowan-agent/agent@0.8.5`.
+The Config Provider still owns immutable executable Configuration Snapshots, and a Run remains pinned to the snapshot that produced an Input Request. The change is deliberately breaking: `AgentConfig.context`, `AgentDefinitionContext`, and any parallel compatibility path are removed in `@mori-ai/rowan-agent@0.8.5`.
 
 This supersedes ADR-0003 only for the host resource-supply shape and its rejection of Agent-level selections. It preserves internal built-in and Extension assembly, collision checks, Runtime Tool adaptation, and the rule that Phase or policy narrowing cannot invent a Resource Candidate.
 

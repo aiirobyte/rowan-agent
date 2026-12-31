@@ -29,9 +29,9 @@ Hosts observing runs via `run.observe()` can now detect live interactions in rea
   }>;
   ```
 - **Lifecycle transitions**: Published when a live interaction opens (`status: "pending"`), when it is answered (`status: "answered"` with `answer`), and when it is cancelled (`status: "cancelled"`).
-- **Public types**: `LiveInteractionEvent` and `RunInteraction` are exported from `@rowan-agent/agent` and included in the `RunEvent` and `TransientRunEvent` unions.
+- **Public types**: `LiveInteractionEvent` and `RunInteraction` are exported from `@mori-ai/rowan-agent` and included in the `RunEvent` and `TransientRunEvent` unions.
 
 ## Packages
 
-- `@rowan-agent/agent` 0.19.2
+- `@mori-ai/rowan-agent` 0.19.2
 - Other package versions unchanged

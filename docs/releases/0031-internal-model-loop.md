@@ -39,5 +39,5 @@ prompt cache; calls to other Tools are refused as above.
 
 ## Packages
 
-- `@rowan-agent/agent` 0.27.0
+- `@mori-ai/rowan-agent` 0.27.0
 - Other package versions unchanged

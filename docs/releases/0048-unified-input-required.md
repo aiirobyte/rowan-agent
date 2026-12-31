@@ -14,4 +14,4 @@ Removed: the transient `live_interaction` event and its public `LiveInteractionE
 
 ## Packages
 
-- `@rowan-agent/agent` 0.37.0
+- `@mori-ai/rowan-agent` 0.37.0

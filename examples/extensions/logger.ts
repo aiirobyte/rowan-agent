@@ -8,7 +8,7 @@
  *   - .rowan/extensions/logger.ts  (single file)
  *   - .rowan/extensions/my-ext/package.json → rowan.extensions field
  */
-import type { ExtensionAPI } from "@rowan-agent/agent";
+import type { ExtensionAPI } from "@mori-ai/rowan-agent";
 
 export default function logger(api: ExtensionAPI) {
   api.on("before_tool_call", (event) => {

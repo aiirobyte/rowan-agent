@@ -8,4 +8,4 @@ Three mistakes weaker models make each ended a turn or a Run instead of reaching
 
 ## Packages
 
-- `@rowan-agent/agent` 0.35.2
+- `@mori-ai/rowan-agent` 0.35.2

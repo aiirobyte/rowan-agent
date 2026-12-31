@@ -1,4 +1,4 @@
-import { isRuntimeError } from "@rowan-agent/agent/runtime";
+import { isRuntimeError } from "@mori-ai/rowan-agent/runtime";
 
 export function formatCliError(error: unknown, databasePath = ".rowan/runtime.sqlite"): string {
   if (isRuntimeError(error)) {

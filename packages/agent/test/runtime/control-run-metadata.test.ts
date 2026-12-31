@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { StreamFn } from "@rowan-agent/models";
+import type { StreamFn } from "@mori-ai/models";
 import type { ExtensionAgentsAPI } from "../../src/extensions/api";
 import { AgentRuntime, InMemoryStore } from "../../src/runtime/index";
 import { loadExtensionFromFactory } from "../../src/extensions/loader";

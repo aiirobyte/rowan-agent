@@ -6,7 +6,7 @@ Additive; `ToolInvocationContext` is structurally unchanged.
 
 ## Packages
 
-- `@rowan-agent/agent` 0.13.1
-- `@rowan-agent/models` 0.7.0 (unchanged)
+- `@mori-ai/rowan-agent` 0.13.1
+- `@mori-ai/models` 0.7.0 (unchanged)
 - `@rowan-agent/cli` 0.7.0 (unchanged)
 - `@rowan-agent/logging` 0.6.3 (unchanged)

@@ -26,5 +26,5 @@ This release updates the spill footer across `read`, `bash`, and `durable-runtim
 
 ## Packages
 
-- `@rowan-agent/agent` 0.16.2
+- `@mori-ai/rowan-agent` 0.16.2
 - Other package versions unchanged

@@ -22,7 +22,7 @@ import type {
   ToolProgress,
   ContentBlock,
   ToolResult,
-} from "@rowan-agent/models";
+} from "@mori-ai/models";
 
 export type {
   ProviderConfig,
@@ -38,7 +38,7 @@ export type {
   ToolAnnotations,
   ContentBlock,
   ToolResult,
-} from "@rowan-agent/models";
+} from "@mori-ai/models";
 
 export type { Tool } from "../runtime/contracts";
 

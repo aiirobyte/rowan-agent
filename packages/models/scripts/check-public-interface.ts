@@ -32,6 +32,6 @@ const catalogExports = await declarationsFor("../dist/catalog.d.ts");
 assertExact("models catalog declaration exports", catalogExports, catalogValueExports);
 
 console.log(
-  `Public interfaces verified: @rowan-agent/models ${modelsValueExports.length} values / ${modelsTypeExports.length} types; `
-    + `@rowan-agent/models/catalog ${catalogValueExports.length} values.`,
+  `Public interfaces verified: @mori-ai/models ${modelsValueExports.length} values / ${modelsTypeExports.length} types; `
+    + `@mori-ai/models/catalog ${catalogValueExports.length} values.`,
 );

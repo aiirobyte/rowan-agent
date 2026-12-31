@@ -9,4 +9,4 @@ Now every owner open interrupts each `running` Run whose execution epoch is at o
 
 ## Packages
 
-- `@rowan-agent/agent` 0.35.1
+- `@mori-ai/rowan-agent` 0.35.1

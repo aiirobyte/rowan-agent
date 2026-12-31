@@ -6,5 +6,5 @@ Hosts no longer need to keep their own copy of the Payload to show or replay a l
 
 ## Packages
 
-- `@rowan-agent/agent` 0.13.3
+- `@mori-ai/rowan-agent` 0.13.3
 - Other package versions unchanged

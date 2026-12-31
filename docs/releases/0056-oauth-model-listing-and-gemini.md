@@ -21,5 +21,5 @@ collection, durable messages, model context, and session output.
 
 ## Packages
 
-- `@rowan-agent/agent` 0.42.0
-- `@rowan-agent/models` 0.15.0
+- `@mori-ai/rowan-agent` 0.42.0
+- `@mori-ai/models` 0.15.0

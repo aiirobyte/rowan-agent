@@ -1,4 +1,4 @@
-import type { StreamFn } from "@rowan-agent/models";
+import type { StreamFn } from "@mori-ai/models";
 import type { AgentDefinition } from "../../src/harness/definitions";
 import type { Phase } from "../../src/harness/phases/types";
 import type { ResourceView } from "../../src/runtime/resource-registry";

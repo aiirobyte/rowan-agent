@@ -18,7 +18,7 @@ import {
   type AgentConfiguration,
   type RuntimeErrorCode,
 } from "../../src/runtime/index";
-import type { RunSnapshot, UserInput } from "@rowan-agent/agent";
+import type { RunSnapshot, UserInput } from "@mori-ai/rowan-agent";
 import type { AgentId, EventCursor, Message, RunId, ToolResult, ToolUseBlock } from "../../src/runtime-events";
 import { configuration } from "../fixtures/configuration";
 

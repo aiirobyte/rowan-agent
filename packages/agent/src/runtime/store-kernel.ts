@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type {
   ContentBlock, LlmTokenUsage, ModelRef, ScopeRef, StreamBlock, ToolCall as AcpToolCall,
   ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolKind, ToolResult,
-} from "@rowan-agent/models";
+} from "@mori-ai/models";
 import { createId, createTimestamp } from "../utils";
 import type { RunInteraction } from "../harness/phases/interactions";
 import { isTerminalRunState } from "./state-machine";

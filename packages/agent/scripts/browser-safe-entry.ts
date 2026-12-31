@@ -6,7 +6,7 @@ const BUILT_INS = new Set([
   ...builtinModules,
   ...builtinModules.map((name) => `node:${name}`),
 ]);
-const BROWSER_SAFE_PACKAGES = new Set(["@rowan-agent/models"]);
+const BROWSER_SAFE_PACKAGES = new Set(["@mori-ai/models"]);
 const IMPORT_PATTERNS = [
   /\b(?:import|export)\s+(?:[^'"]*?\s+from\s+)?["']([^"']+)["']/g,
   /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g,

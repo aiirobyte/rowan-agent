@@ -35,4 +35,4 @@ Rowan already removes everything an Extension registers when it is disposed, so 
 
 ## Packages
 
-- `@rowan-agent/agent` 0.33.0
+- `@mori-ai/rowan-agent` 0.33.0

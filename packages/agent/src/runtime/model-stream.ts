@@ -1,12 +1,12 @@
-import { createModelStream } from "@rowan-agent/models";
-import type { ModelConfig, ModelRef, StreamFn } from "@rowan-agent/models";
+import { createModelStream } from "@mori-ai/models";
+import type { ModelConfig, ModelRef, StreamFn } from "@mori-ai/models";
 import type { ConfigurationSnapshot } from "./configuration-snapshot";
 
-let modelCatalogPromise: Promise<typeof import("@rowan-agent/models/catalog")> | undefined;
+let modelCatalogPromise: Promise<typeof import("@mori-ai/models/catalog")> | undefined;
 
 function loadModelCatalog() {
   if (!modelCatalogPromise) {
-    modelCatalogPromise = import("@rowan-agent/models/catalog").catch((error) => {
+    modelCatalogPromise = import("@mori-ai/models/catalog").catch((error) => {
       modelCatalogPromise = undefined;
       throw error;
     });

@@ -1,4 +1,4 @@
-export * as models from "@rowan-agent/models";
+export * as models from "@mori-ai/models";
 
 export {
   RunInteractionBoundary,

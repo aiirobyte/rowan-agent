@@ -6,5 +6,5 @@ This release unifies compaction commits across all execution paths into the runt
 
 ## Packages
 
-- `@rowan-agent/agent` 0.15.1
+- `@mori-ai/rowan-agent` 0.15.1
 - Other package versions unchanged

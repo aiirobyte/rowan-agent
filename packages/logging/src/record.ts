@@ -1,4 +1,4 @@
-import type { DurableRunEvent } from "@rowan-agent/agent";
+import type { DurableRunEvent } from "@mori-ai/rowan-agent";
 
 export type DurableRunEventLogLevel = "debug" | "info" | "warn" | "error" | "silent";
 export type WritableDurableRunEventLogLevel = Exclude<DurableRunEventLogLevel, "silent">;

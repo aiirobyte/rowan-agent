@@ -6,5 +6,5 @@ When an Agent Run was cancelled before the model emitted any visible output, the
 
 ## Packages
 
-- `@rowan-agent/agent` 0.14.3
+- `@mori-ai/rowan-agent` 0.14.3
 - Other package versions unchanged

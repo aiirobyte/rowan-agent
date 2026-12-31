@@ -1,6 +1,6 @@
 # Rowan Agent 0.46.0 - Normalized token usage accounting
 
-`@rowan-agent/models` normalizes token usage consistently across OpenAI,
+`@mori-ai/models` normalizes token usage consistently across OpenAI,
 Anthropic, and Gemini providers and exports canonical helpers for downstream
 hosts.
 
@@ -14,11 +14,11 @@ hosts.
   writes are clamped/lifted cleanly against `cacheWriteTokens`.
 - **Gemini tool prompt accounting**: `toolUsePromptTokenCount` is included in
   normalized input tokens.
-- **Canonical usage helpers**: `@rowan-agent/models` exports `totalTokenCount`
+- **Canonical usage helpers**: `@mori-ai/models` exports `totalTokenCount`
   and `addTokenUsage` (with unknown-cost propagation so mixing priced and
   unpriced contributions never presents a partial sum as a total).
 
 ## Packages
 
-- `@rowan-agent/agent` 0.46.0
-- `@rowan-agent/models` 0.17.0
+- `@mori-ai/rowan-agent` 0.46.0
+- `@mori-ai/models` 0.17.0

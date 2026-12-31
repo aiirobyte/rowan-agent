@@ -1,4 +1,4 @@
-import type { ModelRef } from "@rowan-agent/models";
+import type { ModelRef } from "@mori-ai/models";
 import type { Skill } from "../../protocol";
 import type { JsonValue, Message, UserContent } from "../../runtime-events";
 import type { Tool } from "../../runtime/contracts";
@@ -68,7 +68,7 @@ export type PhaseExecutionIdentity = Readonly<{
   /** Opaque metadata captured at the durable boundary; Rowan does not decode it. */
   agentMetadata?: Readonly<Record<string, unknown>>;
   runMetadata?: Readonly<Record<string, unknown>>;
-  scope?: import("@rowan-agent/models").ScopeRef;
+  scope?: import("@mori-ai/models").ScopeRef;
   cwd?: string;
 }>;
 

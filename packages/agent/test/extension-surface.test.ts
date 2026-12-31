@@ -17,10 +17,10 @@ import {
 } from "../src/runtime";
 import { createAgentWith, testDefinition } from "./fixtures/configuration";
 import { stopResponse } from "./runtime/route-test-utils";
-import type { StreamFn } from "@rowan-agent/models";
+import type { StreamFn } from "@mori-ai/models";
 import { loadExtensionFromFactory } from "../src/extensions/loader";
 
-test("models.X is reachable from @rowan-agent/agent and models package is unchanged", () => {
+test("models.X is reachable from @mori-ai/rowan-agent and models package is unchanged", () => {
   expect(models).toBeDefined();
   expect(typeof models.registerModel).toBe("function");
   expect(typeof models.getModel).toBe("function");

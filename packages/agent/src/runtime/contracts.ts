@@ -3,7 +3,7 @@ import {
   THINKING_LEVELS,
   parseModelRef,
   validateModelGenerationOptions,
-} from "@rowan-agent/models";
+} from "@mori-ai/models";
 import type {
   AudioBlock,
   ContentBlock,
@@ -29,7 +29,7 @@ import type {
   ToolKind,
   ToolProgress,
   ToolResult,
-} from "@rowan-agent/models";
+} from "@mori-ai/models";
 import type {
   AgentId,
   AgentListCursor,
@@ -162,7 +162,7 @@ export type {
   ToolCallStatus,
   ToolCallUpdate,
   ToolKind,
-} from "@rowan-agent/models";
+} from "@mori-ai/models";
 
 export type { RunInteraction, RunInteractionDriver, RunInteractionKind, RunInteractionRequest, RunInteractionState, RunInteractionStatus } from "../harness/phases/interactions";
 

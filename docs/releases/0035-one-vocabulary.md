@@ -49,13 +49,13 @@ The legacy duplicate types in `src/types.ts` and `src/protocol/tool.ts` (`Tool<T
 ## Public Interfaces
 
 Each export name is defined in and exported from exactly one entry point:
-- `@rowan-agent/models`: 20 values, 56 types (contract and protocol primitives).
-- `@rowan-agent/agent`: 3 values, 115 types (authoring surface for Extensions and Phases).
-- `@rowan-agent/agent/runtime`: 32 values, 52 types (host-embedding surface).
+- `@mori-ai/models`: 20 values, 56 types (contract and protocol primitives).
+- `@mori-ai/rowan-agent`: 3 values, 115 types (authoring surface for Extensions and Phases).
+- `@mori-ai/rowan-agent/runtime`: 32 values, 52 types (host-embedding surface).
 
 Zero overlapping exports across entry points.
 
 ## Packages
 
-- `@rowan-agent/agent` 0.31.0
-- `@rowan-agent/models` 0.12.0
+- `@mori-ai/rowan-agent` 0.31.0
+- `@mori-ai/models` 0.12.0

@@ -1,4 +1,4 @@
-import type { ScopeRef } from "@rowan-agent/models";
+import type { ScopeRef } from "@mori-ai/models";
 import type { AgentId, ConfigToken, ContextConfiguration, JsonObject, JsonValue, Message, MessageId, RunId, UserContent } from "../runtime-events";
 import { createId, deferred, type Deferred } from "../utils";
 import { preparePhasePayload } from "../harness/phases/input";

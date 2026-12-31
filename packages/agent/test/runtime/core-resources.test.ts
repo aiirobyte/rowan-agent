@@ -10,9 +10,9 @@ import {
   loadPhase,
   loadPhases,
   loadSkill,
-} from "@rowan-agent/agent/runtime";
-import type { StreamFn } from "@rowan-agent/models";
-import { AgentRuntime, InMemoryStore } from "@rowan-agent/agent/runtime";
+} from "@mori-ai/rowan-agent/runtime";
+import type { StreamFn } from "@mori-ai/models";
+import { AgentRuntime, InMemoryStore } from "@mori-ai/rowan-agent/runtime";
 import type { AgentDefinition } from "../../src/harness/definitions";
 import { configuration, createAgentWith, seedResources } from "../fixtures/configuration";
 import type { Phase } from "../../src/harness/phases/types";

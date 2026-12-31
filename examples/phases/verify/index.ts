@@ -7,7 +7,7 @@
  * The PHASE.md still defines metadata; the run() function replaces the
  * LLM call with custom logic.
  */
-import type { PhaseContext, PhaseOutput } from "@rowan-agent/agent";
+import type { PhaseContext, PhaseOutput } from "@mori-ai/rowan-agent";
 
 export async function run(
   context: PhaseContext,

@@ -15,5 +15,5 @@
 
 ## Packages
 
-- `@rowan-agent/agent` 0.28.0
+- `@mori-ai/rowan-agent` 0.28.0
 - Other package versions unchanged

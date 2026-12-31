@@ -18,7 +18,7 @@ Status: staged and package-built locally; npm publication requires explicit auth
 ## Runtime contract & Types
 
 - `PhaseInteraction` includes optional `origin?: PhaseInteractionOrigin` (`"tool_call" | "phase"`) and `toolCallId?: string` to preserve the origin across restarts and rehydration.
-- `PhaseInteractionOrigin` is exported from `@rowan-agent/agent`.
+- `PhaseInteractionOrigin` is exported from `@mori-ai/rowan-agent`.
 - `InputRequiredCommit`, `RunSnapshot.request`, and `RunBoundary` treat `prompt` as optional (`prompt?: AssistantMessage`).
 
 ## Compatibility

@@ -1,6 +1,6 @@
 # Agent Context and Run Event migration
 
-`@rowan-agent/agent` 0.8.0 makes `AgentRun.observe()` the live presentation
+`@mori-ai/rowan-agent` 0.8.0 makes `AgentRun.observe()` the live presentation
 interface while keeping reliable event consumption durable-only. This is a
 breaking release with no compatibility overload.
 

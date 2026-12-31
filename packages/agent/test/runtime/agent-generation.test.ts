@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { LlmRequest, StreamFn } from "@rowan-agent/models";
+import type { LlmRequest, StreamFn } from "@mori-ai/models";
 import {
   AgentRuntime,
   InMemoryConfigProvider,

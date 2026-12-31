@@ -4,4 +4,4 @@ An Extension can read one Run in full: `api.agents.run(runId)` returns its `RunS
 
 ## Packages
 
-- `@rowan-agent/agent` 0.32.0
+- `@mori-ai/rowan-agent` 0.32.0

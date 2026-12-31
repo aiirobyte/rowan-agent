@@ -2,8 +2,8 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { SqliteStore } from "@rowan-agent/agent/runtime";
-import type { AgentConfiguration } from "@rowan-agent/agent/runtime";
+import { SqliteStore } from "@mori-ai/rowan-agent/runtime";
+import type { AgentConfiguration } from "@mori-ai/rowan-agent/runtime";
 
 test("CLI SqliteStore preserves built-in agent configuration across reopen", async () => {
   const directory = await mkdtemp(join(tmpdir(), "rowan-cli-config-persistence-"));

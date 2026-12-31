@@ -26,5 +26,5 @@ This release restores `promptSnippet` and `promptGuidelines` plumbing across the
 
 ## Packages
 
-- `@rowan-agent/agent` 0.16.1
+- `@mori-ai/rowan-agent` 0.16.1
 - Other package versions unchanged

@@ -3,7 +3,7 @@
  *
  * Registers a Phase directory Bundle with its PHASE.md and executable code.
  */
-import type { ExtensionAPI } from "@rowan-agent/agent";
+import type { ExtensionAPI } from "@mori-ai/rowan-agent";
 
 export default async function reviewPhase(api: ExtensionAPI) {
   // The path is resolved relative to this extension file's directory.

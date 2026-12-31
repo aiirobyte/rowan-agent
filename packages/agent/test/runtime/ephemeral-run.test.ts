@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
-import type { LlmRequest, ProviderCallContext, ProviderStreamFn, StreamFn } from "@rowan-agent/models";
+import type { LlmRequest, ProviderCallContext, ProviderStreamFn, StreamFn } from "@mori-ai/models";
 import {
   AgentRuntime,
   InMemoryStore,
   SqliteStore,
   type AgentConfiguration,
   type DurableStore,
-} from "@rowan-agent/agent/runtime";
+} from "@mori-ai/rowan-agent/runtime";
 import type { AgentId, EventCursor, RunEvent } from "../../src/runtime-events";
 import { loadExtensionFromFactory } from "../../src/extensions/loader";
 import { configuration, seedResources, testDefinition } from "../fixtures/configuration";

@@ -7,7 +7,7 @@ import {
   pickGenerationOptions,
   registerModel,
   validateModelGenerationOptions,
-} from "@rowan-agent/models";
+} from "@mori-ai/models";
 import type {
   AuthMode,
   Model,
@@ -15,10 +15,10 @@ import type {
   ModelGenerationOptions,
   ModelRef,
   Protocol,
-} from "@rowan-agent/models";
+} from "@mori-ai/models";
 import type { WorkspacePaths } from "./workspace";
 
-export { parseModelRef } from "@rowan-agent/models";
+export { parseModelRef } from "@mori-ai/models";
 
 // ---------------------------------------------------------------------------
 // Config file types (mirror config.yaml structure)

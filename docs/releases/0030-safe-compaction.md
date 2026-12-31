@@ -26,5 +26,5 @@ the `compact` Phase. Hosts that imported them should run `compactContext`.
 
 ## Packages
 
-- `@rowan-agent/agent` 0.26.0
+- `@mori-ai/rowan-agent` 0.26.0
 - Other package versions unchanged

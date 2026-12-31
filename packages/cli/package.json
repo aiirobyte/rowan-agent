@@ -12,8 +12,8 @@
     "./*": "./src/*.ts"
   },
   "dependencies": {
-    "@rowan-agent/models": "workspace:*",
-    "@rowan-agent/agent": "workspace:*",
+    "@mori-ai/models": "workspace:*",
+    "@mori-ai/rowan-agent": "workspace:*",
     "@rowan-agent/logging": "workspace:*",
     "yaml": "^2.7.0"
   }

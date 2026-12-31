@@ -33,5 +33,5 @@ multi-device and stateless cloud handoff.
 
 ## Packages
 
-- `@rowan-agent/agent` 0.49.0
-- `@rowan-agent/models` 0.18.0 (unchanged since v0.47.0)
+- `@mori-ai/rowan-agent` 0.49.0
+- `@mori-ai/models` 0.18.0 (unchanged since v0.47.0)

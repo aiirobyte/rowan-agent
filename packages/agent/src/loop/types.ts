@@ -8,7 +8,7 @@ import type {
   LlmToolCall,
   StreamBlock,
   JsonObject,
-} from "@rowan-agent/models";
+} from "@mori-ai/models";
 import type { PhaseContext, PhaseExecutionIdentity, PhaseInvocation, PhaseOutput, PhaseStatus, PhaseRegistry } from "../harness/phases/types";
 import type { RunInteractionDriver, RunInteractionState } from "../harness/phases/interactions";
 import type { ModelTranscript } from "../protocol/turn";
@@ -154,8 +154,8 @@ export type AgentConfig = {
   onToolCallDelta?: (event: ToolCallDeltaNotification) => void;
   onModelRetry?: (event: ModelRetryNotification) => void;
   /** A provider-reported Tool Call; contentIndex counts the assistant content blocks streamed before it. */
-  onToolReport?: (event: { runId: import("../runtime-events").RunId; update: import("@rowan-agent/models").ToolCall | import("@rowan-agent/models").ToolCallUpdate; contentIndex?: number }) => void;
-  interact?: (request: import("@rowan-agent/models").RunInteractionRequest) => Promise<import("../runtime-events").JsonValue>;
+  onToolReport?: (event: { runId: import("../runtime-events").RunId; update: import("@mori-ai/models").ToolCall | import("@mori-ai/models").ToolCallUpdate; contentIndex?: number }) => void;
+  interact?: (request: import("@mori-ai/models").RunInteractionRequest) => Promise<import("../runtime-events").JsonValue>;
   /** Internal / testing only: retry delay in milliseconds. */
   retryDelayMs?: number;
   onOutcome?: (outcome: Outcome) => Promise<void>;
@@ -170,11 +170,11 @@ export type ToolRunnerInput = {
   /** The model response's blocks, so a managed Runtime can commit them with the Tool Call. */
   contentBlocks?: readonly StreamBlock[];
   driver?: RunInteractionDriver;
-  options?: import("@rowan-agent/models").ToolCallOptions;
+  options?: import("@mori-ai/models").ToolCallOptions;
   /** Set when a Provider issued this call through ProviderCallContext.tools.call. */
   providerInitiated?: boolean;
-  model?: import("@rowan-agent/models").ModelRef;
-  usage?: import("@rowan-agent/models").LlmTokenUsage;
+  model?: import("@mori-ai/models").ModelRef;
+  usage?: import("@mori-ai/models").LlmTokenUsage;
   phase?: ToolCallPhase;
 };
 
@@ -184,16 +184,16 @@ export type ToolBatchRunner = (input: {
   toolCalls: readonly LlmToolCall[];
   contentBlocks?: readonly StreamBlock[];
   driver?: RunInteractionDriver;
-  options?: import("@rowan-agent/models").ToolCallOptions;
-  model?: import("@rowan-agent/models").ModelRef;
-  usage?: import("@rowan-agent/models").LlmTokenUsage;
+  options?: import("@mori-ai/models").ToolCallOptions;
+  model?: import("@mori-ai/models").ModelRef;
+  usage?: import("@mori-ai/models").LlmTokenUsage;
   phase?: ToolCallPhase;
 }) => Promise<readonly ToolResult[]>;
 
 export type AgentRuntimePort = {
   tools?: ToolRunner;
   toolsBatch?: ToolBatchRunner;
-  interact?: (request: import("@rowan-agent/models").RunInteractionRequest) => Promise<import("../runtime-events").JsonValue>;
+  interact?: (request: import("@mori-ai/models").RunInteractionRequest) => Promise<import("../runtime-events").JsonValue>;
   /** Create or continue a child Agent of the Agent running the Phase; the key is always set. */
   delegate?: (options: DelegateOptions & { idempotencyKey: string }) => Promise<DelegateResult>;
 };

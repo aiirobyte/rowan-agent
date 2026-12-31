@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import type { DurableRunEvent } from "@rowan-agent/agent";
+import type { DurableRunEvent } from "@mori-ai/rowan-agent";
 import {
   consoleDurableRunEventLogger,
   pinoDurableRunEventLogger,
