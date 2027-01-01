@@ -12,7 +12,7 @@ import type { LlmRequest, StreamBlock, StreamFn } from "@mori-ai/models";
 import { AgentRuntime, InMemoryStore, SqliteStore } from "../../src/runtime/index";
 import type { DurableStore } from "../../src/runtime/index";
 import type { AgentId, AssistantMessage, Message, RunId } from "../../src/runtime-events";
-import { createAgentWith } from "../fixtures/configuration";
+import { createAgentWith, initTestRuntime } from "../fixtures/configuration";
 
 type Segment =
   | { type: "thinking"; text: string; signature?: string }
@@ -34,6 +34,7 @@ const secondToolCallId = "lookup-call-2";
 const lookup = {
   name: toolName,
   description: "Look up a value.",
+  version: "1",
   parameters: Type.Object({ query: Type.String() }),
   async execute() {
     return { ok: true as const, content: { value: 42 } };
@@ -250,7 +251,7 @@ for (const adapter of adapters) {
         let runId: RunId | undefined;
         try {
           const store = openStore(filename);
-          const runtime = await AgentRuntime.init({ store, concurrency: 1 });
+          const runtime = await initTestRuntime({ store, concurrency: 1 });
           try {
             agentId = await createAgentWith(runtime, {
               identity: `persist-thinking-${adapter.name}-${index}-${storeName}`,
@@ -279,7 +280,7 @@ for (const adapter of adapters) {
 
           if (storeName !== "sqlite") return;
           const reopenedStore = openStore(filename);
-          const reopenedRuntime = await AgentRuntime.init({ store: reopenedStore, concurrency: 1 });
+          const reopenedRuntime = await initTestRuntime({ store: reopenedStore, concurrency: 1 });
           try {
             const message = toolRequestMessage(await reopenedRuntime.history(agentId), runId);
             expect(blocksOf(message!)).toEqual(expectedBlocks(adapter, scenario, toolCallIdsOf(message!)));

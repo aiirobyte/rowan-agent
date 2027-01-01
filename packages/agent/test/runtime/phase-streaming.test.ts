@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import type { StreamFn } from "@mori-ai/models";
 import { AgentRuntime, InMemoryStore } from "../../src/runtime/index";
-import type { Phase } from "../../src/harness/phases/types";
-import { createPhaseAgent } from "../fixtures/configuration";
+import type { TestPhase as Phase } from "../fixtures/configuration";
+import { createPhaseAgent, initTestRuntime } from "../fixtures/configuration";
 
 function agent(
   runtime: AgentRuntime,
@@ -38,7 +38,7 @@ test("a programmatic Phase can stream assistant message deltas via execution.mes
     },
   };
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   const agentId = await agent(
     runtime,
     stream, { phases: new Map([[phase.name, phase]]), entryPhaseId: phase.name },

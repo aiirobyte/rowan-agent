@@ -11,18 +11,23 @@ import type {
   EventCursor, EventId, InteractionRecord, JsonObject, JsonValue, Message, MessageContent,
   QueuedRunFailure, RunFailure, ToolResultRecord, UserContent, UserMessage, WithdrawnUserInput,
 } from "../runtime-events";
-import { assertEntryPhases, assertToolExecutionResult, isAssistantMessage, normalizeUserInput } from "./contracts";
+import { assertEntryPhases, assertToolExecutionResult, isAssistantMessage, normalizeContextCandidates, normalizeScopeRef, normalizeUserInput } from "./contracts";
 import type {
-  AgentDeletionRequest, AgentId, AgentListCursor, AgentRecord, AgentSummary, ConfigPutResult, ConfigResolution, ConfigToken,
+  AgentDeletionRequest, AgentId, AgentListCursor, AgentRecord, AgentSummary, ConfigToken,
   ConsumerRegistration, ContextCandidate, ContextCompactionRecord, ContextStatus, DurableStore,
   EntryPhaseSpec, ExecutionCheckpoint, ExecutionId, ExecutionToken, HistorySeed, InteractionRaise,
-  MessageId, MessageRevisionResult, Outcome, OwnedStore, OwnerLease, OwnerToken, Page, RetentionResult,
-  RunClaim, RunId, RunListCursor, RunRecord, RunSnapshot, RunState, RunSummary, ToolBatchCommit, ToolCallId,
-  ToolCallReservation, ToolCallSnapshot, ToolCommit, UserInput,
+  MessageId, MessageRevisionResult, Outcome, OwnedStore, OwnerLease, OwnerToken, Page, PreparedTurn,
+  RetentionResult, RunClaim, RunId, RunListCursor, RunRecord, RunSnapshot, RunState, RunSummary,
+  ToolBatchCommit, ToolCallId, ToolCallReservation, ToolCallSnapshot, ToolCommit, UserInput,
 } from "./contracts";
 import { pageAgents, pageRuns } from "./read-models";
-import type { AgentConfiguration, ConfigurationSnapshot } from "./configuration-snapshot";
-import { configurationSnapshotDigest } from "./configuration-snapshot";
+import { scopeKey } from "../extensions/host";
+import {
+  canonicalAgentConfigDigest,
+  configurationSnapshotDigest,
+  parseAgentConfig,
+  type ConfigurationSnapshot,
+} from "./configuration-snapshot";
 import { RuntimeError } from "./errors";
 import { assertJsonValue, assertUtf8ByteLimit, canonicalJson } from "./json";
 import { canonicalStartRunRequest, createIdempotencyScope, encodeIdempotencyScope, TOOL_VALUE_JSON_BYTES } from "./idempotency";
@@ -128,9 +133,9 @@ export interface StoreRepository {
   getContextCompaction(agentId: AgentId): ContextCompactionRecord | undefined;
   upsertContextCompaction(record: ContextCompactionRecord): void;
   deleteContextCompaction(agentId: AgentId): void;
-  putConfigSnapshot(input: { agentId: AgentId; config: AgentConfiguration | ConfigurationSnapshot; operationId: string }): ConfigPutResult;
-  resolveConfigSnapshot(agentId: AgentId, token: ConfigToken): ConfigResolution;
-  deleteConfigForAgent(agentId: AgentId): void;
+  putSnapshot(agentId: AgentId, snapshot: ConfigurationSnapshot): ConfigToken;
+  getSnapshot(agentId: AgentId, token: ConfigToken): ConfigurationSnapshot | undefined;
+  deleteSnapshotsForAgent(agentId: AgentId): void;
   contextArchiveDir?(agentId: AgentId): string;
   ensureAgentArchive?(agentId: AgentId): void;
   deleteContextArchive?(agentId: AgentId): void;
@@ -414,7 +419,7 @@ function buildActiveHistory(input: {
 
 function buildInteractionRecord(
   run: Pick<RunRecord, "id" | "agentId">, interaction: RunInteraction, status: "answered" | "replied" | "cancelled",
-  input: { answer?: JsonValue; reply?: string; answerMetadata?: JsonObject; configuration?: ContextConfiguration; sequenceWithinRun: number; now?: string },
+  input: { answer?: JsonValue; reply?: string; answerMetadata?: JsonObject; contexts?: readonly ContextCandidate[]; configuration?: ContextConfiguration; sequenceWithinRun: number; now?: string },
 ): InteractionRecord {
   return {
     id: interaction.id as unknown as MessageId, agentId: run.agentId, runId: run.id, role: "interaction",
@@ -422,6 +427,7 @@ function buildInteractionRecord(
     ...(input.answer !== undefined ? { answer: clone(input.answer) } : {}),
     ...(input.reply !== undefined ? { reply: input.reply } : {}),
     ...(input.answerMetadata !== undefined ? { answerMetadata: clone(input.answerMetadata) } : {}),
+    ...(input.contexts !== undefined && input.contexts.length > 0 ? { contexts: clone(input.contexts) } : {}),
     ...(input.configuration !== undefined ? { configuration: clone(input.configuration) } : {}),
     ...(interaction.toolCallId !== undefined ? { toolCallId: interaction.toolCallId as ToolCallId } : {}),
     ...(interaction.result !== undefined ? { result: clone(interaction.result) } : {}),
@@ -795,18 +801,17 @@ export class DurableStoreCore implements DurableStore {
 
   createAgentWithConfiguration(lease: OwnerLease, input: Parameters<OwnedStore["createAgentWithConfiguration"]>[0]): AgentRecord {
     return this.withWrite(lease, () => {
+      const config = parseAgentConfig(input.configuration);
+      const configDigest = canonicalAgentConfigDigest(config);
       const scope = createIdempotencyScope("create_agent", input.idempotencyKey);
-      const configIdentity = input.configIdentity ?? input.configuration?.identity;
-      const configDigest = input.configuration === undefined ? undefined : configurationSnapshotDigest(input.configuration);
       const payload = canonicalJson({
         ...(input.agentId === undefined ? {} : { agentId: input.agentId }),
         ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
         ...(input.parentAgentId === undefined ? {} : { parentAgentId: input.parentAgentId }),
-        ...(configIdentity === undefined ? {} : { configIdentity }),
-        ...(configDigest === undefined ? {} : { configDigest }),
-        ...(input.configToken === undefined ? {} : { configToken: input.configToken }),
+        configDigest,
         ...(input.historySeed === undefined ? {} : { historySeed: input.historySeed }),
         ...(input.compaction === undefined ? {} : { compaction: input.compaction }),
+        ...(input.workingSet === undefined ? {} : { workingSetDigest: input.workingSet.workingSetDigest }),
       } as never);
       const replay = this.replayIdempotency(scope, payload);
       if (replay !== undefined) return replay as AgentRecord;
@@ -814,28 +819,75 @@ export class DurableStoreCore implements DurableStore {
       const now = createTimestamp();
       const agentId = input.agentId ?? (createId("agt") as AgentId);
       if (this.repo.getAgent(agentId)) throw new RuntimeError("idempotency_conflict", { scope: "create_agent", idempotencyKey: input.idempotencyKey });
-      let configToken = input.configToken;
-      if (input.configuration !== undefined && configToken === undefined) {
-        if (!input.configOperationId) throw new TypeError("configOperationId is required for an internal configuration snapshot.");
-        const stored = this.repo.putConfigSnapshot({ agentId, config: input.configuration, operationId: input.configOperationId });
-        if (stored.kind !== "stored") throw new RuntimeError("idempotency_conflict", { scope: "create_agent", idempotencyKey: input.idempotencyKey });
-        configToken = stored.token as ConfigToken;
+
+      let boundScope: ScopeRef | undefined;
+      let historySeed = input.historySeed;
+      let compaction = input.compaction;
+      if (input.workingSet !== undefined) {
+        const ws = input.workingSet;
+        if (ws.configDigest !== configDigest || canonicalAgentConfigDigest(ws.configuration) !== configDigest) {
+          throw new RuntimeError("invalid_argument", {
+            argument: "workingSet.configuration",
+            reason: "Working Set configuration does not match Agent configuration.",
+          });
+        }
+        boundScope = normalizeScopeRef(ws.scope, "workingSet.scope");
+        const tokenMap = new Map<string, ConfigToken>();
+        for (const item of ws.snapshots) {
+          if (tokenMap.has(item.token)) {
+            throw new RuntimeError("invalid_argument", {
+              argument: "workingSet.snapshots",
+              reason: `Duplicate snapshot token "${item.token}" in Working Set.`,
+            });
+          }
+          if (configurationSnapshotDigest(item.snapshot) !== item.digest) {
+            throw new RuntimeError("invalid_argument", {
+              argument: "workingSet.snapshots",
+              reason: `Snapshot "${item.token}" failed digest verification.`,
+            });
+          }
+          tokenMap.set(item.token, this.repo.putSnapshot(agentId, item.snapshot));
+        }
+        const remapToken = (oldToken: ConfigToken): ConfigToken => {
+          const mapped = tokenMap.get(String(oldToken));
+          if (!mapped) {
+            throw new RuntimeError("invalid_argument", {
+              argument: "workingSet.snapshots",
+              reason: `Dangling snapshot token reference "${oldToken}" in Working Set.`,
+            });
+          }
+          return mapped;
+        };
+        historySeed = ws.activeMessages.map((msg) =>
+          msg.configuration === undefined
+            ? msg
+            : { ...msg, configuration: { ...msg.configuration, token: remapToken(msg.configuration.token) } },
+        );
+        compaction = ws.compaction === undefined
+          ? undefined
+          : (() => {
+              const { coveredThrough: _omit, ...rest } = ws.compaction;
+              return rest.configuration === undefined
+                ? rest
+                : { ...rest, configuration: { ...rest.configuration, token: remapToken(rest.configuration.token) } };
+            })();
       }
+
       const agent: StoredAgent = {
         id: agentId,
         ...(input.metadata ? { metadata: clone(input.metadata) } : {}),
         ...(input.parentAgentId === undefined ? {} : { parentAgentId: input.parentAgentId }),
-        ...(configToken === undefined ? {} : { currentConfigToken: configToken }),
-        ...(configIdentity === undefined ? {} : { currentConfigIdentity: configIdentity }),
+        currentConfig: clone(config),
+        ...(boundScope === undefined ? {} : { scope: clone(boundScope) }),
         createdAt: now, activatedAt: now, updatedAt: now,
       };
       this.repo.upsertAgent(agent, 0);
-      if (input.historySeed?.length) this.repo.putHistorySeed(agent.id, materializeHistorySeed(agent.id, input.historySeed));
-      if (input.compaction !== undefined) {
-        if (input.compaction.id.trim().length === 0 || input.compaction.summary.trim().length === 0) {
+      if (historySeed?.length) this.repo.putHistorySeed(agent.id, materializeHistorySeed(agent.id, historySeed));
+      if (compaction !== undefined) {
+        if (compaction.id.trim().length === 0 || compaction.summary.trim().length === 0) {
           throw new TypeError("context compaction id and summary must be non-empty");
         }
-        this.repo.upsertContextCompaction({ ...clone(input.compaction), agentId: agent.id });
+        this.repo.upsertContextCompaction({ ...clone(compaction), agentId: agent.id });
       }
       this.writeIdempotency(scope, payload, agent);
       this.repo.ensureAgentArchive?.(agent.id);
@@ -843,16 +895,17 @@ export class DurableStoreCore implements DurableStore {
     });
   }
 
-  updateAgentConfigToken(lease: OwnerLease, input: Parameters<OwnedStore["updateAgentConfigToken"]>[0]): AgentRecord {
+  updateAgentConfig(lease: OwnerLease, input: Parameters<OwnedStore["updateAgentConfig"]>[0]): AgentRecord {
     return this.withWrite(lease, () => {
       const agent = this.requireAgent(input.agentId);
+      const config = parseAgentConfig(input.configuration);
       const scope = createIdempotencyScope("update_agent_config", input.agentId, input.idempotencyKey);
-      const payload = String(input.token);
+      const payload = canonicalAgentConfigDigest(config);
       const replay = this.replayIdempotency(scope, payload);
       if (replay !== undefined) return replay as AgentRecord;
       const updated: StoredAgent = {
-        ...clone(agent), currentConfigToken: input.token,
-        ...(input.configIdentity === undefined ? {} : { currentConfigIdentity: input.configIdentity }),
+        ...clone(agent),
+        currentConfig: clone(config),
         updatedAt: createTimestamp(),
       };
       this.repo.upsertAgent(updated, this.repo.getAgentSequence(input.agentId));
@@ -860,6 +913,10 @@ export class DurableStoreCore implements DurableStore {
       this.repo.ensureAgentArchive?.(input.agentId);
       return clone(updated);
     });
+  }
+
+  getSnapshot(lease: OwnerLease, agentId: AgentId, token: ConfigToken): ConfigurationSnapshot | undefined {
+    return this.withRead(lease, () => this.repo.getSnapshot(agentId, token));
   }
 
   deleteAgent(lease: OwnerLease, input: AgentDeletionRequest): void {
@@ -873,7 +930,7 @@ export class DurableStoreCore implements DurableStore {
         throw new RuntimeError("run_state_conflict", { runId: runs[0]?.id ?? input.expectedRunIds[0] ?? "unknown", expected: [], actual: "cancelled" });
       }
       const runIds = new Set(runs.map((r) => r.id));
-      this.repo.deleteConfigForAgent(input.agentId);
+      this.repo.deleteSnapshotsForAgent(input.agentId);
       this.repo.deleteAgent(input.agentId);
       this.repo.deleteHistorySeed(input.agentId);
       this.repo.deleteContextCompaction(input.agentId);
@@ -1052,11 +1109,13 @@ export class DurableStoreCore implements DurableStore {
 
       const timestamp = createTimestamp();
       const agentSequence = this.repo.getAgentSequence(agent.id);
-      const pinned = targetRun?.pinnedConfigToken ?? agent.currentConfigToken;
+      const pinned = targetRun?.pinnedConfigToken;
       const replacementRun: StoredRun = {
         id: createId("run") as RunId, agentId: agent.id, agentSequence,
         readySequence: nextReadySequenceForRuns(runs, agent.id), revision: 0, state: "queued",
         input: targetInput(normalized, original.metadata), initialMessageId: original.id,
+        scope: clone(targetRun?.scope ?? agent.scope ?? []),
+        ...(targetRun?.cwd === undefined ? {} : { cwd: targetRun.cwd }),
         ...(pinned === undefined ? {} : { pinnedConfigToken: pinned }),
         createdAt: timestamp, updatedAt: timestamp,
       };
@@ -1119,6 +1178,23 @@ export class DurableStoreCore implements DurableStore {
 
   // --- Run Lifecycle ---
 
+  private currentHistoryHead(agentId: AgentId): Readonly<{ id: MessageId; revision: number }> | null {
+    const messages = this.activeHistory(agentId, Number.MAX_SAFE_INTEGER);
+    const last = messages.at(-1);
+    return last ? { id: last.id, revision: last.messageRevision ?? 0 } : null;
+  }
+
+  private assertPreparedTurnFresh(agent: StoredAgent, runId: RunId, runState: RunState, turn: PreparedTurn, checkConfig: boolean): void {
+    if (checkConfig && canonicalAgentConfigDigest(agent.currentConfig) !== turn.expectedConfigDigest) {
+      throw new RuntimeError("run_state_conflict", { runId, expected: [runState], actual: runState });
+    }
+    const head = this.currentHistoryHead(agent.id);
+    const expected = turn.expectedHistoryHead;
+    if ((head === null) !== (expected === null) || (head && expected && (head.id !== expected.id || head.revision !== expected.revision))) {
+      throw new RuntimeError("run_state_conflict", { runId, expected: [runState], actual: runState });
+    }
+  }
+
   createRun(lease: OwnerLease, input: Parameters<OwnedStore["createRun"]>[0]): RunRecord {
     return this.withWrite(lease, () => {
       const agent = this.requireAgent(input.agentId);
@@ -1126,12 +1202,34 @@ export class DurableStoreCore implements DurableStore {
         throw new TypeError("phasePayload and entryPhases are mutually exclusive");
       }
       const normalizedInput = normalizeUserInput(input.input);
+      const normalizedTurnContexts = normalizeContextCandidates(input.turnContexts, "run.turnContexts");
       if (input.phasePayload !== undefined) assertJsonValue(input.phasePayload, "run.phasePayload");
       if (input.entryPhases !== undefined) assertEntryPhases(input.entryPhases, "run.entryPhases");
-      const scope = createIdempotencyScope("start_run", input.agentId, input.idempotencyKey);
-      const payload = canonicalStartRunRequest(normalizedInput, input.metadata, input.phasePayload, input.entryPhases, input.scope, input.cwd);
-      const replay = this.replayIdempotency(scope, payload);
+      const effectiveScope: ScopeRef = input.scope !== undefined
+        ? normalizeScopeRef(input.scope, "run.scope")
+        : (agent.scope ?? []);
+      if (agent.scope !== undefined && scopeKey(agent.scope) !== scopeKey(effectiveScope)) {
+        throw new RuntimeError("invalid_argument", {
+          argument: "scope",
+          reason: `Scope mismatch: Agent is bound to ${scopeKey(agent.scope)}, got ${scopeKey(effectiveScope)}.`,
+        });
+      }
+      const idempScope = createIdempotencyScope("start_run", input.agentId, input.idempotencyKey);
+      const payload = canonicalStartRunRequest(
+        normalizedInput,
+        input.metadata,
+        input.phasePayload,
+        input.entryPhases,
+        effectiveScope,
+        input.cwd,
+        normalizedTurnContexts,
+      );
+      const replay = this.replayIdempotency(idempScope, payload);
       if (replay) return replay as RunRecord;
+
+      const updatedAgent: StoredAgent = agent.scope === undefined
+        ? { ...clone(agent), scope: clone(effectiveScope), updatedAt: createTimestamp() }
+        : agent;
 
       const waitingRun = isControlMetadata(input.metadata) ? undefined : this.repo.findWaitingRun(input.agentId);
       if (waitingRun) {
@@ -1139,6 +1237,17 @@ export class DurableStoreCore implements DurableStore {
         let sequence = this.repo.nextMessageSequence(run.id);
         const openInteractions = run.openInteractions ?? [];
         const atTurnBoundary = run.execution === undefined && openInteractions.some((i) => i.kind === "user_input" && i.turnBoundary === true);
+        let boundaryConfiguration: ContextConfiguration | undefined;
+        let boundaryTurnContexts: readonly ContextCandidate[] | undefined;
+        if (atTurnBoundary && input.turn !== undefined) {
+          this.assertPreparedTurnFresh(updatedAgent, run.id, run.state, input.turn, true);
+          const token = this.repo.putSnapshot(run.agentId, input.turn.snapshot);
+          run.pinnedConfigToken = token;
+          if (input.turn.configuration !== undefined) {
+            boundaryConfiguration = { ...clone(input.turn.configuration), token };
+          }
+          boundaryTurnContexts = input.turn.turnContexts;
+        }
         const replyText = userInputReplyText(normalizedInput);
         const replyMetadata = userInputMetadata(normalizedInput);
         for (const interaction of openInteractions) {
@@ -1148,41 +1257,54 @@ export class DurableStoreCore implements DurableStore {
         run.interactionAnswers = { ...(run.interactionAnswers ?? {}), ...Object.fromEntries(openInteractions.map(({ id }) => [id, { status: "replied", reply: replyText }])) };
         mapCheckpointInteractions(run, (req) => ({ ...req, status: "replied" as const, reply: replyText, ...(replyMetadata ? { answerMetadata: clone(replyMetadata) } : {}) }));
         const now = createTimestamp();
-        if (atTurnBoundary && input.pinnedConfigToken !== undefined) run.pinnedConfigToken = input.pinnedConfigToken;
+        const effectiveContexts = boundaryTurnContexts ?? normalizedTurnContexts;
         this.emitMessage(run, {
           id: createId("msg") as MessageId, agentId: run.agentId, runId: run.id, role: "user",
           content: userInputContent(normalizedInput),
           ...(replyMetadata ? { metadata: clone(replyMetadata) } : {}),
-          ...(input.configuration === undefined || !atTurnBoundary ? {} : { configuration: clone(input.configuration) }),
+          ...(effectiveContexts && effectiveContexts.length > 0 ? { contexts: clone(effectiveContexts) } : {}),
+          ...(boundaryConfiguration === undefined ? {} : { configuration: boundaryConfiguration }),
           sequenceWithinRun: sequence++, createdAt: now,
         });
         const held = run.execution !== undefined;
         if (!held) run.readySequence = this.nextReady(run.agentId);
         run.state = held ? "running" : "queued";
+        if (agent.scope === undefined) {
+          this.repo.upsertAgent(updatedAgent, this.repo.getAgentSequence(input.agentId));
+        }
         this.bumpRun(run, now);
         this.emitStateChange(run, "input_required", run.state);
-        this.writeIdempotency(scope, payload, run);
+        this.writeIdempotency(idempScope, payload, run);
         return clone(run);
       }
 
       const now = createTimestamp();
       const agentSequence = this.repo.getAgentSequence(input.agentId);
+      const runId = createId("run") as RunId;
+      let pinnedConfigToken: ConfigToken | undefined;
+      let pendingTurnContexts = normalizedTurnContexts;
+      if (input.turn !== undefined) {
+        this.assertPreparedTurnFresh(updatedAgent, runId, "queued", input.turn, true);
+        pinnedConfigToken = this.repo.putSnapshot(input.agentId, input.turn.snapshot);
+        pendingTurnContexts = input.turn.turnContexts;
+      }
       const run: StoredRun = {
-        id: createId("run") as RunId, agentId: input.agentId, agentSequence,
+        id: runId, agentId: input.agentId, agentSequence,
         readySequence: this.nextReady(input.agentId), revision: 0, state: "queued",
         input: clone(normalizedInput),
+        scope: clone(effectiveScope),
         ...(input.metadata !== undefined ? { metadata: clone(input.metadata) } : {}),
-        ...(input.scope !== undefined ? { scope: clone(input.scope) } : {}),
         ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+        ...(pendingTurnContexts !== undefined && pendingTurnContexts.length > 0 ? { turnContexts: clone(pendingTurnContexts) } : {}),
         ...(input.phasePayload === undefined ? {} : { phasePayload: clone(input.phasePayload) }),
         ...(input.entryPhases === undefined ? {} : { entryPhases: clone(input.entryPhases) }),
-        ...(input.pinnedConfigToken === undefined ? {} : { pinnedConfigToken: input.pinnedConfigToken }),
+        ...(pinnedConfigToken === undefined ? {} : { pinnedConfigToken }),
         createdAt: now, updatedAt: now,
       };
-      this.repo.upsertAgent(agent, agentSequence + 1);
+      this.repo.upsertAgent(updatedAgent, agentSequence + 1);
       this.repo.upsertRun(run);
       this.emitStateChange(run, null, "queued");
-      this.writeIdempotency(scope, payload, run);
+      this.writeIdempotency(idempScope, payload, run);
       return clone(run);
     });
   }
@@ -1190,8 +1312,18 @@ export class DurableStoreCore implements DurableStore {
   claimRun(lease: OwnerLease, input: Parameters<OwnedStore["claimRun"]>[0]): RunClaim {
     const executionId = input.executionId ?? (createId("exec") as ExecutionId);
     const key = `claim:${executionId}`;
-    const payload = canonicalJson([input.runId, input.expectedRevision, input.messageId ?? null, input.configToken ?? null, input.configuration ?? null, input.additionalContexts ?? null] as never);
+    const payload = canonicalJson([
+      input.runId,
+      input.expectedRevision,
+      input.messageId ?? null,
+      input.turn ? {
+        snapshotDigest: configurationSnapshotDigest(input.turn.snapshot),
+        turnContexts: input.turn.turnContexts,
+        configuration: input.turn.configuration ?? null,
+      } : null,
+    ] as never);
     return this.withRunOp(lease, key, payload, input.runId, input.expectedRevision, ["queued"], (existing) => {
+      const agent = this.requireAgent(existing.agentId);
       const agentRuns = this.repo.listRuns({ agentId: existing.agentId });
       if (!isControlRun(existing) && agentRuns.some((c) => c.id !== existing.id && c.agentSequence < existing.agentSequence && !isTerminalRunState(c.state))) {
         throw runConflict(existing, ["queued"]);
@@ -1199,27 +1331,33 @@ export class DurableStoreCore implements DurableStore {
       if (agentRuns.some((c) => c.id !== existing.id && (c.state === "running" || (c.state === "input_required" && (c.execution !== undefined || !isControlRun(existing)))))) {
         throw runConflict(existing, ["queued"]);
       }
-      if (existing.pinnedConfigToken && input.configToken && existing.pinnedConfigToken !== input.configToken) {
-        throw runConflict(existing, ["queued"]);
-      }
       const run = clone(existing);
       const execution: ExecutionToken = { runId: existing.id, executionId, ownerEpoch: this.repo.getOwnerState().epoch };
-      if (!run.pinnedConfigToken && input.configToken) run.pinnedConfigToken = input.configToken;
+      let messageConfiguration: ContextConfiguration | undefined;
+      if (input.turn !== undefined) {
+        this.assertPreparedTurnFresh(agent, existing.id, existing.state, input.turn, !existing.pinnedConfigToken);
+        const token = existing.pinnedConfigToken ?? this.repo.putSnapshot(existing.agentId, input.turn.snapshot);
+        run.pinnedConfigToken = token;
+        if (input.turn.configuration !== undefined) {
+          messageConfiguration = { ...clone(input.turn.configuration), token };
+        }
+      }
       const now = createTimestamp();
       let initialMessage: Message | undefined;
       if (!run.checkpoint && !run.initialMessageId && (!isControlRun(run) || hasUserInput(run.input))) {
         const userInput = normalizeUserInput(run.input);
         const metadata = userInputMetadata(userInput);
-        const turnContexts = input.additionalContexts ?? [];
+        const turnContexts = input.turn?.turnContexts ?? run.turnContexts ?? [];
         initialMessage = {
           id: input.messageId ?? (createId("msg") as MessageId), agentId: run.agentId, runId: run.id, role: "user",
           content: userInputContent(userInput),
           ...(metadata ? { metadata: clone(metadata) } : {}),
           ...(turnContexts.length > 0 ? { contexts: clone(turnContexts) } : {}),
-          ...(input.configuration === undefined ? {} : { configuration: clone(input.configuration) }),
+          ...(messageConfiguration === undefined ? {} : { configuration: messageConfiguration }),
           sequenceWithinRun: this.repo.nextMessageSequence(run.id), createdAt: now,
         };
         this.repo.upsertMessage(initialMessage);
+        delete run.turnContexts;
       }
       run.state = "running";
       run.execution = clone(execution);
@@ -1319,8 +1457,9 @@ export class DurableStoreCore implements DurableStore {
     if (input.interactionId.trim().length === 0) throw new TypeError("interactionId must be non-empty");
     if (!input.cancel && input.input === undefined) throw new TypeError("respondInteraction requires input or cancel: true");
     const key = `interaction_answer:${input.runId}:${input.interactionId}`;
-    const payload = canonicalJson([input.input ?? null, input.cancel ?? false, input.metadata ?? null] as never);
+    const payload = canonicalJson([input.input ?? null, input.cancel ?? false, input.metadata ?? null, input.turn?.turnContexts ?? null] as never);
     return this.withRunOp(lease, key, payload, input.runId, input.expectedRevision, ["input_required"], (existing) => {
+      const agent = this.requireAgent(existing.agentId);
       const open = existing.openInteractions ?? [];
       const target = open.find((i) => i.id === input.interactionId);
       if (!target) throw new RuntimeError("input_request_conflict", { runId: existing.id, interactionId: input.interactionId, reason: "not_found" });
@@ -1328,10 +1467,24 @@ export class DurableStoreCore implements DurableStore {
       const isCancel = input.cancel === true;
       const status = isCancel ? "cancelled" : "answered";
       const now = createTimestamp();
-      if (!isCancel && input.pinnedConfigToken !== undefined) run.pinnedConfigToken = input.pinnedConfigToken;
+      let configuration: ContextConfiguration | undefined;
+      let contexts: readonly ContextCandidate[] | undefined;
+      if (!isCancel && input.turn !== undefined) {
+        this.assertPreparedTurnFresh(agent, existing.id, existing.state, input.turn, true);
+        const token = this.repo.putSnapshot(existing.agentId, input.turn.snapshot);
+        run.pinnedConfigToken = token;
+        if (input.turn.configuration !== undefined) {
+          configuration = { ...clone(input.turn.configuration), token };
+        }
+        contexts = input.turn.turnContexts;
+      }
       this.emitMessage(run, buildInteractionRecord(run, target, status, {
-        answer: isCancel ? undefined : input.input, answerMetadata: input.metadata,
-        configuration: isCancel ? undefined : input.configuration, sequenceWithinRun: this.repo.nextMessageSequence(run.id), now,
+        answer: isCancel ? undefined : input.input,
+        answerMetadata: input.metadata,
+        contexts: isCancel ? undefined : contexts,
+        configuration: isCancel ? undefined : configuration,
+        sequenceWithinRun: this.repo.nextMessageSequence(run.id),
+        now,
       }));
       mapCheckpointInteractions(run, (c) => c.id === input.interactionId
         ? { ...c, status, ...(input.metadata ? { answerMetadata: clone(input.metadata) } : {}), ...(!isCancel && input.input !== undefined ? { answer: clone(input.input) } : {}) }
@@ -1781,7 +1934,8 @@ class OwnedStoreHandle implements OwnedStore {
 
   contextArchiveDir(agentId: AgentId): string | undefined { return this.core.repo.contextArchiveDir?.(agentId); }
   async createAgentWithConfiguration(input: Parameters<OwnedStore["createAgentWithConfiguration"]>[0]) { return this.core.createAgentWithConfiguration(this.lease, input); }
-  async updateAgentConfigToken(input: Parameters<OwnedStore["updateAgentConfigToken"]>[0]) { return this.core.updateAgentConfigToken(this.lease, input); }
+  async updateAgentConfig(input: Parameters<OwnedStore["updateAgentConfig"]>[0]) { return this.core.updateAgentConfig(this.lease, input); }
+  async getSnapshot(agentId: AgentId, token: ConfigToken) { return this.core.getSnapshot(this.lease, agentId, token); }
   async deleteAgent(input: AgentDeletionRequest) { this.core.deleteAgent(this.lease, input); }
   async reviseMessage(input: Parameters<OwnedStore["reviseMessage"]>[0]) { return this.core.reviseMessage(this.lease, input); }
   async compact(input?: Parameters<OwnedStore["compact"]>[0]) { return this.core.compact(this.lease, input); }

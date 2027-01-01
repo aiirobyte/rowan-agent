@@ -3,7 +3,7 @@ import Type from "typebox";
 import Schema from "typebox/schema";
 import type { StreamFn } from "@mori-ai/models";
 import { AgentRuntime, InMemoryStore } from "../../src/runtime/index";
-import { createAgentWith } from "../fixtures/configuration";
+import { createAgentWith, initTestRuntime } from "../fixtures/configuration";
 import { stopResponse } from "./route-test-utils";
 
 // Weaker models call Tools that do not exist, JSON-encode arguments twice, or
@@ -15,6 +15,7 @@ test("an unknown Tool, double-encoded arguments, and invalid arguments each retu
   const lookup = {
     name: "lookup",
     description: "Look a word up.",
+    version: "1",
     parameters,
     // Like the Core Tools, the Tool validates its own arguments and throws a ParseError.
     execute: async (args: unknown) => {
@@ -37,7 +38,7 @@ test("an unknown Tool, double-encoded arguments, and invalid arguments each retu
     else if (turn === 3) yield call("lookup", {});
     else yield { type: "done", response: stopResponse("done") };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "tool-call-tolerance-v1",

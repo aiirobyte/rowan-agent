@@ -3,21 +3,19 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync,
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import type {
-  AgentId, AgentListCursor, AgentSummary, ConfigProvider, ConfigPutResult, ConfigResolution, ConfigToken,
+  AgentId, AgentListCursor, AgentSummary, ConfigToken,
   ContextCompactionRecord, DurableRunEvent, DurableStore, EventCursor, EventId,
   JsonObject, Message, MessageId, OwnerLease, OwnerToken, Page, RunId, RunListCursor, RunRecord,
   RunState, RunSummary, ToolCallId, ToolCallSnapshot,
 } from "./contracts";
+import { normalizeScopeRef } from "./contracts";
 import { decodeCursor, encodeCursor, pageLimit } from "./read-models";
 import { isTerminalRunState } from "./state-machine";
-import { canonicalJson } from "./json";
+import { canonicalJson, assertUtf8ByteLimit } from "./json";
 import {
-  configurationSnapshotDigest, ensureNormalizedConfiguration, hydrateConfigurationSnapshotValue,
-  serializeConfigurationSnapshotValue, type AgentConfiguration, type ConfigurationSnapshot,
+  configurationSnapshotDigest, hydrateConfigurationSnapshotValue, parseAgentConfig,
+  serializeConfigurationSnapshotValue, type ConfigurationSnapshot,
 } from "./configuration-snapshot";
-import { assertConfigIdentity } from "./config-identity";
-import { throwIfAborted } from "./config-provider";
-import { assertUtf8ByteLimit } from "./json";
 import { RuntimeError } from "./errors";
 import { createId, createTimestamp } from "../utils";
 import {
@@ -34,8 +32,7 @@ const SCHEMA_VALUE = "rowan:1";
 const OWNER_SINGLETON = 1;
 const RETENTION_FLOOR_KEY = "retention_floor";
 const DEFAULT_MAX_ARCHIVE_BYTES = 4 * 1024 * 1024;
-const MAX_LIVE_SNAPSHOTS = 64;
-const AGENT_COLUMNS = "id, agent_sequence, metadata_json, parent_agent_id, config_token, config_identity, created_at, activated_at, updated_at";
+const AGENT_COLUMNS = "id, agent_sequence, metadata_json, parent_agent_id, config_json, scope_json, created_at, activated_at, updated_at";
 
 export interface SqliteStoreOptions {
   /** Mirror semantic events to `context-archives/<agentId>/session.jsonl` for debugging. Defaults to `false`. */
@@ -45,7 +42,7 @@ export interface SqliteStoreOptions {
 }
 
 const CANONICAL_TABLES = [
-  "agents", "blob_refs", "blobs", "config_operations", "config_snapshots", "consumer_checkpoints",
+  "agents", "blob_refs", "blobs", "config_snapshots", "consumer_checkpoints",
   "context_compactions", "history_seeds", "idempotency", "input_requests",
   "messages", "operation_receipts", "run_events", "runs",
   "runtime_meta", "runtime_owner", "tool_calls",
@@ -54,11 +51,10 @@ const CANONICAL_TABLES = [
 const CANONICAL_SCHEMA_SQL = `
   CREATE TABLE runtime_meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
   CREATE TABLE runtime_owner (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), owner_id TEXT, owner_token TEXT, epoch INTEGER NOT NULL, expires_at INTEGER, released_epoch INTEGER);
-  CREATE TABLE agents (id TEXT PRIMARY KEY NOT NULL, agent_sequence INTEGER NOT NULL, metadata_json TEXT, parent_agent_id TEXT, config_token TEXT, config_identity TEXT, created_at TEXT NOT NULL, activated_at TEXT, updated_at TEXT NOT NULL);
+  CREATE TABLE agents (id TEXT PRIMARY KEY NOT NULL, agent_sequence INTEGER NOT NULL, metadata_json TEXT, parent_agent_id TEXT, config_json TEXT NOT NULL, scope_json TEXT, created_at TEXT NOT NULL, activated_at TEXT, updated_at TEXT NOT NULL);
   CREATE TABLE blobs (hash TEXT PRIMARY KEY NOT NULL, codec TEXT NOT NULL, raw_bytes INTEGER NOT NULL, data BLOB NOT NULL, created_at TEXT NOT NULL);
   CREATE TABLE blob_refs (owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL, agent_id TEXT NOT NULL, blob_hash TEXT NOT NULL, PRIMARY KEY (owner_kind, owner_id, blob_hash));
-  CREATE TABLE config_snapshots (token TEXT PRIMARY KEY NOT NULL, agent_id TEXT NOT NULL, identity TEXT NOT NULL, digest TEXT NOT NULL, config_json TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (agent_id, identity, digest));
-  CREATE TABLE config_operations (operation_id TEXT PRIMARY KEY NOT NULL, agent_id TEXT NOT NULL, identity TEXT NOT NULL, digest TEXT NOT NULL, token TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (agent_id, identity, digest));
+  CREATE TABLE config_snapshots (token TEXT PRIMARY KEY NOT NULL, agent_id TEXT NOT NULL, digest TEXT NOT NULL, config_json TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (agent_id, digest));
   CREATE TABLE runs (id TEXT PRIMARY KEY NOT NULL, agent_id TEXT NOT NULL, agent_sequence INTEGER NOT NULL, state TEXT NOT NULL, revision INTEGER NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (agent_id, agent_sequence));
   CREATE TABLE messages (id TEXT PRIMARY KEY NOT NULL, agent_id TEXT NOT NULL, run_id TEXT NOT NULL, sequence_within_run INTEGER NOT NULL, role TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (run_id, sequence_within_run));
   CREATE TABLE input_requests (id TEXT PRIMARY KEY NOT NULL, run_id TEXT NOT NULL UNIQUE, payload_json TEXT NOT NULL);
@@ -73,7 +69,6 @@ const CANONICAL_SCHEMA_SQL = `
   CREATE INDEX blob_refs_hash_idx ON blob_refs (blob_hash);
   CREATE INDEX blob_refs_agent_idx ON blob_refs (agent_id);
   CREATE INDEX config_snapshots_agent_idx ON config_snapshots (agent_id, created_at);
-  CREATE INDEX config_operations_agent_idx ON config_operations (agent_id, created_at);
   CREATE INDEX runs_active_idx ON runs (agent_id, state, agent_sequence);
   CREATE INDEX messages_run_idx ON messages (run_id, sequence_within_run);
   CREATE INDEX input_requests_run_idx ON input_requests (run_id);
@@ -85,13 +80,12 @@ const CANONICAL_SCHEMA_SQL = `
 type SqlParam = string | number | Uint8Array | null;
 type BlobRow = { codec: string; raw_bytes: number; data: Uint8Array | ArrayBuffer };
 type SessionArchiveEntry = { agentId: AgentId; value: unknown };
-type LiveConfig = { token: ConfigToken; agentId: AgentId; config: AgentConfiguration | ConfigurationSnapshot };
 type PayloadRow = { payload_json: string };
 type ReceiptRow = { payload_json: string; result_json: string };
 type OwnerRow = { owner_id: string | null; owner_token: string | null; epoch: number; expires_at: number | null; released_epoch: number | null };
 type AgentRow = {
   id: string; agent_sequence: number; metadata_json: string | null; parent_agent_id: string | null;
-  config_token: string | null; config_identity: string | null; created_at: string; activated_at: string | null; updated_at: string;
+  config_json: string; scope_json: string | null; created_at: string; activated_at: string | null; updated_at: string;
 };
 
 const parseJson = <T>(value: string): T => JSON.parse(value) as T;
@@ -101,8 +95,8 @@ function agentFromRow(row: AgentRow): StoredAgent {
     id: row.id as AgentId,
     ...(row.metadata_json === null ? {} : { metadata: parseJson<JsonObject>(row.metadata_json) }),
     ...(row.parent_agent_id === null ? {} : { parentAgentId: row.parent_agent_id as AgentId }),
-    ...(row.config_token === null ? {} : { currentConfigToken: row.config_token as ConfigToken }),
-    ...(row.config_identity === null ? {} : { currentConfigIdentity: row.config_identity }),
+    currentConfig: parseAgentConfig(parseJson<unknown>(row.config_json)),
+    ...(row.scope_json === null ? {} : { scope: normalizeScopeRef(parseJson<unknown>(row.scope_json), "agents.scope_json") }),
     createdAt: row.created_at,
     ...(row.activated_at === null ? {} : { activatedAt: row.activated_at }),
     updatedAt: row.updated_at,
@@ -118,15 +112,6 @@ function unsupportedStoreVersion(found: string | null): RuntimeError<"unsupporte
   const error = new RuntimeError("unsupported_store_version", { found, supported: SCHEMA_VALUE });
   error.message = `Unsupported Rowan runtime database (found ${JSON.stringify(found)}, supported ${JSON.stringify(SCHEMA_VALUE)}). Delete or move aside the existing database and recreate it.`;
   return error;
-}
-
-function assertOperationId(operationId: string): void {
-  if (typeof operationId !== "string" || operationId.trim() === "") throw new TypeError("operationId must be a non-blank string");
-  assertUtf8ByteLimit(operationId, 512, "operationId");
-}
-
-function hasNonSerializableStream(config: AgentConfiguration | ConfigurationSnapshot): boolean {
-  return "stream" in config && typeof config.stream === "function";
 }
 
 function boundJsonlTail(existing: string, appendedLines: readonly string[], maxBytes: number): string {
@@ -150,10 +135,6 @@ class SqliteRepository implements StoreRepository {
   readonly returnsFreshObjects = true;
   private pendingArchive: SessionArchiveEntry[] | undefined;
   private pendingArchiveDeletes: AgentId[] | undefined;
-  private pendingLiveConfigs: LiveConfig[] | undefined;
-  private pendingLiveDeletes: Set<AgentId> | undefined;
-  // Retains in-process config objects ONLY when they carry a non-serializable `stream` callback.
-  private readonly liveSnapshots = new Map<ConfigToken, { agentId: AgentId; config: AgentConfiguration | ConfigurationSnapshot }>();
   private configured = false;
 
   constructor(
@@ -162,16 +143,6 @@ class SqliteRepository implements StoreRepository {
     private readonly archiveEvents = false,
     private readonly maxArchiveBytes = DEFAULT_MAX_ARCHIVE_BYTES,
   ) {}
-
-  private setLiveSnapshot(token: ConfigToken, entry: { agentId: AgentId; config: AgentConfiguration | ConfigurationSnapshot }): void {
-    if (this.liveSnapshots.has(token)) this.liveSnapshots.delete(token);
-    this.liveSnapshots.set(token, entry);
-    while (this.liveSnapshots.size > MAX_LIVE_SNAPSHOTS) {
-      const oldest = this.liveSnapshots.keys().next().value;
-      if (oldest === undefined) break;
-      this.liveSnapshots.delete(oldest);
-    }
-  }
 
   private get<T>(sql: string, ...params: SqlParam[]): T | null {
     return this.database.query(sql).get(...params) as T | null;
@@ -394,9 +365,7 @@ class SqliteRepository implements StoreRepository {
     const tableSet = new Set(tables);
     const expected = new Set<string>(CANONICAL_TABLES);
     const schema = tableSet.has("runtime_meta")
-      ? (this.get<{ value: string }>("SELECT value FROM runtime_meta WHERE key = 'schema'")?.value
-        ?? this.get<{ value: string }>("SELECT value FROM runtime_meta WHERE key = 'schema_version'")?.value
-        ?? null)
+      ? (this.get<{ value: string }>("SELECT value FROM runtime_meta WHERE key = 'schema'")?.value ?? null)
       : null;
     const complete = tableSet.size === expected.size && [...expected].every((t) => tableSet.has(t));
     if (schema !== SCHEMA_VALUE || !complete) {
@@ -407,6 +376,32 @@ class SqliteRepository implements StoreRepository {
           ].join(",")
         : (schema ?? (tables.length > 0 ? tables.join(",") : null));
       throw unsupportedStoreVersion(found);
+    }
+    const agentCols = this.all<{ name: string; notnull: number }>("PRAGMA table_info(agents)");
+    const expectedAgentCols = ["id", "agent_sequence", "metadata_json", "parent_agent_id", "config_json", "scope_json", "created_at", "activated_at", "updated_at"];
+    if (
+      agentCols.length !== expectedAgentCols.length
+      || expectedAgentCols.some((col, idx) => agentCols[idx]?.name !== col)
+      || agentCols.find((c) => c.name === "config_json")?.notnull !== 1
+    ) {
+      throw unsupportedStoreVersion(`agents_columns:${agentCols.map((c) => c.name).join(",")}`);
+    }
+    const snapshotCols = this.all<{ name: string }>("PRAGMA table_info(config_snapshots)");
+    const expectedSnapshotCols = ["token", "agent_id", "digest", "config_json", "created_at"];
+    if (
+      snapshotCols.length !== expectedSnapshotCols.length
+      || expectedSnapshotCols.some((col, idx) => snapshotCols[idx]?.name !== col)
+    ) {
+      throw unsupportedStoreVersion(`config_snapshots_columns:${snapshotCols.map((c) => c.name).join(",")}`);
+    }
+    const snapshotIndexes = this.all<{ name: string; unique: number }>("PRAGMA index_list(config_snapshots)");
+    const hasUniqueAgentDigest = snapshotIndexes.some((idx) => {
+      if (idx.unique !== 1) return false;
+      const cols = this.all<{ name: string }>(`PRAGMA index_info("${idx.name.replaceAll('"', '""')}")`).map((c) => c.name);
+      return cols.length === 2 && cols[0] === "agent_id" && cols[1] === "digest";
+    });
+    if (!hasUniqueAgentDigest) {
+      throw unsupportedStoreVersion("config_snapshots_unique_mismatch");
     }
   }
 
@@ -423,12 +418,8 @@ class SqliteRepository implements StoreRepository {
     this.database.run("BEGIN IMMEDIATE");
     const entries: SessionArchiveEntry[] = [];
     const archiveDeletes: AgentId[] = [];
-    const liveConfigs: LiveConfig[] = [];
-    const liveDeletes = new Set<AgentId>();
     this.pendingArchive = entries;
     this.pendingArchiveDeletes = archiveDeletes;
-    this.pendingLiveConfigs = liveConfigs;
-    this.pendingLiveDeletes = liveDeletes;
     let result: T;
     try {
       result = fn();
@@ -439,15 +430,7 @@ class SqliteRepository implements StoreRepository {
     } finally {
       this.pendingArchive = undefined;
       this.pendingArchiveDeletes = undefined;
-      this.pendingLiveConfigs = undefined;
-      this.pendingLiveDeletes = undefined;
     }
-    for (const agentId of liveDeletes) {
-      for (const [token, entry] of this.liveSnapshots) {
-        if (entry.agentId === agentId) this.liveSnapshots.delete(token);
-      }
-    }
-    for (const item of liveConfigs) this.setLiveSnapshot(item.token, { agentId: item.agentId, config: item.config });
     this.appendSessionArchive(entries);
     for (const agentId of archiveDeletes) {
       rmSync(this.contextArchiveDir(agentId), { recursive: true, force: true });
@@ -522,7 +505,6 @@ class SqliteRepository implements StoreRepository {
         id: record.id,
         ...(record.metadata === undefined ? {} : { metadata: record.metadata }),
         ...(record.parentAgentId === undefined ? {} : { parentAgentId: record.parentAgentId }),
-        ...(record.currentConfigIdentity === undefined ? {} : { currentConfigIdentity: record.currentConfigIdentity }),
         createdAt: record.createdAt,
         activatedAt: record.activatedAt!,
         updatedAt: record.updatedAt,
@@ -538,13 +520,15 @@ class SqliteRepository implements StoreRepository {
   }
 
   upsertAgent(agent: StoredAgent, nextSequence: number): void {
+    const config = parseAgentConfig(agent.currentConfig);
     this.run(
       `INSERT INTO agents (${AGENT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET agent_sequence = excluded.agent_sequence, metadata_json = excluded.metadata_json,
-         parent_agent_id = excluded.parent_agent_id, config_token = excluded.config_token,
-         config_identity = excluded.config_identity, activated_at = excluded.activated_at, updated_at = excluded.updated_at`,
+         parent_agent_id = excluded.parent_agent_id, config_json = excluded.config_json,
+         scope_json = excluded.scope_json, activated_at = excluded.activated_at, updated_at = excluded.updated_at`,
       agent.id, nextSequence, agent.metadata === undefined ? null : JSON.stringify(agent.metadata),
-      agent.parentAgentId ?? null, agent.currentConfigToken ?? null, agent.currentConfigIdentity ?? null,
+      agent.parentAgentId ?? null, canonicalJson(config as never),
+      agent.scope === undefined ? null : canonicalJson(agent.scope as never),
       agent.createdAt, agent.activatedAt ?? null, agent.updatedAt,
     );
   }
@@ -1072,15 +1056,24 @@ class SqliteRepository implements StoreRepository {
 
     if (input.pruneOrphanSnapshots) {
       const referencedTokens = new Set<string>();
-      for (const row of this.all<{ config_token: string }>("SELECT DISTINCT config_token FROM agents WHERE config_token IS NOT NULL")) {
-        referencedTokens.add(row.config_token);
-      }
       const activeRuns = this.all<PayloadRow>(
         "SELECT payload_json FROM runs WHERE state IN ('queued', 'running', 'input_required')",
       );
       for (const row of activeRuns) {
         const parsed = this.decodeValue<StoredRun>(row.payload_json);
         if (parsed.pinnedConfigToken) referencedTokens.add(parsed.pinnedConfigToken);
+      }
+      for (const row of this.all<PayloadRow>("SELECT payload_json FROM messages")) {
+        const parsed = this.decodeValue<Message>(row.payload_json);
+        if (parsed.configuration?.token) referencedTokens.add(parsed.configuration.token);
+      }
+      for (const row of this.all<PayloadRow>("SELECT payload_json FROM history_seeds")) {
+        const parsed = this.decodeValue<Message>(row.payload_json);
+        if (parsed.configuration?.token) referencedTokens.add(parsed.configuration.token);
+      }
+      for (const row of this.all<PayloadRow>("SELECT payload_json FROM context_compactions")) {
+        const parsed = this.decodeValue<ContextCompactionRecord>(row.payload_json);
+        if (parsed.configuration?.token) referencedTokens.add(parsed.configuration.token);
       }
       const candidateSnapshots = this.all<{ token: string }>(
         "SELECT token FROM config_snapshots WHERE created_at <= ? LIMIT ?",
@@ -1097,7 +1090,6 @@ class SqliteRepository implements StoreRepository {
         for (let i = 0; i < orphanTokens.length; i += chunkSize) {
           const chunk = orphanTokens.slice(i, i + chunkSize);
           const placeholders = chunk.map(() => "?").join(", ");
-          this.run(`DELETE FROM config_operations WHERE token IN (${placeholders})`, ...chunk);
           deletedSnapshotCount += this.run(`DELETE FROM config_snapshots WHERE token IN (${placeholders})`, ...chunk).changes;
         }
         hasMoreSnapshots = candidateSnapshots.length === input.batchSize && deletedSnapshotCount > 0;
@@ -1213,84 +1205,59 @@ class SqliteRepository implements StoreRepository {
     this.run("DELETE FROM context_compactions WHERE agent_id = ?", agentId);
   }
 
-  putConfigSnapshot(input: { agentId: AgentId; config: AgentConfiguration | ConfigurationSnapshot; operationId: string }): ConfigPutResult {
-    const config = ensureNormalizedConfiguration(input.config);
-    assertConfigIdentity(config.identity);
-    assertOperationId(input.operationId);
-    const digest = configurationSnapshotDigest(config);
-    const prev = this.get<{ agent_id: string; identity: string; digest: string; token: string }>(
-      "SELECT agent_id, identity, digest, token FROM config_operations WHERE operation_id = ?", input.operationId,
-    );
-    if (prev) {
-      return prev.agent_id === input.agentId && prev.identity === config.identity && prev.digest === digest
-        ? { kind: "stored", token: prev.token as ConfigToken }
-        : { kind: "identity_conflict" };
-    }
+  putSnapshot(agentId: AgentId, snapshot: ConfigurationSnapshot): ConfigToken {
+    const hydrated = hydrateConfigurationSnapshotValue(serializeConfigurationSnapshotValue(snapshot));
+    const digest = configurationSnapshotDigest(hydrated);
     const existing = this.get<{ token: string }>(
-      "SELECT token FROM config_snapshots WHERE agent_id = ? AND identity = ? AND digest = ?", input.agentId, config.identity, digest,
+      "SELECT token FROM config_snapshots WHERE agent_id = ? AND digest = ?",
+      agentId,
+      digest,
     );
-    if (existing) {
-      if (hasNonSerializableStream(config)) {
-        const token = existing.token as ConfigToken;
-        if (this.pendingLiveConfigs) this.pendingLiveConfigs.push({ token, agentId: input.agentId, config });
-        else this.setLiveSnapshot(token, { agentId: input.agentId, config });
-      }
-      return { kind: "stored", token: existing.token as ConfigToken };
-    }
+    if (existing) return existing.token as ConfigToken;
 
-    const serializedObject = serializeConfigurationSnapshotValue(config);
+    const serializedObject = serializeConfigurationSnapshotValue(hydrated);
     const configByteCheck = JSON.stringify(serializedObject);
     assertUtf8ByteLimit(configByteCheck, 4 * 1024 * 1024, "config snapshot");
     const token = createId("cfg") as ConfigToken;
     const createdAt = createTimestamp();
-    const configJson = this.encodeValue("config_snapshot", token, input.agentId, serializedObject, "config_resource");
+    const configJson = this.encodeValue("config_snapshot", token, agentId, serializedObject, "config_resource");
     this.run(
-      "INSERT INTO config_snapshots (token, agent_id, identity, digest, config_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      token, input.agentId, config.identity, digest, configJson, createdAt,
+      "INSERT INTO config_snapshots (token, agent_id, digest, config_json, created_at) VALUES (?, ?, ?, ?, ?)",
+      token, agentId, digest, configJson, createdAt,
     );
-    this.run(
-      "INSERT INTO config_operations (operation_id, agent_id, identity, digest, token, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      input.operationId, input.agentId, config.identity, digest, token, createdAt,
-    );
-    if (hasNonSerializableStream(config)) {
-      if (this.pendingLiveConfigs) this.pendingLiveConfigs.push({ token, agentId: input.agentId, config });
-      else this.setLiveSnapshot(token, { agentId: input.agentId, config });
-    }
-    return { kind: "stored", token };
+    return token;
   }
 
-  resolveConfigSnapshot(agentId: AgentId, token: ConfigToken): ConfigResolution {
-    const live = this.liveSnapshots.get(token);
-    if (live) {
-      if (live.agentId !== agentId) {
-        return { kind: "unavailable", reason: "Config Token belongs to another Agent." };
-      }
-      this.setLiveSnapshot(token, live);
-      return { kind: "available", config: live.config };
+  getSnapshot(agentId: AgentId, token: ConfigToken): ConfigurationSnapshot | undefined {
+    const row = this.get<{ agent_id: string; digest: string; config_json: string }>(
+      "SELECT agent_id, digest, config_json FROM config_snapshots WHERE token = ?",
+      token,
+    );
+    if (!row || row.agent_id !== agentId) return undefined;
+    const snapshot = hydrateConfigurationSnapshotValue(this.decodeValue<unknown>(row.config_json));
+    if (configurationSnapshotDigest(snapshot) !== row.digest) {
+      throw new TypeError(`Stored configuration snapshot "${token}" failed digest verification.`);
     }
-    const row = this.get<{ agent_id: string; config_json: string }>("SELECT agent_id, config_json FROM config_snapshots WHERE token = ?", token);
-    if (!row) return { kind: "unavailable", reason: "Config Token is not retained." };
-    if (row.agent_id !== agentId) return { kind: "unavailable", reason: "Config Token belongs to another Agent." };
-    const hydrated = this.decodeValue<unknown>(row.config_json);
-    return { kind: "available", config: hydrateConfigurationSnapshotValue(hydrated) };
+    return snapshot;
   }
 
-  deleteConfigForAgent(agentId: AgentId): void {
+  deleteSnapshotsForAgent(agentId: AgentId): void {
     this.deleteBlobRefsForKindAndAgent("config_snapshot", agentId);
-    this.run("DELETE FROM config_operations WHERE agent_id = ?", agentId);
     this.run("DELETE FROM config_snapshots WHERE agent_id = ?", agentId);
-    if (this.pendingLiveDeletes) {
-      this.pendingLiveDeletes.add(agentId);
-      if (this.pendingLiveConfigs) {
-        for (let i = this.pendingLiveConfigs.length - 1; i >= 0; i--) {
-          if (this.pendingLiveConfigs[i]!.agentId === agentId) this.pendingLiveConfigs.splice(i, 1);
-        }
-      }
-      return;
-    }
-    for (const [token, entry] of this.liveSnapshots) {
-      if (entry.agentId === agentId) this.liveSnapshots.delete(token);
-    }
+  }
+
+  exportConfigSnapshots(): [ConfigToken, Readonly<{ agentId: AgentId; digest: string; snapshot: ConfigurationSnapshot; createdAt: string }>][] {
+    return this.all<{ token: string; agent_id: string; digest: string; config_json: string; created_at: string }>(
+      "SELECT token, agent_id, digest, config_json, created_at FROM config_snapshots ORDER BY created_at ASC, token ASC",
+    ).map((row) => [
+      row.token as ConfigToken,
+      {
+        agentId: row.agent_id as AgentId,
+        digest: row.digest,
+        snapshot: hydrateConfigurationSnapshotValue(this.decodeValue<unknown>(row.config_json)),
+        createdAt: row.created_at,
+      },
+    ]);
   }
 
   listIdempotencyEntries(): [string, IdempotencyReceipt][] {
@@ -1349,25 +1316,6 @@ class SqliteRepository implements StoreRepository {
   }
 }
 
-class SqliteConfigProviderAdapter implements ConfigProvider {
-  constructor(private readonly repo: SqliteRepository) {}
-
-  async put(input: { agentId: AgentId; agentMetadata?: JsonObject; config: AgentConfiguration | ConfigurationSnapshot; operationId: string; signal: AbortSignal }): Promise<ConfigPutResult> {
-    throwIfAborted(input.signal);
-    return this.repo.withWrite(() => this.repo.putConfigSnapshot(input));
-  }
-
-  async resolve(input: { agentId: AgentId; agentMetadata?: JsonObject; token: ConfigToken; signal: AbortSignal }): Promise<ConfigResolution> {
-    throwIfAborted(input.signal);
-    return this.repo.resolveConfigSnapshot(input.agentId, input.token);
-  }
-
-  async delete(input: { agentId: AgentId; signal: AbortSignal }): Promise<void> {
-    throwIfAborted(input.signal);
-    this.repo.withWrite(() => this.repo.deleteConfigForAgent(input.agentId));
-  }
-}
-
 export class SqliteStore extends DurableStoreCore implements DurableStore {
   private readonly database: Database;
   private readonly sqliteRepo: SqliteRepository;
@@ -1390,7 +1338,6 @@ export class SqliteStore extends DurableStoreCore implements DurableStore {
     this.sqliteRepo = repo;
   }
 
-  defaultConfigProvider(): ConfigProvider { return new SqliteConfigProviderAdapter(this.sqliteRepo); }
   contextArchiveDir(agentId: AgentId): string { return this.sqliteRepo.contextArchiveDir(agentId); }
 
   close(): void {
@@ -1434,6 +1381,7 @@ export class SqliteStore extends DurableStoreCore implements DurableStore {
       nextAgentSequence: agents.map((a) => [a.id, repo.getAgentSequence(a.id)]),
       eventSequence: repo.eventSequence(),
       contextCompactions,
+      configSnapshots: repo.exportConfigSnapshots(),
     };
   }
 

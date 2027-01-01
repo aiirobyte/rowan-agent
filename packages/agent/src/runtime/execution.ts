@@ -14,7 +14,7 @@ import { snapshotMessages } from "../loop/state";
 import { startPhaseLoop, startSingleLoop } from "../loop/runners";
 import type {
   AfterPhaseHook,
-  AgentConfig,
+  LoopConfig,
   AgentRuntimePort,
   BeforePhaseHook,
   BeforePromptHook,
@@ -26,7 +26,8 @@ import type {
 } from "../loop/types";
 import { hasRouteCatalog } from "../harness/phases/core-phases";
 import { RunInteractionBoundary, type RunInteraction, type RunInteractionState } from "../harness/phases/interactions";
-import type { PhaseExecutionIdentity, PhaseRegistry, PhaseStatus } from "../harness/phases/types";
+import type { PhaseExecutionIdentity, PhaseStatus } from "../harness/phases/types";
+import type { PhaseRuntimeRegistry } from "../loop/types";
 import type { ModelTranscript } from "../protocol/turn";
 import type { JsonValue } from "../runtime-events";
 import { assertJsonValue, canonicalJson, isJsonValue } from "./json";
@@ -45,12 +46,12 @@ export type ExecutionModelContext = Readonly<{
   systemPrompt: string;
   tools: AgentContext["tools"];
   skills: AgentContext["skills"];
-  phases?: PhaseRegistry;
+  phases?: PhaseRuntimeRegistry;
   prefix?: AgentContext["prefix"];
 }>;
 
 export type OneShotExecutionInput = Readonly<{
-  /** Execution mode: direct single loop (no PhaseRegistry) vs phase machine. */
+  /** Execution mode: direct single loop (no Phase registry) vs phase machine. */
   mode?: "single" | "phase";
   /** Immutable messages supplied by the durable Run projection. */
   canonicalMessages: readonly Message[];
@@ -74,8 +75,8 @@ export type OneShotExecutionInput = Readonly<{
   afterPhase?: AfterPhaseHook;
   beforePrompt?: BeforePromptHook;
   onMessage?: (message: Message) => Promise<void>;
-  onParallelPhaseOutput?: AgentConfig["onParallelPhaseOutput"];
-  onToolReport?: AgentConfig["onToolReport"];
+  onParallelPhaseOutput?: LoopConfig["onParallelPhaseOutput"];
+  onToolReport?: LoopConfig["onToolReport"];
   onMessageDelta?: (event: MessageDeltaNotification) => void;
   onThinkingDelta?: (event: ThinkingDeltaNotification) => void;
   onToolCallDelta?: (event: ToolCallDeltaNotification) => void;
@@ -217,7 +218,7 @@ export function decodeExecutionCheckpoint(checkpoint: ExecutionCheckpoint): Exec
 }
 
 export function resolveExecutionMode(input: Readonly<{
-  phases?: PhaseRegistry;
+  phases?: PhaseRuntimeRegistry;
   controlPhase?: string;
   phaseId?: string;
   entryPhases?: readonly EntryPhaseSpec[];

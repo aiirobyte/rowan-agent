@@ -13,16 +13,13 @@ import {
   AgentRuntime,
   SqliteStore,
   createCoreTools,
-  loadExtensions,
-  loadPhases,
   loadSkills,
-  type AgentConfiguration,
-  type AgentDefinition,
-  type PhaseRegistry,
-  type ResourceView,
-  type Skill,
+  type AgentConfig,
+  type ResourceDiagnostic,
+  type RuntimeBootstrapRegistry,
 } from "@mori-ai/rowan-agent/runtime";
 import type {
+  AgentDefinition,
   AgentId,
   AgentListCursor,
   AgentRun,
@@ -30,6 +27,7 @@ import type {
   RunBoundary,
   RunListCursor,
   RunSnapshot,
+  Skill,
 } from "@mori-ai/rowan-agent";
 import type { ModelRef } from "@mori-ai/models";
 import {
@@ -355,7 +353,8 @@ type CliAgentListItem = {
 };
 type WorkspaceResources = {
   skills: Skill[];
-  phases: PhaseRegistry;
+  skipped: ResourceDiagnostic[];
+  warnings: ResourceDiagnostic[];
 };
 type ConfiguredAgent = {
   runtime: AgentRuntime;
@@ -473,14 +472,24 @@ async function runListCommand(_args: CliArgs): Promise<void> {
   }
 }
 
+function writeDiagnostics(diagnostics: readonly ResourceDiagnostic[]): void {
+  for (const diagnostic of diagnostics) {
+    const owners = diagnostic.owners?.map((owner) => owner.path).join(" > ");
+    process.stderr.write(
+      `rowan: ${diagnostic.code} ${diagnostic.path}${owners ? ` (${owners})` : ""}: ${diagnostic.message}\n`,
+    );
+  }
+}
+
 async function createConfiguredAgent(
   args: CliArgs,
   workspace: WorkspacePaths,
 ): Promise<ConfiguredAgent> {
-  const resources = await loadAgentResources(args, workspace);
-  const { skills } = resources;
   // Load config file and register providers/models
   const configFile = await loadConfigFile(workspace);
+  const allowExecutablePhases = configFile?.allowExecutablePhases === true;
+  const configuredSkills = await loadConfiguredSkills(args, workspace);
+  writeDiagnostics([...configuredSkills.skipped, ...configuredSkills.warnings]);
 
   let defaultModelRef: ModelRef;
 
@@ -542,8 +551,7 @@ async function createConfiguredAgent(
     });
   }
 
-  const phaseIds = [...resources.phases.phases.keys()];
-  const definition: AgentDefinition = {
+  const baseDefinition: AgentDefinition = {
     name: "rowan-cli",
     description: "General-purpose Rowan CLI Agent.",
     prompt: [
@@ -551,24 +559,10 @@ async function createConfiguredAgent(
       "",
       "You operate as an agent — you can read and write files, execute commands, and use various tools to accomplish tasks on behalf of the user.",
     ].join("\n"),
-    ...(resources.phases.entryPhaseId === null || phaseIds.length === 0
-      ? {}
-      : { phases: { entry: resources.phases.entryPhaseId, select: phaseIds } }),
   };
-  const view: ResourceView = {
-    agents: [CLI_SOURCE],
-    tools: [],
-    skills: skills.length > 0 ? [CLI_SOURCE] : [],
-    phases: phaseIds.length > 0 ? [CLI_SOURCE] : [],
-  };
-  const identity = `cli-v2:${defaultModelRef.provider}/${defaultModelRef.id}`;
-  const config: AgentConfiguration = {
-    identity,
-    definition: { name: definition.name },
-    resourceView: view,
+  const config: AgentConfig = {
+    definition: baseDefinition.name,
     model: defaultModelRef,
-    stream: createModelStream(),
-    cwd: workspace.cwd,
   };
 
   await mkdir(workspaceRunsDir(workspace), { recursive: true });
@@ -576,26 +570,59 @@ async function createConfiguredAgent(
   let runtime: AgentRuntime | undefined;
   try {
     const extensionsDir = join(workspace.rowanDir, "extensions");
-    const { extensions } = existsSync(extensionsDir)
-      ? await loadExtensions(extensionsDir)
-      : { extensions: [] };
+    const defaultSkillsDir = join(workspace.rowanDir, "skills");
+    const phasesDir = join(workspace.rowanDir, "phases");
+    const stream = createModelStream();
     runtime = await AgentRuntime.init({
       store,
-      bootstrap: async (registry: any) => {
-        await registry.loadExtensions(extensions);
-        await registry.load({ kind: "agent", sourceId: CLI_SOURCE, values: [definition] });
-        if (skills.length > 0) await registry.load({ kind: "skill", sourceId: CLI_SOURCE, values: skills });
-        if (phaseIds.length > 0) {
-          await registry.load({ kind: "phase", sourceId: CLI_SOURCE, values: [...resources.phases.phases.values()] });
+      defaultModel: defaultModelRef,
+      resolveModelStream: ({ model }) => ({ kind: "available", model, stream }),
+      resources: () => [CLI_SOURCE, []],
+      bootstrap: async (registry: RuntimeBootstrapRegistry) => {
+        const diagnostics: ResourceDiagnostic[] = [];
+        if (existsSync(extensionsDir)) {
+          const extResult = await registry.loadExtensions({
+            directory: extensionsDir,
+            allowExecutablePhases,
+          });
+          diagnostics.push(...(extResult.skipped ?? []), ...(extResult.warnings ?? []));
         }
+        const skillResult = await registry.load({
+          kind: "skill",
+          sourceId: CLI_SOURCE,
+          ...(existsSync(defaultSkillsDir) ? { directory: defaultSkillsDir } : {}),
+          values: configuredSkills.skills,
+        });
+        diagnostics.push(...skillResult.skipped, ...skillResult.warnings);
+        let entryPhaseId: string | undefined;
+        if (existsSync(phasesDir)) {
+          const phaseResult = await registry.load({
+            kind: "phase",
+            sourceId: CLI_SOURCE,
+            directory: phasesDir,
+            names: { default: "workspace-default" },
+            allowExecutablePhases,
+          });
+          diagnostics.push(...phaseResult.skipped, ...phaseResult.warnings);
+          if (phaseResult.registered.some((ref) => ref.name === "workspace-default")) {
+            entryPhaseId = "workspace-default";
+          }
+        }
+        const definition: AgentDefinition = {
+          ...baseDefinition,
+          ...(entryPhaseId ? { phases: { entry: entryPhaseId } } : {}),
+        };
+        const agentResult = await registry.load({ kind: "agent", sourceId: CLI_SOURCE, values: [definition] });
+        diagnostics.push(...agentResult.skipped, ...agentResult.warnings);
+        writeDiagnostics(diagnostics);
       },
     });
     const existing = args.agentId
       ? (await runtime.listAgents()).items.find((agent: any) => agent.id === args.agentId)
       : undefined;
     const agentId = args.agentId ?? await runtime.createAgent(config);
-    if (existing && existing.currentConfigIdentity !== identity) {
-      await runtime.updateAgentConfig(agentId, config, { idempotencyKey: `config:${identity}` });
+    if (existing) {
+      await runtime.updateAgentConfig(agentId, config, { idempotencyKey: `config:${crypto.randomUUID()}` });
     }
     const pendingSummary = (await runtime.listRuns({ agentId, states: ["input_required"] })).items[0];
     const pendingRun = pendingSummary ? runtime.getRun(pendingSummary.id) : undefined;
@@ -622,31 +649,14 @@ async function createConfiguredAgent(
   }
 }
 
-async function loadAgentResources(args: CliArgs, workspace: WorkspacePaths): Promise<WorkspaceResources> {
-  const defaultSkillsDir = join(workspace.rowanDir, "skills");
-  const discoveredSkills = existsSync(defaultSkillsDir) ? await loadSkills(defaultSkillsDir) : [];
-  const configuredSkills = (await Promise.all(
+async function loadConfiguredSkills(args: CliArgs, workspace: WorkspacePaths): Promise<WorkspaceResources> {
+  const configured = await Promise.all(
     args.skills.map((skill) => loadSkills(resolveInWorkspace(skill, workspace.cwd))),
-  )).flat();
-  const phasesDir = join(workspace.rowanDir, "phases");
-  const loadedPhases = existsSync(phasesDir)
-    ? await loadPhases(phasesDir)
-    : { phases: new Map(), entryPhaseId: null };
-  const workspaceDefault = loadedPhases.phases.get("default");
-  const phases = workspaceDefault
-    ? {
-        phases: new Map([
-          ...[...loadedPhases.phases.entries()].filter(([name]) => name !== "default"),
-          ["workspace-default", { ...workspaceDefault, name: "workspace-default" }],
-        ]),
-        entryPhaseId: loadedPhases.entryPhaseId === "default" || loadedPhases.entryPhaseId === null
-          ? "workspace-default"
-          : loadedPhases.entryPhaseId,
-      }
-    : loadedPhases;
+  );
   return {
-    skills: [...discoveredSkills, ...configuredSkills],
-    phases,
+    skills: configured.flatMap((result) => result.values),
+    skipped: configured.flatMap((result) => result.skipped),
+    warnings: configured.flatMap((result) => result.warnings),
   };
 }
 
@@ -815,7 +825,7 @@ async function runInteractiveCommand(args: CliArgs): Promise<void> {
   const startPrompt = async (prompt: string, options: { recoverable?: boolean } = {}) => {
     waitingForInput = false;
     resetActiveRunReady();
-    activeAgentRun = await configured.runtime.run(configured.agentId, prompt, { idempotencyKey: `run:${crypto.randomUUID()}` });
+    activeAgentRun = await configured.runtime.run(configured.agentId, prompt, { idempotencyKey: `run:${crypto.randomUUID()}`, cwd: workspace.cwd });
     activeRun = runPrompt(activeAgentRun!, {
       ...options,
       onInputWait: () => { waitingForInput = true; markActiveRunReady(); },

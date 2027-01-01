@@ -6,8 +6,8 @@ import { join } from "node:path";
 import type { LlmMessage, LlmRequest, StreamFn } from "@mori-ai/models";
 import { AgentRuntime, InMemoryStore, SqliteStore } from "../../src/runtime/index";
 import type { ContextCompactionRecord } from "../../src/runtime/contracts";
-import type { Phase } from "../../src/harness/phases/types";
-import { createAgentWith, createPhaseAgent } from "../fixtures/configuration";
+import type { TestPhase as Phase } from "../fixtures/configuration";
+import { createAgentWith, createPhaseAgent, initTestRuntime } from "../fixtures/configuration";
 import { initRuntimeWithContextApi } from "../fixtures/runtime-context-api";
 import { loadExtensionFromFactory } from "../../src/extensions/loader";
 import { stopResponse } from "./route-test-utils";
@@ -433,7 +433,7 @@ test("compact over a conversation whose last user message asks for work produces
       return origCommit(lease, record);
     };
 
-    const runtime = await AgentRuntime.init({ store, concurrency: 1 });
+    const runtime = await initTestRuntime({ store, concurrency: 1 });
     try {
       const systemPrompt = "You are a software engineer agent with strict safety protocols.";
       const agentId = await createAgentWith(runtime, {
@@ -578,7 +578,7 @@ test("a bash call from compact goes through the hook path and a denying hook tur
       return origCommit(lease, record);
     };
 
-    const runtime = await AgentRuntime.init({
+    const runtime = await initTestRuntime({
       store,
       concurrency: 1,
       bootstrap: async (registry) => {

@@ -3,8 +3,8 @@ import type { StreamFn } from "@mori-ai/models";
 import type { ExtensionAgentsAPI } from "../../src/extensions/api";
 import { AgentRuntime, InMemoryStore } from "../../src/runtime/index";
 import { loadExtensionFromFactory } from "../../src/extensions/loader";
-import type { Phase } from "../../src/harness/phases/types";
-import { createPhaseAgent } from "../fixtures/configuration";
+import type { TestPhase as Phase } from "../fixtures/configuration";
+import { createPhaseAgent, initTestRuntime } from "../fixtures/configuration";
 import { stopResponse } from "./route-test-utils";
 
 test("runPhase stores host metadata beside rowan on the Control Run", async () => {
@@ -16,7 +16,7 @@ test("runPhase stores host metadata beside rowan on the Control Run", async () =
     content: "Metadata phase",
     run: async () => ({ message: "done", route: "stop" }),
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createPhaseAgent(runtime, {
       identity: "control-metadata-agent",
@@ -46,7 +46,7 @@ test("runPhase stores host metadata beside rowan on the Control Run", async () =
 });
 
 test("runPhase refuses host metadata that claims the rowan key", async () => {
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createPhaseAgent(runtime, {
       identity: "reserved-metadata-agent",
@@ -69,6 +69,7 @@ test("before_tool_call sees host metadata from its Control Run", async () => {
     api.tools.register({
       name: "control_metadata_tool",
       description: "Inspect Control Run metadata.",
+      version: "1",
       parameters: { type: "object", properties: {} },
       execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
     });
@@ -112,7 +113,7 @@ test("before_tool_call sees host metadata from its Control Run", async () => {
       return { message: "done", route: "stop" };
     },
   };
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => {
@@ -159,7 +160,7 @@ test("returning an active Control Run keeps its original metadata", async () => 
       return { message: "done", route: "stop" };
     },
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createPhaseAgent(runtime, {
       identity: "active-control-metadata-agent",

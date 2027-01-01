@@ -11,7 +11,10 @@ import { createMessage } from "../../src/loop/messages";
 import type { AgentContext } from "../../src/loop/types";
 import type { StreamFn } from "@mori-ai/models";
 import type { ExecutionState } from "../../src/loop/types";
-import type { Phase, PhaseRegistry } from "../../src/harness/phases/types";
+import type { ConfiguredPhase, PhaseRuntimeRegistry } from "../../src/loop/types";
+
+type Phase = ConfiguredPhase;
+type PhaseRegistry = PhaseRuntimeRegistry;
 
 function context(phases: AgentContext["phases"]): AgentContext {
   return {
@@ -59,6 +62,7 @@ test("one-shot execution returns input_required without retaining a continuation
     baseDir: "<test>",
     content: "Plan",
     isolated: false,
+    executor: { kind: "model" },
   };
   const finish: Phase = {
     name: "finish",
@@ -67,6 +71,7 @@ test("one-shot execution returns input_required without retaining a continuation
     baseDir: "<test>",
     content: "Finish",
     isolated: false,
+    executor: { kind: "model" },
   };
   const phases: PhaseRegistry = {
     phases: new Map([

@@ -15,7 +15,7 @@ import type {
   ToolCallPresentationOutput,
 } from "@mori-ai/rowan-agent";
 import { loadExtensionFromFactory } from "../../src/extensions/loader";
-import { createAgentWith } from "../fixtures/configuration";
+import { createAgentWith, initTestRuntime } from "../fixtures/configuration";
 import { stopResponse } from "./route-test-utils";
 
 /** Durable Tool Call transitions this Run published, in order. */
@@ -62,7 +62,7 @@ test("provider receives run-bound context (run id, agentId, scope, cwd, signal)"
     yield { type: "done", response: stopResponse("hello") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
   });
@@ -109,6 +109,7 @@ test("provider tools.list returns tool summaries and tools.call goes through bef
     api.tools.register({
       name: "safe_calc",
       description: "Perform calculation",
+      version: "1",
       parameters: { type: "object", properties: { n: { type: "number" } } },
       execute: async (args: any) => ({ content: [{ type: "text", text: String((args?.n ?? 0) * 2) }] }),
     });
@@ -140,7 +141,7 @@ test("provider tools.list returns tool summaries and tools.call goes through bef
     yield { type: "done", response: stopResponse("done") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => {
@@ -202,7 +203,7 @@ test("provider interact resolves when answered and live interaction is visible o
     yield { type: "done", response: stopResponse("deployment confirmed") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
   });
@@ -263,7 +264,7 @@ test("provider interact rejects when cancelled or run is aborted", async () => {
     }
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
   });
@@ -321,7 +322,7 @@ test("provider tools.report produces tool_state_changed event with tool_call rep
     yield { type: "done", response: stopResponse("all done") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
   });
@@ -372,7 +373,7 @@ test("a provider-reported tool call records how many content blocks streamed bef
     yield { type: "thinking_delta", thinking: "then answer", partial: { role: "assistant", contentBlocks: [first, second] } };
     yield { type: "done", response: stopResponse("done") };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "agent-report-position",
@@ -434,7 +435,7 @@ test("durable provider tool reporting survives runtime reload / SQLite persisten
 
   try {
     const store1 = new SqliteStore(dbPath);
-    const runtime1 = await AgentRuntime.init({
+    const runtime1 = await initTestRuntime({
       store: store1,
       concurrency: 1,
     });
@@ -454,7 +455,7 @@ test("durable provider tool reporting survives runtime reload / SQLite persisten
 
     // Reload with a completely new store instance and runtime instance reading the same SQLite DB
     const store2 = new SqliteStore(dbPath);
-    const runtime2 = await AgentRuntime.init({
+    const runtime2 = await initTestRuntime({
       store: store2,
       concurrency: 1,
     });
@@ -528,7 +529,7 @@ test("providers.register with existing id replaces earlier provider configuratio
     });
   }, process.cwd(), "<test:dynamic-provider-ext>");
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => {
@@ -584,6 +585,7 @@ test("ctx.tools.call options.onUpdate receives start, progress update with raw T
   const tool = {
     name: "progress_tool",
     description: "A tool that reports progress and provides presentation",
+    version: "1",
     parameters: Type.Object({ text: Type.String() }),
     kind: "execute" as const,
     _meta: { key: "initial_meta" },
@@ -643,7 +645,7 @@ test("ctx.tools.call options.onUpdate receives start, progress update with raw T
     yield { type: "done", response: stopResponse("done") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
   });
@@ -781,6 +783,7 @@ test("ToolProgress shape validation and invalid report drop behavior", async () 
   const testTool = {
     name: "validation_tool",
     description: "Tests progress validation",
+    version: "1",
     parameters: Type.Object({}),
     present(call: ToolCallPresentationInput): ToolCallPresentationOutput | void {
       if (call.status === "in_progress" && call.progress) {
@@ -818,7 +821,7 @@ test("ToolProgress shape validation and invalid report drop behavior", async () 
     yield { type: "done", response: stopResponse("done") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
   });
@@ -858,6 +861,7 @@ test("ctx.tools.call per-call abort cancels only that call while the Run continu
   const cancellableTool = {
     name: "cancellable_tool",
     description: "A tool that waits to be aborted",
+    version: "1",
     parameters: Type.Object({}),
     async execute(_args: any, _ctx: any, signal: AbortSignal) {
       cancellableToolStarted = true;
@@ -873,6 +877,7 @@ test("ctx.tools.call per-call abort cancels only that call while the Run continu
   const secondTool = {
     name: "second_tool",
     description: "A second tool called after aborting the first",
+    version: "1",
     parameters: Type.Object({}),
     async execute() {
       return { ok: true, content: [{ type: "text" as const, text: "second tool output" }] };
@@ -915,7 +920,7 @@ test("ctx.tools.call per-call abort cancels only that call while the Run continu
     yield { type: "done", response: stopResponse("all finished") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
   });
@@ -971,6 +976,7 @@ test("provider tools.call whose before_tool_call hook asks a permission: the dur
     api.tools.register({
       name: "approval_tool",
       description: "Requires host approval",
+      version: "1",
       parameters: { type: "object", properties: {} },
       execute: async () => {
         executions += 1;
@@ -990,7 +996,7 @@ test("provider tools.call whose before_tool_call hook asks a permission: the dur
     yield { type: "done", response: stopResponse("done") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => { await registry.loadExtensions([extension]); },
@@ -1048,6 +1054,7 @@ test("declining a provider tool interaction fails that call and leaves the Run a
     api.tools.register({
       name: "approval_tool",
       description: "Requires host approval",
+      version: "1",
       parameters: { type: "object", properties: {} },
       execute: async () => {
         executions += 1;
@@ -1057,6 +1064,7 @@ test("declining a provider tool interaction fails that call and leaves the Run a
     api.tools.register({
       name: "followup_tool",
       description: "Runs without approval",
+      version: "1",
       parameters: { type: "object", properties: {} },
       execute: async () => ({ content: [{ type: "text", text: "followup result" }] }),
     });
@@ -1074,7 +1082,7 @@ test("declining a provider tool interaction fails that call and leaves the Run a
     yield { type: "done", response: stopResponse("done") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => { await registry.loadExtensions([extension]); },
@@ -1119,6 +1127,7 @@ test("after an answered call, a later tools.call in the same execution gets its 
     api.tools.register({
       name: "approval_tool",
       description: "Requires host approval",
+      version: "1",
       parameters: { type: "object", properties: {} },
       execute: async () => {
         executions += 1;
@@ -1128,6 +1137,7 @@ test("after an answered call, a later tools.call in the same execution gets its 
     api.tools.register({
       name: "followup_tool",
       description: "Runs after the approved call",
+      version: "1",
       parameters: { type: "object", properties: {} },
       execute: async () => ({ content: [{ type: "text", text: "followup result" }] }),
     });
@@ -1145,7 +1155,7 @@ test("after an answered call, a later tools.call in the same execution gets its 
     yield { type: "done", response: stopResponse("done") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => { await registry.loadExtensions([extension]); },
@@ -1191,6 +1201,7 @@ test("cancelling a Run while waiting on a provider tool interaction leaves no op
     api.tools.register({
       name: "approval_tool",
       description: "Requires host approval",
+      version: "1",
       parameters: { type: "object", properties: {} },
       execute: async () => {
         executions += 1;
@@ -1213,7 +1224,7 @@ test("cancelling a Run while waiting on a provider tool interaction leaves no op
     yield { type: "done", response: stopResponse("done") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => { await registry.loadExtensions([extension]); },
@@ -1250,6 +1261,7 @@ test("Tool that asks from execute re-runs with its answer", async () => {
     api.tools.register({
       name: "asking_tool",
       description: "Asks before finishing",
+      version: "1",
       parameters: { type: "object", properties: {} },
       execute: async (_args, context) => {
         const answer = context.interaction.answers().get("ship_it");
@@ -1270,7 +1282,7 @@ test("Tool that asks from execute re-runs with its answer", async () => {
     yield { type: "done", response: stopResponse("done") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => { await registry.loadExtensions([extension]); },
@@ -1308,6 +1320,7 @@ test("two consecutive provider tools.call to a permission-gated tool both requir
     api.tools.register({
       name: "guarded_tool",
       description: "Permission guarded tool",
+      version: "1",
       parameters: { type: "object", properties: { target: { type: "string" } } },
       execute: async (args: any) => {
         executions += 1;
@@ -1333,7 +1346,7 @@ test("two consecutive provider tools.call to a permission-gated tool both requir
     yield { type: "done", response: stopResponse("done") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => { await registry.loadExtensions([extension]); },
@@ -1390,6 +1403,7 @@ test("declined first provider tool call does not auto-decline a subsequent provi
     api.tools.register({
       name: "guarded_tool",
       description: "Permission guarded tool",
+      version: "1",
       parameters: { type: "object", properties: { action: { type: "string" } } },
       execute: async (args: any) => {
         executions += 1;
@@ -1413,7 +1427,7 @@ test("declined first provider tool call does not auto-decline a subsequent provi
     yield { type: "done", response: stopResponse("done") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => { await registry.loadExtensions([extension]); },

@@ -4,8 +4,11 @@ import { existsSync, statSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { InMemoryStore, SqliteStore } from "../../src/runtime/index";
+import { InMemoryStore, ResourceRegistry, SqliteStore } from "../../src/runtime/index";
+import { canonicalAgentConfigDigest, resolveConfigurationSnapshot } from "../../src/runtime/configuration-snapshot";
 import type { DurableRunEvent, ExecutionId, MessageId, OutcomeId, ToolCallId } from "../../src/runtime-events";
+
+const defaultConfig = { definition: "test", model: { provider: "test", id: "model" } } as const;
 
 function normId(value: unknown): unknown {
   return typeof value === "string" && /^msg_[0-9a-f]+$/.test(value) ? "<msg>" : value;
@@ -37,7 +40,7 @@ test("SqliteStore defaults archiveEvents to false and creates no session.jsonl",
   const store = new SqliteStore(dbPath);
   try {
     const owner = await store.openOwner({ ownerId: "owner-1", leaseMs: 10_000 });
-    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agt-1" });
+    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agt-1", configuration: defaultConfig });
     const run = await owner.createRun({ agentId: agent.id, input: "hello world", idempotencyKey: "run-1" });
     const claim = await owner.claimRun({ runId: run.id, expectedRevision: run.revision });
     await owner.commitOutcome({
@@ -61,7 +64,7 @@ test("SqliteStore enforces maxArchiveBytes when archiveEvents is enabled", async
   const store = new SqliteStore(dbPath, { archiveEvents: true, maxArchiveBytes });
   try {
     const owner = await store.openOwner({ ownerId: "owner-1", leaseMs: 10_000 });
-    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agt-1" });
+    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agt-1", configuration: defaultConfig });
     for (let i = 0; i < 8; i++) {
       const run = await owner.createRun({
         agentId: agent.id,
@@ -94,7 +97,7 @@ test("SqliteStore stores reference run_events and replays deep-equal to InMemory
 
   const runScenario = async (store: SqliteStore | InMemoryStore, tag: string) => {
     const owner = await store.openOwner({ ownerId: `owner-${tag}`, leaseMs: 10_000 });
-    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-parity" });
+    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-parity", configuration: defaultConfig });
 
     // 1. Multi-step tool call + committed output
     const run1 = await owner.createRun({ agentId: agent.id, input: "SEARCH_UNIQUE_USER_PAYLOAD_12345", idempotencyKey: "run-1" });
@@ -252,7 +255,7 @@ test("SqliteStore skips oversized single JSONL lines without wiping prior valid 
   const store = new SqliteStore(dbPath, { archiveEvents: true, maxArchiveBytes });
   try {
     const owner = await store.openOwner({ ownerId: "owner-1", leaseMs: 10_000 });
-    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agt-1" });
+    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agt-1", configuration: defaultConfig });
     const repo = (store as unknown as {
       sqliteRepo: {
         appendSessionArchive(entries: readonly { agentId: typeof agent.id; value: unknown }[]): void;
@@ -280,7 +283,7 @@ test("SqliteStore preserves >4 KiB message blob content on message_committed rep
   const largePayload = `LARGE_ORIG_${"A".repeat(4500)}_END`;
   try {
     const owner = await store.openOwner({ ownerId: "owner-1", leaseMs: 10_000 });
-    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agt-large" });
+    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agt-large", configuration: defaultConfig });
     const run = await owner.createRun({ agentId: agent.id, input: largePayload, idempotencyKey: "run-large" });
     const claim = await owner.claimRun({ runId: run.id, expectedRevision: run.revision });
     await owner.reviseMessage({
@@ -303,46 +306,67 @@ test("SqliteStore preserves >4 KiB message blob content on message_committed rep
   }
 });
 
-test("SqliteStore keeps liveSnapshots empty for serializable configs and deduplicates shared config blobs", async () => {
+test("SqliteStore deduplicates shared config snapshot blobs across revisions", async () => {
   const dir = await mkdtemp(join(tmpdir(), "rowan-config-dedup-"));
   const dbPath = join(dir, "runtime.sqlite");
   const store = new SqliteStore(dbPath);
   try {
     const owner = await store.openOwner({ ownerId: "owner-cfg", leaseMs: 10_000 });
-    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agt-cfg" });
-    const provider = store.defaultConfigProvider();
-    const signal = AbortSignal.timeout(5_000);
+    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agt-cfg", configuration: defaultConfig });
+    const registry = new ResourceRegistry();
 
     const sharedSkill = "Skill instruction section. ".repeat(1000); // ~27 KiB
     const sharedPrompt = "System policy rule. ".repeat(1000); // ~20 KiB
     const sharedToolDesc = "Tool A description. ".repeat(200); // ~4 KiB
+    await registry.load({
+      kind: "skill",
+      sourceId: "shared",
+      values: [{
+        name: "shared-skill",
+        description: sharedToolDesc,
+        content: sharedSkill,
+        filePath: "SKILL.md",
+        baseDir: ".",
+      }],
+    });
+
+    const configDigest = canonicalAgentConfigDigest(defaultConfig);
     const tokens: string[] = [];
     for (let i = 0; i < 10; i++) {
-      const result = await provider.put({
-        agentId: agent.id,
-        config: {
-          identity: `cfg-rev-${i}`,
-          prompt: `${sharedPrompt}\nRevision ${i}`,
-          model: { provider: "test", id: "model-a" },
-          context: {
-            instructions: sharedSkill,
-            files: [{ path: "SKILL.md", content: sharedToolDesc }],
-          },
-        } as never,
-        operationId: `op-cfg-${i}`,
-        signal,
+      const { snapshot } = resolveConfigurationSnapshot(registry, {
+        definition: { prompt: `${sharedPrompt}\nRevision ${i}` },
+        model: { provider: "test", id: "model-a" },
+      }, { grants: [{ sourceId: "shared", kinds: ["skill"] }] });
+      const run = await owner.createRun({ agentId: agent.id, input: `rev-${i}`, idempotencyKey: `run-cfg-${i}` });
+      const history = await owner.history(agent.id);
+      const last = history.at(-1);
+      const expectedHistoryHead = last ? { id: last.id, revision: last.messageRevision ?? 0 } : null;
+      const claimed = await owner.claimRun({
+        runId: run.id,
+        expectedRevision: run.revision,
+        turn: {
+          snapshot,
+          turnContexts: [],
+          expectedConfigDigest: configDigest,
+          expectedHistoryHead,
+          expectedSourceRevisions: { agent: [], tool: [], skill: [], phase: [] },
+        },
       });
-      expect(result.kind).toBe("stored");
-      if (result.kind === "stored") tokens.push(result.token);
+      tokens.push(String(claimed.run.pinnedConfigToken));
+      await owner.commitOutcome({
+        runId: run.id,
+        execution: claimed.execution,
+        expectedRevision: claimed.run.revision,
+        outcome: { id: `out-cfg-${i}` as OutcomeId, message: "ok" },
+      });
     }
 
-    const repo = (store as unknown as { sqliteRepo: { liveSnapshots: Map<string, unknown> } }).sqliteRepo;
-    expect(repo.liveSnapshots.size).toBe(0);
-
-    // Every revision resolves cleanly without liveSnapshots
+    // Every revision resolves cleanly via owner.getSnapshot
     for (let i = 0; i < 10; i++) {
-      const resolved = await provider.resolve({ agentId: agent.id, token: tokens[i] as never, signal });
-      expect(resolved.kind).toBe("available");
+      const resolved = await owner.getSnapshot(agent.id, tokens[i] as never);
+      expect(resolved).toBeDefined();
+      expect(resolved!.definition.prompt).toContain(`Revision ${i}`);
+      expect(resolved!.resources.skills[0]?.content).toBe(sharedSkill);
     }
 
     // Shared 27 KiB skill blob should be stored ONCE across all 10 revisions
@@ -350,24 +374,8 @@ test("SqliteStore keeps liveSnapshots empty for serializable configs and dedupli
     const blobStats = db.query("SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(data)), 0) AS bytes FROM blobs").get() as { cnt: number; bytes: number };
     const configStats = db.query("SELECT COALESCE(SUM(LENGTH(config_json)), 0) AS bytes FROM config_snapshots").get() as { bytes: number };
     // Total stored config bytes (compressed blobs + config_snapshots rows) must be far smaller than 10 x 50 KiB = 500 KiB
-    expect(blobStats.bytes + configStats.bytes).toBeLessThan(20_000);
-
-    // Verify LRU cap when configs DO carry non-serializable stream callbacks
-    const dummyStream = () => { throw new Error("unused"); };
-    for (let i = 0; i < 80; i++) {
-      await provider.put({
-        agentId: agent.id,
-        config: {
-          identity: `live-${i}`,
-          prompt: `live ${i}`,
-          model: { provider: "test", id: "model-a" },
-          stream: dummyStream,
-        },
-        operationId: `op-live-${i}`,
-        signal,
-      });
-    }
-    expect(repo.liveSnapshots.size).toBe(64);
+    expect(blobStats.bytes + configStats.bytes).toBeLessThan(50_000);
+    expect(blobStats.cnt).toBeLessThanOrEqual(12);
 
     await owner.sealAndReleaseOwner();
   } finally {

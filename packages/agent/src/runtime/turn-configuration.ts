@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import type { ResolvedAgentContext } from "./contracts";
+import { buildContextDescription } from "../harness/context/resource-formatter";
+import type { ConfigurationSnapshot } from "./configuration-snapshot";
 import { canonicalJson } from "./json";
 import type {
   ConfigToken,
@@ -32,30 +33,36 @@ export type ConfigurationView = Readonly<{
   }>[];
 }>;
 
-/** The deterministic projection of what the System Prompt and a Configuration
- * Notice can say. Executable definitions and request-only values stay out. */
-export function configurationView(context: ResolvedAgentContext): ConfigurationView {
+export function buildSnapshotInstructions(snapshot: Pick<ConfigurationSnapshot, "definition" | "contexts">): string {
+  return [snapshot.definition.prompt, buildContextDescription(snapshot.contexts)]
+    .filter((section) => section.length > 0)
+    .join("\n\n");
+}
+
+/** Deterministic declaration-only projection of what the System Prompt and a
+ * Configuration Notice can say. Model, generation, execution refs and Turn Contexts stay out. */
+export function configurationView(snapshot: ConfigurationSnapshot): ConfigurationView {
   return {
-    instructions: context.systemPrompt,
-    tools: context.tools.map((tool) => ({
-      name: tool.name,
-      ...(tool.promptSnippet === undefined ? {} : { promptSnippet: tool.promptSnippet }),
-      ...(tool.promptGuidelines === undefined ? {} : { promptGuidelines: [...tool.promptGuidelines] }),
+    instructions: buildSnapshotInstructions(snapshot),
+    tools: snapshot.resources.tools.map(({ definition }) => ({
+      name: definition.name,
+      ...(definition.promptSnippet === undefined ? {} : { promptSnippet: definition.promptSnippet }),
+      ...(definition.promptGuidelines === undefined ? {} : { promptGuidelines: [...definition.promptGuidelines] }),
     })),
-    skills: context.skills.map((skill) => ({
+    skills: snapshot.resources.skills.map((skill) => ({
       name: skill.name,
       description: skill.description,
       filePath: skill.filePath,
       ...(skill.disableAutoInvocation === undefined ? {} : { disableAutoInvocation: skill.disableAutoInvocation }),
       ...(skill.disableModelInvocation === undefined ? {} : { disableModelInvocation: skill.disableModelInvocation }),
     })),
-    phases: [...(context.phases?.phases.values() ?? [])].map((phase) => ({
-      name: phase.name,
-      description: phase.description,
-      ...(phase.promptGuidelines === undefined ? {} : { promptGuidelines: [...phase.promptGuidelines] }),
-      ...(phase.disableAutoInvocation === undefined ? {} : { disableAutoInvocation: phase.disableAutoInvocation }),
-      ...(phase.tools === undefined ? {} : { tools: [...phase.tools] }),
-      ...(phase.skills === undefined ? {} : { skills: phase.skills.map(({ name }) => name) }),
+    phases: snapshot.resources.phases.entries.map(({ definition }) => ({
+      name: definition.name,
+      description: definition.description,
+      ...(definition.promptGuidelines === undefined ? {} : { promptGuidelines: [...definition.promptGuidelines] }),
+      ...(definition.disableAutoInvocation === undefined ? {} : { disableAutoInvocation: definition.disableAutoInvocation }),
+      ...(definition.tools === undefined ? {} : { tools: [...definition.tools] }),
+      ...(definition.bundledSkills === undefined ? {} : { skills: definition.bundledSkills.map(({ name }) => name) }),
     })),
   };
 }
@@ -89,7 +96,7 @@ export async function decideContextConfiguration(input: Readonly<{
   messages: readonly Message[];
   token: ConfigToken;
   view: ConfigurationView;
-  resolveView(token: ConfigToken): Promise<ConfigurationView | undefined>;
+  resolveView(token: ConfigToken): Promise<ConfigurationView | undefined> | ConfigurationView | undefined;
 }>): Promise<ContextConfiguration | undefined> {
   const current = currentContextConfiguration(input.messages);
   if (current === undefined) {

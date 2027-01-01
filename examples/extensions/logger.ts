@@ -11,14 +11,14 @@
 import type { ExtensionAPI } from "@mori-ai/rowan-agent";
 
 export default function logger(api: ExtensionAPI) {
-  api.on("before_tool_call", (event) => {
+  api.hooks.on("before_tool_call", (event) => {
     console.log(`[logger] tool call: ${event.tool.name}`);
     // return { allow: false, reason: "blocked by logger" } to deny
     return { allow: true };
   });
 
   // Inspect tool results
-  api.on("after_tool_call", (event) => {
+  api.hooks.on("after_tool_call", (event) => {
     console.log(`[logger] tool ${event.tool.name} completed`);
     // return modified result to transform output
   });

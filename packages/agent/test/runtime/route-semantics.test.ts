@@ -3,10 +3,10 @@ import Type from "typebox";
 import type { StreamFn } from "@mori-ai/models";
 import { AgentRuntime, InMemoryStore } from "@mori-ai/rowan-agent/runtime";
 import type { Tool } from "@mori-ai/rowan-agent";
-import type { Phase } from "../../src/harness/phases/types";
+import type { TestPhase as Phase } from "../fixtures/configuration";
 import { createDefaultPhase, createStopPhase } from "../../src/harness/phases/core-phases";
 import { createRouteTool } from "../../src/harness/tools/route-tool";
-import { createAgentWith } from "../fixtures/configuration";
+import { createAgentWith, initTestRuntime } from "../fixtures/configuration";
 import { routeResponse, stopResponse } from "./route-test-utils";
 
 function routeAgent(
@@ -49,7 +49,7 @@ test("route(stop) completes even when the final response has no text", async () 
   const stream: StreamFn = async function* () {
     yield { type: "done", response: stopResponse("") };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await routeAgent(runtime, stream, undefined, undefined, [], { idempotencyKey: "route-empty-stop-agent" });
     const run = await runtime.run(agentId, "hello", { idempotencyKey: "route-empty-stop-run" });
@@ -89,7 +89,7 @@ test("route(stop) executes the Stop Phase with a concise model conclusion", asyn
   };
   // The Stop Phase is Rowan core's; a source cannot claim its name.
   const phases = new Map<string, Phase>([["work", workPhase()]]);
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await routeAgent(
       runtime,
@@ -125,7 +125,7 @@ test("route to the current non-default Phase performs one self-loop iteration", 
     };
   };
   const phases = new Map([["work", workPhase()]]) as Map<string, Phase>;
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await routeAgent(
       runtime,
@@ -153,7 +153,7 @@ test("route(default) is available from every Phase", async () => {
     };
   };
   const phases = new Map([["work", workPhase()]]) as Map<string, Phase>;
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await routeAgent(
       runtime,
@@ -191,7 +191,7 @@ test("route(previous) returns to the Phase that routed into the current Phase", 
     ["a", workPhase({ name: "a" })],
     ["b", workPhase({ name: "b" })],
   ]) as Map<string, Phase>;
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await routeAgent(
       runtime,
@@ -229,7 +229,7 @@ test("Phase target previous returns to the Phase that routed into it", async () 
     ["a", workPhase({ name: "a" })],
     ["b", workPhase({ name: "b", target: "previous" })],
   ]) as Map<string, Phase>;
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await routeAgent(
       runtime,
@@ -252,7 +252,7 @@ test("route(previous) from the entry Phase stops when no Phase transition exists
     yield { type: "done", response: routeResponse([{ phase: "previous" }], "finished") };
   };
   const phases = new Map([["work", workPhase()]]) as Map<string, Phase>;
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await routeAgent(
       runtime,
@@ -284,7 +284,7 @@ test("programmatic Phase returning route: previous re-enters previous phase", as
     run: async () => ({ message: "go back", route: "previous" }),
   });
   const phases = new Map([["a", phaseA], ["b", phaseB]]);
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await routeAgent(
       runtime,
@@ -306,40 +306,13 @@ test("programmatic Phase returning route: previous re-enters previous phase", as
 });
 
 test("durable runtime rejects configured Phase named previous", async () => {
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore() });
+  const runtime = await initTestRuntime({ store: new InMemoryStore() });
   try {
-    const invalidConfig = {
-      identity: "invalid-previous-agent",
-      definition: {
-        name: "test",
-        prompt: "test",
-        description: "test",
-        phases: { entry: "previous", select: ["previous"] },
-      },
-      resourceView: { agents: [], tools: [], skills: [], phases: [] },
-      model: { provider: "test", id: "model" },
-      resources: {
-        tools: [],
-        skills: [],
-        phases: {
-          entryPhaseId: "previous",
-          phases: new Map([["previous", workPhase({ name: "previous" })]]),
-        },
-        revisions: { agent: [], tool: [], skill: [], phase: [] },
-        refs: { agent: [], tool: [], skill: [], phase: [] },
-      },
-      contexts: [],
-      additionalContexts: [],
-    } as unknown as import("../../src/runtime/configuration-snapshot").AgentConfiguration;
-
-    const agentId = await runtime.createAgent(invalidConfig);
-    const run = await runtime.run(agentId, "hello", { idempotencyKey: "test-run" });
-    await expect(run.wait()).resolves.toMatchObject({
-      type: "failed",
-      failure: {
-        message: 'Configured Phase name "previous" is reserved by Rowan routing controls.',
-      },
-    });
+    await expect(runtime.load({
+      kind: "phase",
+      sourceId: "invalid-phases",
+      values: [workPhase({ name: "previous" })],
+    })).rejects.toThrow('Phase resource "previous" is reserved by Rowan routing controls.');
   } finally {
     await runtime.close();
   }
@@ -365,11 +338,12 @@ test("auto-invocable Phase guidelines join Tool guidelines once", async () => {
   const guidanceTool: Tool = {
     name: "guidance",
     description: "Guidance tool",
+    version: "1",
     parameters: Type.Object({}),
     promptGuidelines: [sharedGuideline],
     execute: async () => ({ ok: true, content: null }),
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "phase-guidelines-v1",
@@ -405,7 +379,7 @@ test("a mixed stop route is invalid and leaves the current Phase waiting for inp
     };
   };
   const phases = new Map([["work", workPhase()]]) as Map<string, Phase>;
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await routeAgent(
       runtime,
@@ -434,7 +408,7 @@ test("invalid ordinary route targets are ignored when no valid target remains", 
     };
   };
   const phases = new Map([["work", workPhase()]]) as Map<string, Phase>;
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await routeAgent(
       runtime,
@@ -459,6 +433,7 @@ test("a route sharing a response with an ordinary Tool is ignored until the next
   const lookup = {
     name: "lookup",
     description: "Look up a value.",
+    version: "1",
     parameters: Type.Object({}),
     execute: async () => {
       toolRuns += 1;
@@ -483,7 +458,7 @@ test("a route sharing a response with an ordinary Tool is ignored until the next
     }
     yield { type: "done", response: stopResponse("finished") };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await routeAgent(
       runtime,
@@ -520,7 +495,7 @@ test("maxAttempts suspends an autonomous self-loop instead of implicitly stoppin
     run: async () => ({ message: "again", route: "work" }),
   });
   const phases = new Map([["work", phase]]) as Map<string, Phase>;
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await routeAgent(
       runtime,
@@ -544,6 +519,7 @@ function lookupTool(): Tool {
   return {
     name: "lookup",
     description: "Look a word up.",
+    version: "1",
     parameters: Type.Object({ q: Type.String() }),
     execute: async (args) => ({ ok: true, content: `found ${(args as { q: string }).q}` }),
   };
@@ -563,7 +539,7 @@ test("maxAttempts never stops a Run whose Phases keep running Tools", async () =
     else yield { type: "done", response: turn < 40 ? routeResponse([{ phase: "work" }], "") : stopResponse("done") };
   };
   const phases = new Map([["work", workPhase()]]) as Map<string, Phase>;
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await routeAgent(runtime, stream, { phases, entryPhaseId: "work" }, 2, [lookupTool()], { idempotencyKey: "route-progress-agent" });
     const run = await runtime.run(agentId, "hello", { idempotencyKey: "route-progress-run" });

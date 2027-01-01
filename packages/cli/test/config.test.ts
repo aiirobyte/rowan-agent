@@ -296,6 +296,36 @@ test("loadConfigFile throws on missing providers array", async () => {
   }
 });
 
+test("loadConfigFile validates allowExecutablePhases as an optional boolean", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rowan-config-exec-phases-"));
+  const rowanDir = join(dir, ".rowan");
+  await mkdir(rowanDir, { recursive: true });
+  const baseYaml = `
+providers:
+  - id: openai
+    baseUrl: https://api.openai.com/v1
+    apiKey: test-key
+    protocol: openai-completions
+    models:
+      - id: gpt-4.1
+`;
+  try {
+    await writeFile(join(rowanDir, "config.yaml"), baseYaml);
+    expect((await loadConfigFile(ws(dir)))!.allowExecutablePhases).toBeUndefined();
+
+    await writeFile(join(rowanDir, "config.yaml"), `allowExecutablePhases: false\n${baseYaml}`);
+    expect((await loadConfigFile(ws(dir)))!.allowExecutablePhases).toBe(false);
+
+    await writeFile(join(rowanDir, "config.yaml"), `allowExecutablePhases: true\n${baseYaml}`);
+    expect((await loadConfigFile(ws(dir)))!.allowExecutablePhases).toBe(true);
+
+    await writeFile(join(rowanDir, "config.yaml"), `allowExecutablePhases: "yes"\n${baseYaml}`);
+    await expect(loadConfigFile(ws(dir))).rejects.toThrow('"allowExecutablePhases" must be a boolean');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // resolveDefaultModel
 // ---------------------------------------------------------------------------

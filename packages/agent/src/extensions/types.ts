@@ -2,9 +2,9 @@
  * Extension types — simplified for the new hook-based system.
  */
 
-import type { Phase, PhaseContext, PhaseOutput } from "../harness/phases/types";
+import type { PhaseDefinition, PhaseRunHandler } from "../harness/phases/types";
+export type { PhaseDefinition } from "../harness/phases/types";
 import type { Skill } from "../protocol";
-import type { PhaseExecution } from "../loop/execution";
 import type { ExtensionFactory } from "./api";
 import type { JsonObject, JsonValue } from "../runtime-events";
 import type { Tool } from "../runtime/contracts";
@@ -143,22 +143,28 @@ export function createSourceInfo(
 // Phase registration
 // ---------------------------------------------------------------------------
 
-/** Phase run function type for extensions */
-export type PhaseRun = (context: PhaseContext, execution: PhaseExecution) => Promise<PhaseOutput | void>;
+/** Behaviour an Extension attaches to a declarative Phase. */
+export type PhaseBehaviorRegistration =
+  | Readonly<{ kind: "handler"; id: string; version: string; run: PhaseRunHandler }>
+  | Readonly<{ kind: "factory"; id: string; version: string; factory: ExtensionFactory }>;
 
-/** A loaded directory Bundle used by an extension. */
-export type PhaseDefinition = Phase;
-
-/** Register a Phase by directory path or Phase object; PHASE.md and direct child Skills are loaded atomically when a path is supplied. */
-export type PhaseRegistration = string | Phase;
+/** Register a Phase by directory path, declaration, or declaration + behaviour; path bundles load PHASE.md and direct child Skills atomically. */
+export type PhaseRegistration = string | PhaseDefinition | Readonly<{
+  definition: PhaseDefinition;
+  behavior: PhaseBehaviorRegistration;
+}>;
 
 export type RegisteredPhase = {
   definition: PhaseDefinition;
+  behavior?: PhaseBehaviorRegistration;
   source: {
     extensionPath: string;
   };
   sourceId: string;
   scope?: ScopeRef;
+  /** Host grant allowing this registration's directory to bind executable Phase code. */
+  allowExecutablePhases?: boolean;
+  directoryRegistration?: boolean;
 };
 
 // ---------------------------------------------------------------------------
@@ -257,6 +263,8 @@ export interface Extension {
   id: string;
   /** Extension path (may be synthetic like `<inline>`) */
   path: string;
+  /** Host grant allowing this Extension's Phase bundles to bind executable modules. */
+  allowExecutablePhases?: boolean;
   /** Tools registered by this extension */
   tools: Map<string, RegisteredTool>;
   phases: Set<string>;
@@ -326,6 +334,8 @@ export interface LoadedExtension {
   name: string;
   factory: ExtensionFactory;
   manifest?: ExtensionManifest;
+  /** Host grant that allows this Extension's Phase bundles to bind executable modules. */
+  allowExecutablePhases?: boolean;
 }
 
 /** Extension manifest from package.json `rowan` field. */

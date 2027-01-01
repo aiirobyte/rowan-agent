@@ -40,6 +40,7 @@ import type {
   ToolInvocationContext,
 } from "./contracts";
 import { assertJsonValue } from "./json";
+import { PhaseBindingError } from "./phase-bindings";
 import { assertToolExecutionResult } from "./contracts";
 import type { ActiveExecution } from "./run-executor";
 import { isSchemaParseError, toolErrorMessage } from "../harness/tools";
@@ -971,7 +972,6 @@ export class DurableToolExecutor {
         throw error;
       }
       if (error instanceof RunInteractionCancelledError) throw error;
-
       const isPerCallAbort = Boolean(input.options?.signal?.aborted && !input.signal.aborted);
       const reason = error instanceof Error
         ? error.message
@@ -987,14 +987,14 @@ export class DurableToolExecutor {
         mergeToolCall(input.currentToolState, failurePres);
       }
 
-      const commitState = isPerCallAbort ? "failed" : "indeterminate";
+      const commitState = isPerCallAbort || error instanceof PhaseBindingError ? "failed" : "indeterminate";
       const committed = await this.host.owned.commitToolResult({
         runId: input.runId,
         execution: input.execution,
         expectedRevision: input.revision,
         toolCallId: input.toolCallId,
         state: commitState,
-        ...(isPerCallAbort ? {} : { reason }),
+        ...(commitState === "failed" ? {} : { reason }),
         result: { ok: false, content: null, error: reason },
         title: input.currentToolState.title ?? input.durableTool.annotations?.title ?? input.durableTool.name,
         kind: input.currentToolState.kind ?? input.durableTool.kind ?? "other",
@@ -1013,6 +1013,7 @@ export class DurableToolExecutor {
       );
       notifyUpdate(finalToolCall);
 
+      if (error instanceof PhaseBindingError) throw error;
       return {
         ok: false,
         content: null,

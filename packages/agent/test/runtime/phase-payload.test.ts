@@ -3,9 +3,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { StreamFn } from "@mori-ai/models";
-import { AgentRuntime, InMemoryConfigProvider, InMemoryStore, SqliteStore } from "../../src/runtime/index";
-import type { Phase } from "../../src/harness/phases/types";
-import { createPhaseAgent } from "../fixtures/configuration";
+import { type AgentRuntime, InMemoryStore, SqliteStore } from "../../src/runtime/index";
+import type { TestPhase as Phase } from "../fixtures/configuration";
+import { createPhaseAgent, initTestRuntime, TEST_SOURCE, toPhaseRegistration } from "../fixtures/configuration";
 import { routeResponse, stopResponse } from "./route-test-utils";
 
 function agentWithPhase(
@@ -31,7 +31,7 @@ test("AgentRuntime.start without phasePayload preserves entry Phase defaults", a
       return { message: "done", route: "stop" };
     },
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await agentWithPhase(
       runtime,
@@ -58,7 +58,7 @@ test("AgentRuntime.start sends its phasePayload through the entry Phase input pa
     content: "Configure from start.",
     input: { provider: "codex", options: { includeTests: true } },
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await agentWithPhase(
       runtime,
@@ -100,7 +100,7 @@ test("AgentRuntime.start rejects invalid entry Phase payloads before creating a 
     content: "Validate start payload.",
     input: { timeout: 15, options: { enabled: true } },
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await agentWithPhase(
       runtime,
@@ -126,7 +126,6 @@ test("AgentRuntime.start rejects invalid entry Phase payloads before creating a 
 test("entry Phase payload survives a Runtime restart while its Phase is suspended", async () => {
   const directory = await mkdtemp(join(tmpdir(), "rowan-phase-payload-restart-"));
   const filename = join(directory, "runtime.sqlite");
-  const configProvider = new InMemoryConfigProvider();
   const phase: Phase = {
     name: "configure-after-restart",
     description: "Configure after restart",
@@ -147,7 +146,7 @@ test("entry Phase payload survives a Runtime restart while its Phase is suspende
   const payloads: unknown[] = [];
   try {
     const firstStore = new SqliteStore(filename);
-    const firstRuntime = await AgentRuntime.init({ store: firstStore, configs: configProvider, concurrency: 1 });
+    const firstRuntime = await initTestRuntime({ store: firstStore, concurrency: 1 });
     try {
       const createdAgentId = await agentWithPhase(
         firstRuntime,
@@ -167,7 +166,13 @@ test("entry Phase payload survives a Runtime restart while its Phase is suspende
     }
 
     const secondStore = new SqliteStore(filename);
-    const secondRuntime = await AgentRuntime.init({ store: secondStore, configs: configProvider, concurrency: 1 });
+    const secondRuntime = await initTestRuntime({
+      store: secondStore, concurrency: 1,
+      stream: async function* () { yield { type: "done" }; },
+      bootstrap: async (registry) => {
+        await registry.load({ kind: "phase", sourceId: TEST_SOURCE, values: [toPhaseRegistration(phase)] });
+      },
+    });
     try {
       const resumed = secondRuntime.getRun(runId as never);
       const waiting = await resumed.snapshot();
@@ -208,7 +213,7 @@ test("direct run Phases receive their effective input defaults", async () => {
       return { message: "configured", route: "stop" };
     },
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await agentWithPhase(
       runtime,
@@ -242,7 +247,7 @@ test("Run metadata phasePayload is not an entry Payload", async () => {
       return { message: "configured", route: "stop" };
     },
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await agentWithPhase(
       runtime,
@@ -280,7 +285,7 @@ test("Extension Phases read the same effective payload through the generic API",
       });
     },
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await agentWithPhase(
       runtime,
@@ -330,7 +335,7 @@ test("a serial Model route prepares the target payload before transition", async
         : stopResponse(),
     };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await agentWithPhase(
       runtime,
@@ -377,7 +382,7 @@ test("a Model Phase receives one prepared payload context message", async () => 
         : stopResponse("finished"),
     };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await agentWithPhase(
       runtime,
@@ -430,7 +435,7 @@ test("an invalid Model payload does not enter the target Phase", async () => {
       response: routeResponse([{ phase: "target", payload: { timeout: "fast" } }]),
     };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await agentWithPhase(
       runtime,
@@ -476,7 +481,7 @@ test("a new serial route uses target defaults instead of inheriting payload", as
       return { message: "done", route: "stop" };
     },
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await agentWithPhase(
       runtime,
@@ -511,7 +516,7 @@ test("continue retains the current invocation payload", async () => {
         : { message: "done", route: "stop" };
     },
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await agentWithPhase(
       runtime,
@@ -569,7 +574,7 @@ test("parallel routes prepare each target payload independently", async () => {
       ]),
     };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 2 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 2 });
   try {
     const agentId = await agentWithPhase(
       runtime,

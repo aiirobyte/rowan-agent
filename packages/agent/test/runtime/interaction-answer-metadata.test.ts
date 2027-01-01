@@ -6,9 +6,9 @@ import type { StreamFn } from "@mori-ai/models";
 import { AgentRuntime, InMemoryStore, SqliteStore } from "../../src/runtime/index";
 import type { DurableStore } from "../../src/runtime/index";
 import { loadExtensionFromFactory } from "../../src/extensions/loader";
-import type { Phase } from "../../src/harness/phases/types";
+import type { TestPhase as Phase } from "../fixtures/configuration";
 import type { AgentId, Message } from "../../src/runtime-events";
-import { createAgentWith, createPhaseAgent } from "../fixtures/configuration";
+import { createAgentWith, createPhaseAgent, initTestRuntime } from "../fixtures/configuration";
 import { stopResponse } from "./route-test-utils";
 
 const idle: StreamFn = async function* () {
@@ -49,7 +49,7 @@ const interactionsOf = (history: readonly Message[]) =>
   history.flatMap((message) => (message.role === "interaction" ? [message] : []));
 
 test("an answered Interaction keeps the host metadata and the raiser still gets only the input", async () => {
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const { agentId, run } = await waiting(runtime, "answered", "a", "b");
     await run.respondInteraction({ interactionId: "a", input: "yes", metadata: { answeredBy: "alice" } });
@@ -66,7 +66,7 @@ test("an answered Interaction keeps the host metadata and the raiser still gets 
 });
 
 test("a new input replies to every open Interaction with its own metadata", async () => {
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const { agentId, run } = await waiting(runtime, "replied", "a", "b");
     // A child report resuming a waiting parent arrives as exactly this kind of input.
@@ -87,6 +87,7 @@ test("a live Interaction publishes the answer metadata and invalid metadata is r
     api.tools.register({
       name: "approval_tool",
       description: "Requires host approval",
+      version: "1",
       parameters: { type: "object", properties: {} },
       execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
     });
@@ -97,7 +98,7 @@ test("a live Interaction publishes the answer metadata and invalid metadata is r
     await (ctx as any).tools.call("approval_tool", {});
     yield { type: "done", response: stopResponse("done") };
   };
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => { await registry.loadExtensions([extension]); },
@@ -125,7 +126,7 @@ test("answer and reply metadata survive reopening both durable stores", async ()
   try {
     for (const [name, store] of [["memory", new InMemoryStore()], ["sqlite", new SqliteStore(join(directory, "runtime.sqlite"))]] as [string, DurableStore][]) {
       let agentId: AgentId;
-      const first = await AgentRuntime.init({ store, concurrency: 1 });
+      const first = await initTestRuntime({ store, concurrency: 1 });
       try {
         const waited = await waiting(first, name, "a", "b");
         agentId = waited.agentId;
@@ -135,7 +136,7 @@ test("answer and reply metadata survive reopening both durable stores", async ()
       } finally {
         await first.close();
       }
-      const second = await AgentRuntime.init({ store, concurrency: 1 });
+      const second = await initTestRuntime({ store, concurrency: 1 });
       try {
         expect(interactionsOf(await second.history(agentId!))).toMatchObject([
           { interactionId: "a", status: "answered", answerMetadata: { answeredBy: "alice" } },
@@ -152,7 +153,7 @@ test("answer and reply metadata survive reopening both durable stores", async ()
 });
 
 test("respondInteraction rejects non-object metadata", async () => {
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const { run } = await waiting(runtime, "invalid", "a");
     await expect(run.respondInteraction({ interactionId: "a", input: "yes", metadata: "alice" as never })).rejects.toThrow("metadata");

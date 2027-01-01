@@ -1,10 +1,10 @@
 import { expect, spyOn, test } from "bun:test";
 import Type from "typebox";
 import type { StreamFn } from "@mori-ai/models";
-import { AgentRuntime, InMemoryStore, type ContextCandidate } from "../../src/runtime/index";
+import { InMemoryStore, type ContextCandidate } from "../../src/runtime/index";
 import type { AgentDefinition } from "../../src/harness/definitions";
-import { configuration, createAgentWith, seedResources, TEST_SOURCE } from "../fixtures/configuration";
-import type { Phase } from "../../src/harness/phases/types";
+import { configuration, createAgentWith, initTestRuntime, seedResources, TEST_SOURCE } from "../fixtures/configuration";
+import type { TestPhase as Phase } from "../fixtures/configuration";
 import { loadExtensionFromFactory } from "../../src/extensions/loader";
 import { stopResponse } from "./route-test-utils";
 
@@ -14,13 +14,14 @@ test("Runtime resolves Definition names after selected Extension assembly", asyn
     api.tools.register({
       name: "extension_lookup",
       description: "Extension-provided lookup.",
+      version: "1",
       parameters: { type: "object", properties: {} },
       execute: async () => ({ content: [{ type: "text", text: "extension" }] }),
     });
     }, process.cwd()),
     name: "quality",
   };
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => { await registry.loadExtensions([extension]); },
@@ -73,10 +74,11 @@ test("Runtime resolves Definition resource names and warns for missing candidate
   const tool = (name: string) => ({
     name,
     description: `${name} tool`,
+    version: "1",
     parameters: Type.Object({}),
     execute: async () => ({ ok: true as const, content: null }),
   });
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "definition-resource-selection-v1",
@@ -114,7 +116,7 @@ test("Runtime resolves Definition resource names and warns for missing candidate
 });
 
 test("Definition Bundle Skills override same-name Scope Skills", async () => {
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "definition-bundle-skills-v1",
@@ -184,7 +186,7 @@ test("Runtime selects structured Context Candidates for the System Prompt", asyn
     { name: "project_context", value: { name: "Example <Project>", enabled: true } },
     { name: "drop_context", value: { secret: "must not appear" } },
   ];
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "definition-context-selection-v1",
@@ -231,13 +233,13 @@ test("Phase restrictions use the shared warning-aware resolver", async () => {
     filePath: "<test>",
     baseDir: "<test>",
     tools: ["keep", "phase-missing"],
-    skills: [],
+    bundledSkills: [],
     run: async (context) => {
       visibleTools = context.tools.map(({ name }) => name).filter((name) => name !== "route");
       return { message: "done", route: "stop" };
     },
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "phase-resource-selection-v1",
@@ -249,8 +251,8 @@ test("Phase restrictions use the shared warning-aware resolver", async () => {
       },
       phases: [phase],
       tools: [
-        { name: "keep", description: "Keep", parameters: Type.Object({}), execute: async () => ({ ok: true as const, content: null }) },
-        { name: "drop", description: "Drop", parameters: Type.Object({}), execute: async () => ({ ok: true as const, content: null }) },
+        { name: "keep", description: "Keep", version: "1", parameters: Type.Object({}), execute: async () => ({ ok: true as const, content: null }) },
+        { name: "drop", description: "Drop", version: "1", parameters: Type.Object({}), execute: async () => ({ ok: true as const, content: null }) },
       ],
       stream: async function* () {
         yield {
@@ -281,7 +283,7 @@ test("Definition may explicitly select Rowan's built-in default Phase", async ()
     prompt: "Respond normally.",
     phases: { entry: "default", select: [] },
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "built-in-default-entry-v1",
@@ -316,7 +318,7 @@ test("Runtime warns and falls back when selected resources and entry Phase names
     tools: ["missing-tool"],
     phases: { entry: "missing-entry", select: [] },
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "definition-missing-selection-v1",
@@ -349,10 +351,11 @@ test("Runtime rejects duplicate executable Tool candidates at registration", asy
   const duplicate = (description: string) => ({
     name: "duplicate",
     description,
+    version: "1",
     parameters: Type.Object({}),
     execute: async () => ({ ok: true as const, content: null }),
   });
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     await expect(runtime.load({
       kind: "tool",
@@ -379,7 +382,7 @@ test("Runtime resolves a Phase name contributed by both the host and an Extensio
     }, process.cwd()),
     name: "duplicate-phase",
   };
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => { await registry.loadExtensions([extension]); },
@@ -428,9 +431,9 @@ test("an Input Request continuation remains pinned after the Agent Configuration
     };
     yield { type: "done" as const, response: { content: text, stopReason: "stop" as const } };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1, stream });
   const configurationFor = async (revision: string) => {
-    const view = await seedResources(runtime, {
+    await seedResources(runtime, {
       agents: [{
         name: "snapshot-agent",
         description: "Keep a Run on one snapshot.",
@@ -441,11 +444,8 @@ test("an Input Request continuation remains pinned after the Agent Configuration
       phases: [phase],
     });
     return configuration({
-      identity: `definition-snapshot-${revision}`,
       definition: "snapshot-agent",
-      view,
       model: { provider: "test", id: "model" },
-      stream,
       contexts: [{ name: "revision_context", value: { revision } }],
     });
   };

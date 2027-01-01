@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadPhase } from "../../src/harness/phases";
+import { requireSingleResource } from "../../src/harness/resource-validation";
 
 async function createPhase(source: string, dirName = "review-phase"): Promise<{ root: string; path: string }> {
   const root = await mkdtemp(join(tmpdir(), "rowan-phase-meta-"));
@@ -38,7 +39,7 @@ empty: null
 Review the code.
 `);
   try {
-    const loaded = await loadPhase(phase.path);
+    const loaded = requireSingleResource(await loadPhase(phase.path));
     expect(loaded.metadata).toBeDefined();
     expect(loaded.metadata).toEqual({
       permission: {
@@ -79,21 +80,21 @@ invalidDate: !!timestamp 2026-10-18
 ---
 Review the code.
 `);
-  const warnings: string[] = [];
-  const originalWarn = console.warn;
-  console.warn = (...args: unknown[]) => {
-    warnings.push(args.map(String).join(" "));
-  };
   try {
-    const loaded = await loadPhase(phase.path);
+    const result = await loadPhase(phase.path);
+    const loaded = requireSingleResource(result);
     expect(loaded.metadata).toEqual({
       validKey: "ok",
     });
     expect("invalidDate" in (loaded.metadata ?? {})).toBe(false);
-    const diagnostic = warnings.find((w) => w.includes("invalidDate"));
-    expect(diagnostic).toBeDefined();
+    const diagnostic = result.warnings.find((warning) => warning.message.includes("invalidDate"));
+    expect(diagnostic).toMatchObject({
+      kind: "invalid",
+      code: "invalid_metadata",
+      resourceKind: "phase",
+      path: "PHASE.md",
+    });
   } finally {
-    console.warn = originalWarn;
     await rm(phase.root, { recursive: true, force: true });
   }
 });
@@ -107,7 +108,7 @@ tools: [read]
 Review the code.
 `);
   try {
-    const loaded = await loadPhase(phase.path);
+    const loaded = requireSingleResource(await loadPhase(phase.path));
     expect(loaded.metadata).toBeUndefined();
     expect("metadata" in loaded).toBe(false);
   } finally {

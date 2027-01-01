@@ -1,353 +1,201 @@
-import { existsSync, statSync } from "node:fs";
-import { readdir } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
-import type {
-  Phase,
-  PhaseFrontmatter,
-  PhaseInput,
-  PhaseRegistry,
-} from "./types";
+import { existsSync } from "node:fs";
+import { basename, join } from "node:path";
+import type { PhaseDefinition, PhaseInput } from "./types";
 import { parsePhaseInput } from "./input";
-import type { PhaseOutput } from "./types";
-import type { PhaseContext } from "./types";
-import type { PhaseExecution } from "../../loop/execution";
-import type { ExtensionFactory } from "../../extensions/api";
-import type { Skill } from "../../protocol";
-import {
-  FrontmatterParseError,
-  loadMarkdown,
-  inferResourceName,
-} from "../loader";
-import { normalizeAgentDefinition, optionalStringList } from "../definitions";
+import { optionalStringList, normalizeAgentDefinition } from "../definitions";
 import { normalizeDefinitionMetadata } from "../definition-metadata";
 import { formatResourceOutput } from "../context/resource-formatter";
 import {
-  ResourceMetadataError,
-  validateDescription,
+  discoverFileResources,
+  readResourceMarkdown,
+  resourceRelativePath,
+  scanResourceBoundary,
+  type ParsedResource,
+  type ResourceLoadOptions,
+  type ResourceLoadResult,
+  type ResourceOwner,
+  type ResourceParseContext,
+} from "../loader";
+import {
   validatePhaseTarget,
-  validateResourceId,
-  validateResourceName,
-  warnResourceDiagnostics,
+  validateResourceHeader,
+  type ResourceDiagnostic,
 } from "../resource-validation";
-import { loadSkill } from "../skills";
+import { loadSkillContainer } from "../skills";
 
-const PHASE_MARKER = "PHASE.md";
-const SKILL_MARKER = "SKILL.md";
-const RESOURCE_MARKERS = new Set([PHASE_MARKER, SKILL_MARKER]);
-
-function resolvePhasePath(input: string): string {
-  const resolved = resolve(input);
-  return existsSync(resolved) && statSync(resolved).isDirectory()
-    ? join(resolved, PHASE_MARKER)
-    : resolved;
+/** Format phase content for LLM consumption using unified XML format. */
+export function readPhaseContent(phase: PhaseDefinition): string {
+  return formatResourceOutput({
+    type: "phase",
+    name: phase.name,
+    location: phase.filePath,
+    content: phase.content,
+    baseDir: phase.baseDir,
+  });
 }
 
-/**
- * Load a single phase from a PHASE.md file or phase directory.
- *
- * If a directory is provided, the loader reads its PHASE.md.
- */
-export async function loadPhase(targetPath: string): Promise<Phase> {
-  const resolved = resolvePhasePath(targetPath);
-  let loaded: Awaited<ReturnType<typeof loadMarkdown<PhaseFrontmatter>>>;
-  try {
-    loaded = await loadMarkdown<PhaseFrontmatter>(resolved);
-  } catch (error) {
-    if (!(error instanceof FrontmatterParseError)) throw error;
-    warnResourceDiagnostics("phase", resolved, [`frontmatter could not be parsed: ${error.message}`]);
-    throw new ResourceMetadataError("parse_failed", error.message);
-  }
+export async function parsePhase(context: ResourceParseContext): Promise<ParsedResource<PhaseDefinition>> {
+  const { scan, directory, markerPath, relativeMarkerPath, owners, kind } = context;
+  const markdown = await readResourceMarkdown(context);
+  if ("diagnostic" in markdown) return { skipped: [markdown.diagnostic] };
 
-  const directoryName = inferResourceName(resolved, PHASE_MARKER);
-  const { frontmatter, body } = loaded;
-  const metadata = frontmatter as Record<string, unknown>;
+  const metadata = { ...(markdown.loaded.frontmatter as Record<string, unknown>) };
+  const directoryName = basename(directory);
+  if (typeof metadata.name === "string") {
+    metadata.name = metadata.name.trim();
+  }
+  if (typeof metadata.description === "string") {
+    metadata.description = metadata.description.trim();
+  }
   const frontmatterName = typeof metadata.name === "string" ? metadata.name : undefined;
+
   const metadataResolution = normalizeDefinitionMetadata("phase", metadata);
   const invalidMetadata = metadataResolution.problems.find((problem) => problem.code !== "non_json_value");
   if (invalidMetadata) {
-    warnResourceDiagnostics("phase", resolved, [invalidMetadata.message]);
-    throw new ResourceMetadataError("invalid_metadata", invalidMetadata.message);
+    return {
+      skipped: [{
+        kind: "invalid",
+        code: "invalid_metadata",
+        resourceKind: kind,
+        path: relativeMarkerPath,
+        ...(frontmatterName === undefined ? {} : { name: frontmatterName }),
+        ...(owners.length > 0 ? { owners } : {}),
+        message: invalidMetadata.message,
+      }],
+    };
   }
-  const diagnostics = metadataResolution.problems
-    .filter((problem) => problem.code === "non_json_value")
-    .map((problem) => problem.message);
+
+  const warnings: ResourceDiagnostic[] = [];
+  for (const problem of metadataResolution.problems) {
+    if (problem.code !== "non_json_value") continue;
+    warnings.push({
+      kind: "invalid",
+      code: "invalid_metadata",
+      resourceKind: kind,
+      path: relativeMarkerPath,
+      ...(frontmatterName === undefined ? {} : { name: frontmatterName }),
+      message: problem.message,
+    });
+  }
+
   let definition;
   let promptGuidelines: readonly string[] | undefined;
   try {
-    definition = normalizeAgentDefinition(metadataResolution.fields, body, { fallbackName: directoryName });
+    definition = normalizeAgentDefinition(metadataResolution.fields, markdown.loaded.body, {
+      fallbackName: directoryName,
+    });
     promptGuidelines = optionalStringList(metadata["prompt-guidelines"], "prompt-guidelines");
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    warnResourceDiagnostics("phase", resolved, [message]);
-    throw new ResourceMetadataError("invalid_metadata", message);
+    return {
+      skipped: [{
+        kind: "invalid",
+        code: "invalid_metadata",
+        resourceKind: kind,
+        path: relativeMarkerPath,
+        ...(frontmatterName === undefined ? {} : { name: frontmatterName }),
+        ...(owners.length > 0 ? { owners } : {}),
+        message: error instanceof Error ? error.message : String(error),
+      }],
+    };
   }
-  const name = definition.name;
-  const description = validateDescription(definition.description);
-  diagnostics.push(...validateResourceId(directoryName));
-  if (frontmatterName && frontmatterName !== directoryName) {
-    diagnostics.push(...validateResourceName(frontmatterName, directoryName));
-  }
-  diagnostics.push(...description.warnings);
-  diagnostics.push(...validatePhaseTarget(metadata.target));
-  warnResourceDiagnostics("phase", resolved, diagnostics);
 
-  const baseDir = dirname(resolved);
-  const skills = await loadPhaseSkills(baseDir);
   let input: PhaseInput | undefined;
   try {
     input = parsePhaseInput(metadata.input);
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    warnResourceDiagnostics("phase", resolved, [message]);
-    throw new ResourceMetadataError("invalid_metadata", message);
+    return {
+      skipped: [{
+        kind: "invalid",
+        code: "invalid_metadata",
+        resourceKind: kind,
+        path: relativeMarkerPath,
+        ...(frontmatterName === undefined ? {} : { name: frontmatterName }),
+        ...(owners.length > 0 ? { owners } : {}),
+        message: error instanceof Error ? error.message : String(error),
+      }],
+    };
   }
-  const phase: Phase = {
+
+  const name = definition.name;
+  const header = validateResourceHeader({
+    kind,
     name,
-    description: description.description!,
-    tools: definition.tools ? [...definition.tools] : undefined,
-    skills,
-    target: metadata.target as string | undefined,
+    id: directoryName,
+    description: definition.description,
+    requireDescription: false,
+    path: relativeMarkerPath,
+    owners,
+  });
+  if (header.skipped.length > 0) return { skipped: header.skipped, warnings: [...warnings, ...header.warnings] };
+  warnings.push(...header.warnings);
+  const { selfOwner, chain } = header;
+  const targetProblems = validatePhaseTarget(metadata.target);
+  if (targetProblems.length > 0) {
+    warnings.push({
+      kind: "invalid",
+      code: "invalid_metadata",
+      resourceKind: kind,
+      path: relativeMarkerPath,
+      name,
+      owners: chain,
+      message: targetProblems.join("; "),
+    });
+  }
+
+  const phase: PhaseDefinition = {
+    name,
+    description: header.description ?? name,
+    ...(definition.tools === undefined ? {} : { tools: [...definition.tools] }),
+    ...(typeof metadata.target === "string" ? { target: metadata.target } : {}),
     ...(promptGuidelines === undefined ? {} : { promptGuidelines: [...promptGuidelines] }),
     ...(input === undefined ? {} : { input }),
-    isolated: metadata.isolated as boolean | undefined,
-    filePath: resolved,
-    baseDir,
+    ...(typeof metadata.isolated === "boolean" ? { isolated: metadata.isolated } : {}),
+    filePath: markerPath,
+    baseDir: directory,
     content: definition.prompt,
-    model: definition.model,
+    ...(definition.model === undefined ? {} : { model: definition.model }),
     disableAutoInvocation: metadata["disable-auto-invocation"] === true,
     disableImplicitInvocation: metadata["disable-implicit-invocation"] === true,
     ...(metadataResolution.metadata ? { metadata: metadataResolution.metadata } : {}),
   };
 
-  // Try to load execution code
-  const codePath = await discoverPhaseCode(baseDir);
-  if (codePath) {
-    const code = await loadPhaseCode(codePath);
-    if (code.extensionFactory) {
-      phase.extensionFactory = code.extensionFactory;
-    }
-    if (code.run) {
-      phase.run = code.run;
-    }
+  const boundary = await scanResourceBoundary(context, selfOwner);
+  const executable = ["index.ts", "index.js"].find((candidate) => existsSync(join(directory, candidate)));
+  if (executable && !scan.allowExecutablePhases) {
+    warnings.push({
+      kind: "invalid",
+      code: "executable_disabled",
+      resourceKind: "phase",
+      path: resourceRelativePath(scan, join(directory, executable)),
+      name,
+      owners: chain,
+      message: `Phase module "${executable}" is disabled.`,
+    });
+  }
+  const bundledSkills = boundary.skillsContainer
+    ? await loadSkillContainer(scan, boundary.skillsContainer, chain)
+    : [];
+  if (bundledSkills.length > 0) {
+    return {
+      value: { ...phase, bundledSkills },
+      name,
+      warnings,
+    };
   }
 
-  return phase;
+  return { value: phase, name, warnings };
 }
 
-
-
-/**
- * Load the Skills owned by a Phase bundle.
- *
- * A Phase may contain direct child directories with SKILL.md. Marker files at
- * any other depth or of another resource kind make the whole bundle invalid.
- * Direct child attachments without markers remain legal.
- */
-async function loadPhaseSkills(baseDir: string): Promise<Skill[]> {
-  const entries = await readdir(baseDir, { withFileTypes: true });
-  const skills: Skill[] = [];
-
-  for (const entry of [...entries].sort((a, b) => a.name.localeCompare(b.name))) {
-    const entryPath = join(baseDir, entry.name);
-    if (!entry.isDirectory()) {
-      if (RESOURCE_MARKERS.has(entry.name) && entry.name !== PHASE_MARKER) {
-        throw invalidPhaseBundle(`resource marker ${entry.name} is not valid at the phase root`);
-      }
-      continue;
-    }
-
-    const markers = await findResourceMarkers(entryPath);
-    const directSkillPath = join(entryPath, SKILL_MARKER);
-    const hasDirectSkill = markers.includes(directSkillPath);
-
-    if (!hasDirectSkill) {
-      if (markers.length > 0) {
-        throw invalidPhaseBundle(`resource marker ${markers[0]} is not a direct child Skill`);
-      }
-      continue;
-    }
-
-    const nestedMarkers = markers.filter((marker) => marker !== directSkillPath);
-    if (nestedMarkers.length > 0) {
-      throw invalidPhaseBundle(`resource marker ${nestedMarkers[0]} is nested below a Skill bundle`);
-    }
-
-    // A malformed direct child invalidates its containing Phase bundle.
-    const skill = await loadSkill(directSkillPath);
-    if (skills.some((candidate) => candidate.name === skill.name)) {
-      throw invalidPhaseBundle(`duplicate bundled Skill name "${skill.name}"`);
-    }
-    skills.push(skill);
-  }
-
-  return skills;
+export function loadPhase(
+  path: string,
+  options?: ResourceLoadOptions,
+): Promise<ResourceLoadResult<PhaseDefinition>> {
+  return discoverFileResources({ kind: "phase", path, plural: false, options, parse: parsePhase });
 }
 
-async function findResourceMarkers(directory: string): Promise<string[]> {
-  const entries = await readdir(directory, { withFileTypes: true });
-  const markers: string[] = [];
-  for (const entry of entries) {
-    const entryPath = join(directory, entry.name);
-    if (entry.isDirectory()) {
-      markers.push(...await findResourceMarkers(entryPath));
-    } else if (RESOURCE_MARKERS.has(entry.name)) {
-      markers.push(entryPath);
-    }
-  }
-  return markers;
-}
-
-function invalidPhaseBundle(message: string): ResourceMetadataError {
-  return new ResourceMetadataError("invalid_metadata", message);
-}
-
-/** Format phase content for LLM consumption using unified XML format. */
-export function readPhaseContent(phase: Phase): string {
-  return formatResourceOutput({
-    type: "phase", name: phase.name, location: phase.filePath,
-    content: phase.content, baseDir: phase.baseDir,
-  });
-}
-
-/**
- * Load all phases from the target directory.
- *
- * Scans for subdirectories containing PHASE.md files.
- * Returns PhaseRegistry with entryPhaseId:
- * - null by default (caller must explicitly set to start from a specific phase)
- * - Set to a specific phase name to start from that phase
- *
- * When entryPhaseId is null, Configuration Snapshot resolution applies the
- * Agent's entry order and may select a Single Loop.
- */
-export async function loadPhases(targetPath: string): Promise<PhaseRegistry> {
-  const phases = new Map<string, Phase>();
-  const phasesDir = resolve(targetPath);
-
-  if (existsSync(phasesDir) && statSync(phasesDir).isFile()) {
-    try {
-      const phase = await loadPhase(phasesDir);
-      phases.set(phase.name, phase);
-    } catch (error) {
-      if (!(error instanceof ResourceMetadataError)) throw error;
-    }
-    return { phases, entryPhaseId: null };
-  }
-
-  if (existsSync(join(phasesDir, PHASE_MARKER))) {
-    try {
-      const phase = await loadPhase(phasesDir);
-      phases.set(phase.name, phase);
-    } catch (error) {
-      if (!(error instanceof ResourceMetadataError)) throw error;
-    }
-    return { phases, entryPhaseId: null };
-  }
-
-  const entries = await readdir(phasesDir, { withFileTypes: true });
-
-  for (const entry of [...entries].sort((a, b) => a.name.localeCompare(b.name))) {
-    if (!entry.isDirectory()) continue;
-
-    const phaseFile = join(phasesDir, entry.name, PHASE_MARKER);
-    if (!existsSync(phaseFile)) continue;
-
-    try {
-      const phase = await loadPhase(phaseFile);
-      phases.set(phase.name, phase);
-    } catch (error) {
-      if (error instanceof ResourceMetadataError) continue;
-      console.warn(`Failed to load phase "${entry.name}":`, error);
-    }
-  }
-
-  return { phases, entryPhaseId: null };
-}
-
-/**
- * Discover index.ts or index.js in phase directory.
- * Returns path to first match, or null.
- */
-async function discoverPhaseCode(baseDir: string): Promise<string | null> {
-  const candidates = ["index.ts", "index.js"];
-
-  for (const candidate of candidates) {
-    const fullPath = join(baseDir, candidate);
-    if (existsSync(fullPath)) {
-      return fullPath;
-    }
-  }
-
-  return null;
-}
-
-/**
- * Load phase execution code using jiti.
- * Supports two patterns:
- * - default ExtensionFactory: export default function(api: ExtensionAPI) { ... }
- * - run: export async function run(context, execution) { ... }
- * Not both.
- */
-async function loadPhaseCode(
-  codePath: string,
-): Promise<{
-  extensionFactory?: ExtensionFactory;
-  run?: (context: PhaseContext, execution: PhaseExecution) => Promise<PhaseOutput | void>;
-}> {
-  const { createJiti } = await import("jiti");
-  const jiti = createJiti(import.meta.url, {
-    fsCache: false,
-    moduleCache: false,
-    // Phase code ships as authored, including TypeScript. Native loading lets a
-    // host that supports it run that code without a transpile step, and jiti
-    // still transforms whatever the host cannot load itself.
-    tryNative: true,
-  });
-
-  const mod = await jiti.import(codePath) as unknown;
-  const namespace = mod && typeof mod === "object" ? mod as Record<string, unknown> : {};
-
-  const fn = typeof mod === "function" ? mod : namespace.default;
-  const run = namespace.run;
-
-  const hasFactory = typeof fn === "function";
-  const hasRun = typeof run === "function";
-
-  if (hasFactory && hasRun) {
-    throw new Error(`Phase code at "${codePath}" cannot export both run and default.`);
-  }
-
-  if (hasFactory) {
-    return { extensionFactory: fn as ExtensionFactory };
-  }
-  if (hasRun) {
-    return { run: run as (context: PhaseContext, execution: PhaseExecution) => Promise<PhaseOutput | void> };
-  }
-
-  throw new Error(`Phase code at "${codePath}" must export a default function or a run() function.`);
-}
-
-
-/**
- * Re-read all file-based phases from disk and update the registry in place.
- * Extension-registered phases (with empty filePath) are preserved as-is.
- */
-export async function reloadPhases(
-  registry: PhaseRegistry,
-): Promise<void> {
-  for (const [name, phase] of registry.phases) {
-    // Skip extension-registered phases (no file path)
-    if (!phase.filePath) {
-      continue;
-    }
-
-    try {
-      const fresh = await loadPhase(phase.filePath);
-      registry.phases.delete(name);
-      registry.phases.set(fresh.name, fresh);
-    } catch (error) {
-      // Keep stale version on error
-      console.warn(`Failed to reload phase "${name}":`, error);
-    }
-  }
+export function loadPhases(
+  path: string,
+  options?: ResourceLoadOptions,
+): Promise<ResourceLoadResult<PhaseDefinition>> {
+  return discoverFileResources({ kind: "phase", path, plural: true, options, parse: parsePhase });
 }

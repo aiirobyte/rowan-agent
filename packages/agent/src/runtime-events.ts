@@ -147,6 +147,7 @@ export type InteractionRecord = MessageBase &
     answer?: JsonValue;
     reply?: string;
     answerMetadata?: JsonObject;
+    contexts?: readonly ContextCandidate[];
     toolCallId?: ToolCallId;
   }> &
   Pick<RunInteractionRequest, "prompt" | "result">;

@@ -1,17 +1,14 @@
 import { expect, test } from "bun:test";
 import type { LlmRequest, StreamFn } from "@mori-ai/models";
 import {
-  AgentRuntime,
-  InMemoryConfigProvider,
   InMemoryStore,
   ResourceRegistry,
-  assertAgentConfiguration,
-  brandConfigToken,
+  parseAgentConfig,
   resolveConfigurationSnapshot,
-  type AgentConfiguration,
+  type AgentConfig,
   type AgentGenerationOptions,
 } from "../../src/runtime/index";
-import type { AgentId } from "../../src/runtime-events";
+import { initTestRuntime } from "../fixtures/configuration";
 import { stopResponse } from "./route-test-utils";
 
 function capturingStream(requests: LlmRequest[]): StreamFn {
@@ -48,13 +45,12 @@ test("AgentConfiguration.generation flows into LlmRequest with UserInput overrid
       nested: { from: "generation" },
     },
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1, stream });
   try {
     const agentId = await runtime.createAgent({
-      prompt: "Generation request test.",
+      definition: { prompt: "Generation request test." },
       model,
       generation,
-      stream,
     }, { idempotencyKey: "generation-agent" });
 
     const first = await runtime.run(agentId, {
@@ -125,30 +121,29 @@ test("AgentConfiguration.generation flows into LlmRequest with UserInput overrid
   }
 });
 
-test("generation validates providerOptions, scalar fields, and identity limits", () => {
-  const minimal: AgentConfiguration = {
-    prompt: "Validate me.",
+test("generation validates providerOptions and scalar fields", () => {
+  const minimal: AgentConfig = {
+    definition: { prompt: "Validate me." },
     model,
   };
-  expect(() => assertAgentConfiguration(minimal)).not.toThrow();
-  expect(() => assertAgentConfiguration({ ...minimal, identity: "" })).toThrow(/config\.identity/);
-  expect(() => assertAgentConfiguration({
+  expect(() => parseAgentConfig(minimal)).not.toThrow();
+  expect(() => parseAgentConfig({
     ...minimal,
     generation: { providerOptions: [] as never },
   })).toThrow(/providerOptions/);
-  expect(() => assertAgentConfiguration({
+  expect(() => parseAgentConfig({
     ...minimal,
     generation: { providerOptions: { invalid: undefined } as never },
   })).toThrow(/providerOptions/);
-  expect(() => assertAgentConfiguration({
+  expect(() => parseAgentConfig({
     ...minimal,
     generation: { stopSequences: [1 as never] },
   })).toThrow(/stopSequences/);
-  expect(() => assertAgentConfiguration({
+  expect(() => parseAgentConfig({
     ...minimal,
     generation: { temperature: Number.NaN },
   })).toThrow(/temperature/);
-  expect(() => assertAgentConfiguration({
+  expect(() => parseAgentConfig({
     ...minimal,
     generation: { unknownOption: true } as never,
   })).toThrow(/unknownOption/);
@@ -159,19 +154,16 @@ test("generation validates providerOptions, scalar fields, and identity limits",
     ["serviceTier", "express"],
     ["cacheRetention", "forever"],
   ] as const) {
-    expect(() => assertAgentConfiguration({
+    expect(() => parseAgentConfig({
       ...minimal,
       generation: { [field]: value } as never,
     })).toThrow(new RegExp(field));
   }
 });
 
-test("InMemoryConfigProvider freezes generation and resolveConfigurationSnapshot keeps it canonical", async () => {
-  const provider = new InMemoryConfigProvider();
-  const agentId = "generation-freeze-agent" as AgentId;
-  const signal = new AbortController().signal;
-  const config: AgentConfiguration = {
-    prompt: "Freeze generation.",
+test("parseAgentConfig freezes generation and resolveConfigurationSnapshot keeps it canonical", () => {
+  const config: AgentConfig = {
+    definition: { prompt: "Freeze generation." },
     model,
     generation: {
       temperature: 0.4,
@@ -179,21 +171,16 @@ test("InMemoryConfigProvider freezes generation and resolveConfigurationSnapshot
       providerOptions: { nested: { ok: true } },
     },
   };
-  const put = await provider.put({ agentId, config, operationId: "generation-freeze-op", signal });
-  expect(put.kind).toBe("stored");
-  const token = brandConfigToken(put.kind === "stored" ? put.token : "");
-  const resolution = await provider.resolve({ agentId, token, signal });
-  expect(resolution.kind).toBe("available");
-  if (resolution.kind !== "available") throw new Error("Expected stored generation config");
-  expect(resolution.config.generation).toEqual(config.generation);
-  expect(Object.isFrozen(resolution.config)).toBe(true);
-  expect(Object.isFrozen(resolution.config.generation)).toBe(true);
-  expect(Object.isFrozen(resolution.config.generation?.stopSequences)).toBe(true);
-  expect(Object.isFrozen(resolution.config.generation?.providerOptions)).toBe(true);
-  expect(Object.isFrozen(resolution.config.generation?.providerOptions?.nested)).toBe(true);
+  const parsed = parseAgentConfig(config);
+  expect(parsed.generation).toEqual(config.generation);
+  expect(Object.isFrozen(parsed)).toBe(true);
+  expect(Object.isFrozen(parsed.generation)).toBe(true);
+  expect(Object.isFrozen(parsed.generation?.stopSequences)).toBe(true);
+  expect(Object.isFrozen(parsed.generation?.providerOptions)).toBe(true);
+  expect(Object.isFrozen(parsed.generation?.providerOptions?.nested)).toBe(true);
 
-  const snapshot = resolveConfigurationSnapshot(new ResourceRegistry(), {
-    prompt: "Snapshot generation.",
+  const { snapshot } = resolveConfigurationSnapshot(new ResourceRegistry(), {
+    definition: { prompt: "Snapshot generation." },
     model,
     generation: { temperature: 0.25, maxTokens: 77, providerOptions: { mode: "test" } },
   });
@@ -202,12 +189,10 @@ test("InMemoryConfigProvider freezes generation and resolveConfigurationSnapshot
     maxTokens: 77,
     providerOptions: { mode: "test" },
   });
-  expect(snapshot.identity).toMatch(/^auto:[0-9a-f]{32}$/);
   expect(snapshot.definition).toMatchObject({
     name: "inline",
     description: "inline",
     prompt: "Snapshot generation.",
   });
-  expect(snapshot.resourceView).toEqual({ agents: [], tools: [], skills: [], phases: [] });
-  expect(snapshot.resources.refs.agent).toEqual([]);
+  expect(snapshot.resources.agent).toBeUndefined();
 });

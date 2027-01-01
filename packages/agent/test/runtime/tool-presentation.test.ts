@@ -12,7 +12,8 @@ import type {
   ToolCallPresentationOutput,
 } from "@mori-ai/rowan-agent";
 import { InMemoryExtensionHost } from "@mori-ai/rowan-agent/runtime";
-import { createAgentWith } from "../fixtures/configuration";
+import { scopeKey } from "../../src/extensions/host";
+import { createAgentWith, initTestRuntime } from "../fixtures/configuration";
 import { stopResponse } from "./route-test-utils";
 
 test("Tool present function customizes title, locations, content, and kind in tool_state_changed across all states", async () => {
@@ -24,6 +25,7 @@ test("Tool present function customizes title, locations, content, and kind in to
       title: "Patch File Annotation",
     },
     description: "Applies a patch.",
+    version: "1",
     parameters: Type.Object({ path: Type.String(), patch: Type.String() }),
     present(call: ToolCallPresentationInput): ToolCallPresentationOutput {
       recordedStates.push(call.status + (call.progress ? ":progress" : ""));
@@ -90,7 +92,7 @@ test("Tool present function customizes title, locations, content, and kind in to
     yield { type: "done", response: stopResponse("all done") };
   };
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "agent-present-test",
@@ -179,6 +181,7 @@ test("Tool without present function defaults title to annotations.title ?? name,
       title: "Fetch Remote Data",
     },
     description: "Fetches remote data.",
+    version: "1",
     parameters: Type.Object({ url: Type.String() }),
     async execute(_args: unknown, context: any) {
       context.reportProgress({ progress: 50 });
@@ -213,7 +216,7 @@ test("Tool without present function defaults title to annotations.title ?? name,
     yield { type: "done", response: stopResponse("finished") };
   };
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "agent-default-present-test",
@@ -266,6 +269,7 @@ test("Tool present function omitting content defaults to wrapped MCP content blo
     name: "read_resource",
     kind: "read" as const,
     description: "Reads a resource.",
+    version: "1",
     parameters: Type.Object({ id: Type.String() }),
     present(call: ToolCallPresentationInput) {
       const args = call.args as { id?: string };
@@ -309,7 +313,7 @@ test("Tool present function omitting content defaults to wrapped MCP content blo
     yield { type: "done", response: stopResponse("finished") };
   };
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "agent-read-present-test",
@@ -356,6 +360,7 @@ test("Tool present function called on tool failure with status failed and result
   const tool = {
     name: "failing_tool",
     description: "A tool that fails.",
+    version: "1",
     parameters: Type.Object({ query: Type.String() }),
     present(call: ToolCallPresentationInput) {
       if (call.status === "failed") {
@@ -395,7 +400,7 @@ test("Tool present function called on tool failure with status failed and result
     yield { type: "done", response: stopResponse("handled error") };
   };
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "agent-fail-present-test",
@@ -434,6 +439,7 @@ test("Tool definition _meta is preserved untouched in tools.list() summaries", a
   const tool = {
     name: "meta_tool",
     description: "A tool with metadata.",
+    version: "1",
     parameters: Type.Object({}),
     _meta: {
       i18nKey: "tools.meta_tool.title",
@@ -452,7 +458,7 @@ test("Tool definition _meta is preserved untouched in tools.list() summaries", a
     yield { type: "done", response: stopResponse("done") };
   };
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "agent-meta-tool-test",
@@ -488,6 +494,7 @@ test("Throwing present or invalid shape falls back to default presenter without 
     name: "fragile_tool",
     annotations: { title: "Fragile Tool Default" },
     description: "A tool with broken presenter.",
+    version: "1",
     parameters: Type.Object({ val: Type.String() }),
     present(call: ToolCallPresentationInput) {
       if (call.status === "pending") {
@@ -522,7 +529,7 @@ test("Throwing present or invalid shape falls back to default presenter without 
     yield { type: "done", response: stopResponse("all good") };
   };
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "agent-fragile-test",
@@ -614,18 +621,21 @@ test("isValidPresentationOutput validates presentation shape accurately", () => 
 });
 
 test("InMemoryExtensionHost merges configurations across arbitrary multi-layer prefix chains", () => {
+  const org = { kind: "org", id: "acme" };
+  const team = { kind: "team", id: "eng" };
+  const project = { kind: "project", id: "core" };
   const host = new InMemoryExtensionHost({
     configs: {
-      global: {
+      [scopeKey([])]: {
         myext: { level: "global", base: "a", overridden: 1 },
       },
-      "org:acme": {
+      [scopeKey([org])]: {
         myext: { level: "org", orgProp: "b", overridden: 2 },
       },
-      "org:acme/team:eng": {
+      [scopeKey([org, team])]: {
         myext: { level: "team", teamProp: "c", overridden: 3 },
       },
-      "org:acme/team:eng/project:core": {
+      [scopeKey([org, team, project])]: {
         myext: { level: "project", projectProp: "d", overridden: 4 },
       },
     },
@@ -678,6 +688,7 @@ test("Transient progress vs persisted final and replay verification", async () =
   const tool = {
     name: "step_tool",
     description: "Multi-step tool.",
+    version: "1",
     parameters: Type.Object({}),
     present(call: ToolCallPresentationInput): ToolCallPresentationOutput | undefined {
       if (call.status === "in_progress" && call.progress) {
@@ -719,7 +730,7 @@ test("Transient progress vs persisted final and replay verification", async () =
     yield { type: "done", response: stopResponse("done") };
   };
 
-  const runtime = await AgentRuntime.init({ store, concurrency: 1 });
+  const runtime = await initTestRuntime({ store, concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "agent-replay-test",

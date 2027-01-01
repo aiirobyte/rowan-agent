@@ -52,6 +52,7 @@ export type ProviderConfigFromFile = {
 export type AgentConfigFile = {
   model?: { provider: string; id: string };
   logLevel?: "debug" | "info" | "warn" | "error" | "silent";
+  allowExecutablePhases?: boolean;
   providers: ProviderConfigFromFile[];
 };
 
@@ -216,6 +217,13 @@ function validateConfigFile(parsed: unknown, configFilename: string): AgentConfi
       throw new Error(`.rowan/${configFilename} "logLevel" must be one of: ${valid.join(", ")}.`);
     }
     result.logLevel = obj.logLevel as AgentConfigFile["logLevel"];
+  }
+
+  if (obj.allowExecutablePhases !== undefined) {
+    if (typeof obj.allowExecutablePhases !== "boolean") {
+      throw new Error(`.rowan/${configFilename} "allowExecutablePhases" must be a boolean.`);
+    }
+    result.allowExecutablePhases = obj.allowExecutablePhases;
   }
 
   return result;

@@ -3,17 +3,17 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { InMemoryStore, SqliteStore } from "../../src/runtime/index";
-import type { ConfigToken, MessageId, Message, RunId } from "../../src/runtime-events";
+import type { MessageId, Message, RunId } from "../../src/runtime-events";
 
-const token = "config-revision" as ConfigToken;
+const config = { definition: "test", model: { provider: "test", id: "model" } } as const;
 
 test("Message revision keeps identity, fences the suffix, and queues one replacement Run", async () => {
   const store = new InMemoryStore();
   const owner = await store.openOwner({ ownerId: "revision-owner", leaseMs: 10_000 });
-  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent", configToken: token, configIdentity: "revision-config" });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent", configuration: config });
 
   const first = await owner.createRun({ agentId: agent.id, input: "old", idempotencyKey: "first" });
-  const claimed = await owner.claimRun({ runId: first.id, expectedRevision: first.revision, configToken: token });
+  const claimed = await owner.claimRun({ runId: first.id, expectedRevision: first.revision });
   const target = claimed.history[0]!;
   await owner.commitOutcome({
     runId: first.id,
@@ -23,7 +23,7 @@ test("Message revision keeps identity, fences the suffix, and queues one replace
   });
 
   const later = await owner.createRun({ agentId: agent.id, input: "later", idempotencyKey: "later" });
-  const laterClaim = await owner.claimRun({ runId: later.id, expectedRevision: later.revision, configToken: token });
+  const laterClaim = await owner.claimRun({ runId: later.id, expectedRevision: later.revision });
   await owner.commitOutcome({
     runId: later.id,
     execution: laterClaim.execution,
@@ -59,7 +59,6 @@ test("Message revision keeps identity, fences the suffix, and queues one replace
   const replacement = await owner.claimRun({
     runId: revised.replacementRun.id,
     expectedRevision: revised.replacementRun.revision,
-    configToken: token,
   });
   expect(replacement.history).toHaveLength(1);
   expect(replacement.history[0]).toMatchObject({ id: target.id, content: "new", messageRevision: 1 });
@@ -77,9 +76,9 @@ test("Message revision keeps identity, fences the suffix, and queues one replace
 test("Message revision requires confirmation when the suffix contains Tool Calls", async () => {
   const store = new InMemoryStore();
   const owner = await store.openOwner({ ownerId: "revision-tools", leaseMs: 10_000 });
-  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent", configToken: token, configIdentity: "revision-config" });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent", configuration: config });
   const run = await owner.createRun({ agentId: agent.id, input: "old", idempotencyKey: "run" });
-  const claimed = await owner.claimRun({ runId: run.id, expectedRevision: run.revision, configToken: token });
+  const claimed = await owner.claimRun({ runId: run.id, expectedRevision: run.revision });
   const target = claimed.history[0]!;
   const tool = await owner.reserveToolCall({
     runId: run.id,
@@ -114,9 +113,9 @@ test("Message revision requires confirmation when the suffix contains Tool Calls
 test("SQLite DurableStore persists the active revised Message projection", async () => {
   const store = new SqliteStore(":memory:");
   const owner = await store.openOwner({ ownerId: "sqlite-revision", leaseMs: 10_000 });
-  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent", configToken: token, configIdentity: "revision-config" });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent", configuration: config });
   const run = await owner.createRun({ agentId: agent.id, input: "old", idempotencyKey: "run" });
-  const claimed = await owner.claimRun({ runId: run.id, expectedRevision: run.revision, configToken: token });
+  const claimed = await owner.claimRun({ runId: run.id, expectedRevision: run.revision });
   const revised = await owner.reviseMessage({
     agentId: agent.id,
     messageId: claimed.history[0]!.id,
@@ -124,7 +123,7 @@ test("SQLite DurableStore persists the active revised Message projection", async
     content: "new",
     operationId: "edit-sqlite",
   });
-  const replacement = await owner.claimRun({ runId: revised.replacementRun.id, expectedRevision: revised.replacementRun.revision, configToken: token });
+  const replacement = await owner.claimRun({ runId: revised.replacementRun.id, expectedRevision: revised.replacementRun.revision });
   expect(replacement.history[0]).toMatchObject({ id: claimed.history[0]!.id, content: "new", messageRevision: 1 });
   store.close();
 });
@@ -136,9 +135,9 @@ test("SQLite DurableStore keeps a Run superseded by Message revision cancelled a
   let supersededId: RunId;
   try {
     const owner = await store.openOwner({ ownerId: "revision-reopen", leaseMs: 10_000 });
-    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent", configToken: token, configIdentity: "revision-config" });
+    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent", configuration: config });
     const run = await owner.createRun({ agentId: agent.id, input: "old", idempotencyKey: "run" });
-    const claimed = await owner.claimRun({ runId: run.id, expectedRevision: run.revision, configToken: token });
+    const claimed = await owner.claimRun({ runId: run.id, expectedRevision: run.revision });
     await owner.reviseMessage({
       agentId: agent.id,
       messageId: claimed.history[0]!.id,
@@ -191,7 +190,7 @@ test("history seed copies active context with fresh identities and no Run", asyn
     },
   ];
   const owner = await store.openOwner({ ownerId: "seed-owner", leaseMs: 10_000 });
-  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "seed-agent", historySeed: seed });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "seed-agent", configuration: config, historySeed: seed });
   expect(await owner.listRuns({ agentId: agent.id })).toEqual([]);
   const run = await owner.createRun({ agentId: agent.id, input: "next", idempotencyKey: "seed-run" });
   const claimed = await owner.claimRun({ runId: run.id, expectedRevision: run.revision });
@@ -213,7 +212,7 @@ test("a forked seed user Message can be revised without creating a duplicate", a
     sequenceWithinRun: 0,
     createdAt: "2026-08-14T00:00:00.000Z",
   }];
-  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "seed-edit-agent", historySeed: seed, configToken: token, configIdentity: "revision-config" });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "seed-edit-agent", historySeed: seed, configuration: config });
   const copied = (await owner.history(agent.id))[0]!;
   const revised = await owner.reviseMessage({
     agentId: agent.id,
@@ -230,9 +229,9 @@ test("a forked seed user Message can be revised without creating a duplicate", a
 test("retention compaction hard-deletes obsolete runs and expires old cursors", async () => {
   const store = new InMemoryStore();
   const owner = await store.openOwner({ ownerId: "retention-owner", leaseMs: 10_000 });
-  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "retention-agent", configToken: token, configIdentity: "revision-config" });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "retention-agent", configuration: config });
   const run = await owner.createRun({ agentId: agent.id, input: "old", idempotencyKey: "retention-run" });
-  const claimed = await owner.claimRun({ runId: run.id, expectedRevision: run.revision, configToken: token });
+  const claimed = await owner.claimRun({ runId: run.id, expectedRevision: run.revision });
   const target = claimed.history[0]!;
   await owner.commitOutcome({
     runId: run.id,
@@ -250,7 +249,6 @@ test("retention compaction hard-deletes obsolete runs and expires old cursors", 
   const replacement = await owner.claimRun({
     runId: revised.replacementRun.id,
     expectedRevision: revised.replacementRun.revision,
-    configToken: token,
   });
   await owner.commitOutcome({
     runId: replacement.run.id,

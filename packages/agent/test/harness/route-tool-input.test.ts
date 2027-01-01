@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import Schema from "typebox/schema";
 import { createRouteTool } from "../../src/harness/tools/route-tool";
-import type { Phase } from "../../src/harness/phases/types";
+import type { TestPhase as Phase } from "../fixtures/configuration";
 
 function phase(overrides: Partial<Phase> = {}): Phase {
   return {

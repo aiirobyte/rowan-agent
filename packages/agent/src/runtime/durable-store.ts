@@ -2,8 +2,6 @@ import { createId, createTimestamp } from "../utils";
 import type {
   AgentId,
   AgentRecord,
-  ConfigPutResult,
-  ConfigResolution,
   ConfigToken,
   ContextCompactionRecord,
   DurableRunEvent,
@@ -19,8 +17,12 @@ import type {
   ToolCallId,
   ToolCallSnapshot,
 } from "./contracts";
-import type { AgentConfiguration, ConfigurationSnapshot } from "./configuration-snapshot";
-import { InMemoryConfigProvider, InMemoryConfigRepository } from "./config-provider";
+import {
+  configurationSnapshotDigest,
+  hydrateConfigurationSnapshotValue,
+  serializeConfigurationSnapshotValue,
+  type ConfigurationSnapshot,
+} from "./configuration-snapshot";
 import {
   assertToolValue,
   buildDurableEvent,
@@ -100,12 +102,20 @@ export type InMemoryStoreState = Readonly<{
   nextAgentSequence: readonly (readonly [AgentId, number])[];
   eventSequence: number;
   contextCompactions?: readonly (readonly [AgentId, ContextCompactionRecord])[];
+  configSnapshots?: readonly (readonly [ConfigToken, Readonly<{ agentId: AgentId; digest: string; snapshot: ConfigurationSnapshot; createdAt: string }>])[];
+}>;
+
+type StoredSnapshot = Readonly<{
+  token: ConfigToken;
+  agentId: AgentId;
+  digest: string;
+  snapshot: ConfigurationSnapshot;
+  createdAt: string;
 }>;
 
 class InMemoryRepository implements StoreRepository {
   readonly returnsFreshObjects = false;
   readonly storeIncarnation: string;
-  readonly configRepository: InMemoryConfigRepository;
   readonly agents = new Map<AgentId, StoredAgent>();
   readonly runs = new Map<RunId, StoredRun>();
   readonly messages = new Map<MessageId, Message>();
@@ -117,14 +127,15 @@ class InMemoryRepository implements StoreRepository {
   readonly consumerCheckpoints = new Map<string, EventCursor>();
   readonly nextAgentSequence = new Map<AgentId, number>();
   readonly contextCompactions = new Map<AgentId, ContextCompactionRecord>();
+  readonly configSnapshots = new Map<ConfigToken, StoredSnapshot>();
+  readonly configSnapshotIndex = new Map<string, ConfigToken>();
   ownerState: OwnerState = { epoch: 0 };
   eventSeq = 0;
   floor = 1;
   private writeDepth = 0;
 
-  constructor(incarnation: string, configRepository: InMemoryConfigRepository) {
+  constructor(incarnation: string) {
     this.storeIncarnation = incarnation;
-    this.configRepository = configRepository;
   }
 
   withWrite<T>(fn: () => T): T {
@@ -141,10 +152,11 @@ class InMemoryRepository implements StoreRepository {
       consumerCheckpoints: new Map(this.consumerCheckpoints),
       nextAgentSequence: new Map(this.nextAgentSequence),
       contextCompactions: new Map(this.contextCompactions),
+      configSnapshots: new Map(this.configSnapshots),
+      configSnapshotIndex: new Map(this.configSnapshotIndex),
       ownerState: { ...this.ownerState },
       eventSeq: this.eventSeq,
       floor: this.floor,
-      config: this.configRepository.snapshot(),
     };
     this.writeDepth += 1;
     try {
@@ -161,10 +173,11 @@ class InMemoryRepository implements StoreRepository {
       replaceMap(this.consumerCheckpoints, snap.consumerCheckpoints);
       replaceMap(this.nextAgentSequence, snap.nextAgentSequence);
       replaceMap(this.contextCompactions, snap.contextCompactions);
+      replaceMap(this.configSnapshots, snap.configSnapshots);
+      replaceMap(this.configSnapshotIndex, snap.configSnapshotIndex);
       this.ownerState = snap.ownerState;
       this.eventSeq = snap.eventSeq;
       this.floor = snap.floor;
-      this.configRepository.restore(snap.config);
       throw error;
     } finally {
       this.writeDepth -= 1;
@@ -442,12 +455,43 @@ class InMemoryRepository implements StoreRepository {
     return { deletedRunIds, deletedToolCallIds, hasMore: deletedRunIds.length === input.batchSize };
   }
 
-  compactOrphansBatch(_input: {
+  compactOrphansBatch(input: {
     cutoffIso: string;
     pruneOrphanSnapshots: boolean;
     batchSize: number;
   }): { deletedSnapshotCount: number; deletedBlobCount: number; hasMore: boolean } {
-    return { deletedSnapshotCount: 0, deletedBlobCount: 0, hasMore: false };
+    if (!input.pruneOrphanSnapshots) {
+      return { deletedSnapshotCount: 0, deletedBlobCount: 0, hasMore: false };
+    }
+    const referenced = new Set<string>();
+    for (const run of this.runs.values()) {
+      if ((run.state === "queued" || run.state === "running" || run.state === "input_required") && run.pinnedConfigToken) {
+        referenced.add(run.pinnedConfigToken);
+      }
+    }
+    for (const msg of this.messages.values()) {
+      if (msg.configuration?.token) referenced.add(msg.configuration.token);
+    }
+    for (const seed of this.historySeeds.values()) {
+      for (const msg of seed) {
+        if (msg.configuration?.token) referenced.add(msg.configuration.token);
+      }
+    }
+    for (const compaction of this.contextCompactions.values()) {
+      if (compaction.configuration?.token) referenced.add(compaction.configuration.token);
+    }
+    let deletedSnapshotCount = 0;
+    for (const [token, entry] of [...this.configSnapshots.entries()]) {
+      if (deletedSnapshotCount >= input.batchSize) {
+        return { deletedSnapshotCount, deletedBlobCount: 0, hasMore: true };
+      }
+      if (entry.createdAt <= input.cutoffIso && !referenced.has(token)) {
+        this.configSnapshots.delete(token);
+        this.configSnapshotIndex.delete(`${entry.agentId}\u0000${entry.digest}`);
+        deletedSnapshotCount += 1;
+      }
+    }
+    return { deletedSnapshotCount, deletedBlobCount: 0, hasMore: false };
   }
 
   lastEventCursorForRun(runId: RunId): EventCursor | undefined {
@@ -542,20 +586,40 @@ class InMemoryRepository implements StoreRepository {
     this.contextCompactions.delete(agentId);
   }
 
-  putConfigSnapshot(input: {
-    agentId: AgentId;
-    config: AgentConfiguration | ConfigurationSnapshot;
-    operationId: string;
-  }): ConfigPutResult {
-    return this.configRepository.put(input);
+  putSnapshot(agentId: AgentId, snapshot: ConfigurationSnapshot): ConfigToken {
+    const hydrated = hydrateConfigurationSnapshotValue(serializeConfigurationSnapshotValue(snapshot));
+    const digest = configurationSnapshotDigest(hydrated);
+    const indexKey = `${agentId}\u0000${digest}`;
+    const existing = this.configSnapshotIndex.get(indexKey);
+    if (existing) return existing;
+    const token = createId("cfg") as ConfigToken;
+    this.configSnapshots.set(token, {
+      token,
+      agentId,
+      digest,
+      snapshot: hydrated,
+      createdAt: createTimestamp(),
+    });
+    this.configSnapshotIndex.set(indexKey, token);
+    return token;
   }
 
-  resolveConfigSnapshot(agentId: AgentId, token: ConfigToken): ConfigResolution {
-    return this.configRepository.resolve(agentId, token);
+  getSnapshot(agentId: AgentId, token: ConfigToken): ConfigurationSnapshot | undefined {
+    const entry = this.configSnapshots.get(token);
+    if (!entry || entry.agentId !== agentId) return undefined;
+    if (configurationSnapshotDigest(entry.snapshot) !== entry.digest) {
+      throw new TypeError(`Stored configuration snapshot "${token}" failed digest verification.`);
+    }
+    return clone(entry.snapshot);
   }
 
-  deleteConfigForAgent(agentId: AgentId): void {
-    this.configRepository.deleteAgent(agentId);
+  deleteSnapshotsForAgent(agentId: AgentId): void {
+    for (const [token, entry] of [...this.configSnapshots.entries()]) {
+      if (entry.agentId === agentId) {
+        this.configSnapshots.delete(token);
+        this.configSnapshotIndex.delete(`${agentId}\u0000${entry.digest}`);
+      }
+    }
   }
 }
 
@@ -565,19 +629,12 @@ function replaceMap<K, V>(target: Map<K, V>, source: Map<K, V>): void {
 }
 
 export class InMemoryStore extends DurableStoreCore implements DurableStore {
-  readonly configRepository: InMemoryConfigRepository;
   private readonly memRepo: InMemoryRepository;
 
   constructor(options: { incarnation?: string } = {}) {
-    const configRepository = new InMemoryConfigRepository();
-    const repo = new InMemoryRepository(options.incarnation ?? createId("store"), configRepository);
+    const repo = new InMemoryRepository(options.incarnation ?? createId("store"));
     super(repo);
-    this.configRepository = configRepository;
     this.memRepo = repo;
-  }
-
-  defaultConfigProvider(): InMemoryConfigProvider {
-    return new InMemoryConfigProvider(this.configRepository);
   }
 
   static fromState(state: InMemoryStoreState): InMemoryStore {
@@ -598,6 +655,10 @@ export class InMemoryStore extends DurableStoreCore implements DurableStore {
     for (const [agentId, seed] of state.historySeeds ?? []) repo.historySeeds.set(agentId, clone(seed));
     for (const [consumerId, cursor] of state.consumerCheckpoints ?? []) repo.consumerCheckpoints.set(consumerId, cursor);
     for (const [agentId, record] of state.contextCompactions ?? []) repo.contextCompactions.set(agentId, clone(record));
+    for (const [token, entry] of state.configSnapshots ?? []) {
+      repo.configSnapshots.set(token, { token, ...clone(entry) });
+      repo.configSnapshotIndex.set(`${entry.agentId}\u0000${entry.digest}`, token);
+    }
     for (const run of state.runs) {
       const clonedRun = clone(run) as any;
       if (clonedRun.openInputRequest) {
@@ -651,6 +712,10 @@ export class InMemoryStore extends DurableStoreCore implements DurableStore {
       nextAgentSequence: [...repo.nextAgentSequence.entries()],
       eventSequence: repo.eventSeq,
       contextCompactions: [...repo.contextCompactions.entries()],
+      configSnapshots: [...repo.configSnapshots.entries()].map(([token, entry]) => [
+        token,
+        { agentId: entry.agentId, digest: entry.digest, snapshot: entry.snapshot, createdAt: entry.createdAt },
+      ]),
     });
   }
 }

@@ -1,10 +1,26 @@
 import { parseModelRef, type ModelRef } from "@mori-ai/models";
-import { parseFrontmatter } from "./loader";
+import { basename } from "node:path";
+import {
+  discoverFileResources,
+  parseFrontmatter,
+  readResourceMarkdown,
+  scanResourceBoundary,
+  type ParsedResource,
+  type ResourceLoadOptions,
+  type ResourceLoadResult,
+  type ResourceOwner,
+  type ResourceParseContext,
+} from "./loader";
 import type { Skill } from "../protocol";
 import type { JsonValue } from "../runtime-events";
 import { isJsonValue } from "../runtime/json";
 import { normalizeDefinitionMetadata } from "./definition-metadata";
 import { normalizeSelectionEntries, type ResourceSelectionKind } from "./resource-selection";
+import { validateResourceHeader, type ResourceDiagnostic } from "./resource-validation";
+import { loadSkillContainer } from "./skills";
+import { parsePhase } from "./phases/loader";
+import { scanChildContainer } from "./loader";
+import type { PhaseDefinition } from "./phases/types";
 
 export type PhaseSelectionInput =
   | readonly string[]
@@ -26,6 +42,8 @@ export type AgentDefinition = Readonly<{
   skills?: readonly string[];
   /** Host-supplied Skills private to this Agent Definition/Bundle. */
   bundledSkills?: readonly Skill[];
+  /** Phases bundled inside this Agent's `phases/<id>/PHASE.md` container. */
+  bundledPhases?: readonly PhaseDefinition[];
   phases?: PhaseSelection;
   contexts?: readonly string[];
   model?: ModelRef;
@@ -39,37 +57,6 @@ export function assertAgentDefinition(value: unknown): asserts value is AgentDef
   requiredString(value.description, "definition.description");
   requiredString(value.prompt, "definition.prompt");
   normalizeDefinitionResources(value, "definition");
-}
-
-/** Normalize the inline-only fields of one Agent configuration. */
-export function normalizeInlineAgentFields(value: unknown): Readonly<{
-  name: string;
-  description: string;
-  prompt: string;
-  tools?: readonly string[];
-  skills?: readonly string[];
-  bundledSkills?: readonly Skill[];
-  phases?: PhaseSelection;
-}> {
-  if (!isRecord(value)) throw new TypeError("config must be an object");
-  const name = value.name === undefined ? "inline" : requiredString(value.name, "config.name");
-  const description = value.description === undefined
-    ? name
-    : requiredString(value.description, "config.description");
-  const prompt = requiredString(value.prompt, "config.prompt");
-  const tools = optionalResourceSelectionList(value.tools, "config.tools", "Tool");
-  const skills = optionalResourceSelectionList(value.skills, "config.skills", "Skill");
-  const bundledSkills = optionalBundledSkills(value.bundledSkills, "config.bundledSkills");
-  const phases = optionalPhaseSelection(value.phases, "config.phases");
-  return {
-    name,
-    description,
-    prompt,
-    ...(tools === undefined ? {} : { tools }),
-    ...(skills === undefined ? {} : { skills }),
-    ...(bundledSkills === undefined ? {} : { bundledSkills }),
-    ...(phases === undefined ? {} : { phases }),
-  };
 }
 
 function normalizeDefinitionResources(
@@ -264,4 +251,83 @@ function optionalDefinitionModel(value: unknown, field: string): ModelRef | unde
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+async function parseAgent(context: ResourceParseContext): Promise<ParsedResource<AgentDefinition>> {
+  const { scan, directory, relativeMarkerPath, owners, kind } = context;
+  const markdown = await readResourceMarkdown(context);
+  if ("diagnostic" in markdown) return { skipped: [markdown.diagnostic] };
+
+  const frontmatter = { ...(markdown.loaded.frontmatter as Record<string, unknown>) };
+  const id = basename(directory);
+  if (typeof frontmatter.name === "string") {
+    frontmatter.name = frontmatter.name.trim();
+  }
+  if (typeof frontmatter.description === "string") {
+    frontmatter.description = frontmatter.description.trim();
+  }
+  const frontmatterName = typeof frontmatter.name === "string" ? frontmatter.name : undefined;
+  const name = frontmatterName ?? id;
+  const header = validateResourceHeader({
+    kind,
+    name,
+    id,
+    description: frontmatter.description,
+    requireDescription: false,
+    path: relativeMarkerPath,
+    owners,
+  });
+  if (header.skipped.length > 0) return { skipped: header.skipped };
+  const warnings: ResourceDiagnostic[] = header.warnings;
+  const { selfOwner, chain } = header;
+
+  let normalized: AgentDefinition;
+  try {
+    normalized = normalizeAgentDefinition(frontmatter, markdown.loaded.body, { fallbackName: id });
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    return {
+      skipped: [{
+        kind: "invalid",
+        code: "invalid_metadata",
+        resourceKind: kind,
+        path: relativeMarkerPath,
+        name,
+        ...(owners.length > 0 ? { owners } : {}),
+        message: error.message,
+      }],
+    };
+  }
+
+  const boundary = await scanResourceBoundary(context, selfOwner);
+  const bundledSkills = boundary.skillsContainer
+    ? await loadSkillContainer(scan, boundary.skillsContainer, chain)
+    : [];
+  const bundledPhases = boundary.phasesContainer
+    ? await scanChildContainer(scan, "phase", boundary.phasesContainer, chain, parsePhase)
+    : [];
+  const sortedBundledPhases = [...bundledPhases].sort((left, right) =>
+    left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
+  const definition: AgentDefinition = {
+    ...normalized,
+    name,
+    description: header.description ?? name,
+    ...(bundledSkills.length > 0 ? { bundledSkills } : {}),
+    ...(sortedBundledPhases.length > 0 ? { bundledPhases: sortedBundledPhases } : {}),
+  };
+  return { value: definition, name, warnings };
+}
+
+export function loadAgent(
+  path: string,
+  options?: ResourceLoadOptions,
+): Promise<ResourceLoadResult<AgentDefinition>> {
+  return discoverFileResources({ kind: "agent", path, plural: false, options, parse: parseAgent });
+}
+
+export function loadAgents(
+  path: string,
+  options?: ResourceLoadOptions,
+): Promise<ResourceLoadResult<AgentDefinition>> {
+  return discoverFileResources({ kind: "agent", path, plural: true, options, parse: parseAgent });
 }

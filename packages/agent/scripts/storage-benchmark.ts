@@ -133,6 +133,7 @@ function buildConfigFixture(onToolExecute: () => void): {
 
   const benchmarkTool: Tool = {
     name: "inspect_artifact",
+    version: "1",
     description: "Inspect a build artifact, diff, log stream, or JSON report from the workspace. ".repeat(12),
     parameters: JSON.parse(JSON.stringify(Type.Object({
       target: Type.String({ description: "Workspace-relative path or artifact identifier to inspect. ".repeat(6) }),
@@ -157,6 +158,7 @@ function buildConfigFixture(onToolExecute: () => void): {
 
   const extraTools: Tool[] = [1, 2, 3, 4].map((n) => ({
     name: `workspace_helper_${n}`,
+    version: "1",
     description: `Auxiliary schema-heavy diagnostic tool #${n} representing realistic agent toolsets. `.repeat(12),
     parameters: JSON.parse(JSON.stringify(Type.Object({
       query: Type.String({ description: `Diagnostic query expression for helper ${n}. `.repeat(6) }),
@@ -267,7 +269,11 @@ async function runBenchmark(label: string): Promise<BenchmarkResult> {
   };
 
   const startMs = performance.now();
-  const runtime = await AgentRuntime.init({ store });
+  const runtime = await AgentRuntime.init({
+    store,
+    resolveModelStream: ({ model }) => ({ kind: "available", model, stream }),
+    resources: () => ["bench.source"],
+  });
   try {
     await runtime.load({
       kind: "tool",
@@ -287,21 +293,15 @@ async function runBenchmark(label: string): Promise<BenchmarkResult> {
     });
 
     const agentId = await runtime.createAgent({
-      identity: "bench-agent-v1",
       model: { provider: "bench", id: "bench-model" },
-      name: "bench-agent",
-      description: "Deterministic storage benchmark agent.",
-      prompt,
-      tools: tools.map((t) => t.name),
-      skills: ["bench-analysis"],
-      resourceView: {
-        agents: [],
-        tools: ["bench.source"],
-        skills: ["bench.source"],
-        phases: [],
+      definition: {
+        name: "bench-agent",
+        description: "Deterministic storage benchmark agent.",
+        prompt,
+        tools: tools.map((t) => t.name),
+        skills: ["bench-analysis"],
       },
-      stream,
-    } as Parameters<AgentRuntime["createAgent"]>[0]);
+    });
 
     for (let t = 0; t < TURNS; t++) {
       turnIndex = t;

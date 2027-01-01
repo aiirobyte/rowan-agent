@@ -8,11 +8,13 @@ import {
   AgentRuntime,
   InMemoryStore,
   SqliteStore,
-  type AgentConfiguration,
+  type AgentConfig,
   type PortableWorkingSet,
   type WorkingSetAnchor,
 } from "../../src/runtime/index";
 import type { ContextCompactionRecord, MessageId, Outcome } from "../../src/runtime/contracts";
+import { canonicalAgentConfigDigest, resolveConfigurationSnapshot, sha256Hex } from "../../src/runtime/configuration-snapshot";
+import { ResourceRegistry } from "../../src/runtime/resource-registry";
 
 function makeTempDb(prefix: string): { dir: string; dbPath: string; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -46,44 +48,47 @@ function makeSimpleStream(replyText: string): StreamFn {
   };
 }
 
-function makeConfig(identity: string, overrides: Partial<AgentConfiguration> = {}): AgentConfiguration {
+function makeConfig(prompt = "You are a concise test assistant.", overrides: Partial<AgentConfig> = {}): AgentConfig {
   return {
-    identity,
     model: { provider: "mock", id: "mock-model" },
-    name: "test-agent",
-    description: "Compact and working-set test agent.",
-    prompt: "You are a concise test assistant.",
-    resourceView: { agents: [], tools: [], skills: [], phases: [] },
+    definition: {
+      name: "test-agent",
+      description: "Compact and working-set test agent.",
+      prompt,
+    },
     ...overrides,
-  } as AgentConfiguration;
+  };
 }
 
 test("SQL-native batched compact prunes 5,000+ consumed events, orphan snapshots, and orphan blobs safely and vacuums disk", async () => {
   const { dbPath, cleanup } = makeTempDb("rowan-s3-compact-");
   const store = new SqliteStore(dbPath);
+  const registry = new ResourceRegistry();
   try {
     const owner = await store.openOwner({ ownerId: "compact-owner", leaseMs: 60_000 });
     const agent = await owner.createAgentWithConfiguration({
       idempotencyKey: "compact-agent",
-      configuration: makeConfig("cfg-v1"),
-      configOperationId: "cfg-op-1",
+      configuration: makeConfig("Prompt revision 1"),
     });
 
-    // Create multiple config revisions so earlier snapshots become orphans.
+    // Create 4 unreferenced snapshots (e.g., from invalidated/superseded runs) directly via pre-pinned runs that we cancel/prune.
     for (let v = 2; v <= 5; v++) {
-      const res = await store.defaultConfigProvider().put({
+      const cfg = makeConfig(`Prompt revision ${v} `.repeat(200));
+      await owner.updateAgentConfig({ agentId: agent.id, configuration: cfg, idempotencyKey: `upd-cfg-${v}` });
+      const { snapshot } = resolveConfigurationSnapshot(registry, cfg);
+      const r = await owner.createRun({
         agentId: agent.id,
-        config: makeConfig(`cfg-v${v}`, { prompt: `Prompt revision ${v} `.repeat(200) }),
-        operationId: `cfg-op-${v}`,
-        signal: new AbortController().signal,
+        input: `ephemeral-${v}`,
+        idempotencyKey: `orphan-run-${v}`,
+        turn: {
+          snapshot,
+          turnContexts: [],
+          expectedConfigDigest: canonicalAgentConfigDigest(cfg),
+          expectedHistoryHead: null,
+          expectedSourceRevisions: { agent: [], tool: [], skill: [], phase: [] },
+        },
       });
-      if (res.kind !== "stored") throw new Error("expected stored config");
-      await owner.updateAgentConfigToken({
-        agentId: agent.id,
-        token: res.token as never,
-        configIdentity: `cfg-v${v}`,
-        idempotencyKey: `upd-cfg-${v}`,
-      });
+      await owner.cancelRun({ runId: r.id, expectedRevision: r.revision, reason: "superseded" });
     }
 
     // Create a completed run with a large payload (> 2 KiB blob) so events/blobs accumulate.
@@ -136,9 +141,9 @@ test("SQL-native batched compact prunes 5,000+ consumed events, orphan snapshots
         // Also insert an unreferenced orphan blob (large enough to affect SQLite pages).
         const orphanBytes = new Uint8Array(256 * 1024).fill(0x5a);
         insertBlob.run("orphan_hash_1", orphanBytes.byteLength, orphanBytes, oldTs);
-        // Backdate completed run and existing snapshots so retention cutoff matches.
-        rawDb.run("UPDATE runs SET updated_at = ? WHERE id = ?", [oldTs, completedRun.id]);
-        rawDb.run("UPDATE runs SET payload_json = json_set(payload_json, '$.updatedAt', ?) WHERE id = ?", [oldTs, completedRun.id]);
+        // Backdate completed/cancelled runs and existing snapshots so retention cutoff matches.
+        rawDb.run("UPDATE runs SET updated_at = ?", [oldTs]);
+        rawDb.run("UPDATE runs SET payload_json = json_set(payload_json, '$.updatedAt', ?)", [oldTs]);
         rawDb.run("UPDATE config_snapshots SET created_at = ?", [oldTs]);
         rawDb.run("UPDATE run_events SET created_at = ?", [oldTs]);
       })();
@@ -238,13 +243,19 @@ test("SQL-native listAgents and listRuns keyset pagination matches InMemoryStore
   const mem = new InMemoryStore();
   const { dbPath, cleanup } = makeTempDb("rowan-s3-page-");
   const sqlite = new SqliteStore(dbPath);
-  const memRuntime = await AgentRuntime.init({ store: mem });
-  const sqliteRuntime = await AgentRuntime.init({ store: sqlite });
+  const memRuntime = await AgentRuntime.init({
+    store: mem,
+    resolveModelStream: ({ model }) => ({ kind: "available", model, stream: makeSimpleStream("ok") }),
+  });
+  const sqliteRuntime = await AgentRuntime.init({
+    store: sqlite,
+    resolveModelStream: ({ model }) => ({ kind: "available", model, stream: makeSimpleStream("ok") }),
+  });
   try {
     const memAgentIds: string[] = [];
     const sqliteAgentIds: string[] = [];
     for (let i = 0; i < 5; i++) {
-      const cfg = makeConfig(`page-cfg-${i}`, { stream: makeSimpleStream(`ok-${i}`) });
+      const cfg = makeConfig(`page-cfg-${i}`);
       const mId = await memRuntime.createAgent(cfg, { idempotencyKey: `a-${i}` });
       const sId = await sqliteRuntime.createAgent(cfg, { idempotencyKey: `a-${i}` });
       memAgentIds.push(mId);
@@ -299,19 +310,23 @@ test("exportWorkingSet and hydrateWorkingSet transfer post-compaction state acro
   const storeA = new SqliteStore(dirA.dbPath);
   const storeB = new SqliteStore(dirB.dbPath);
 
-  const runtimeA = await AgentRuntime.init({ store: storeA });
-  const runtimeB = await AgentRuntime.init({ store: storeB });
+  const runtimeA = await AgentRuntime.init({
+    store: storeA,
+    resolveModelStream: ({ model }) => ({ kind: "available", model, stream: makeSimpleStream("reply from pod A") }),
+  });
+  const runtimeB = await AgentRuntime.init({
+    store: storeB,
+    resolveModelStream: ({ model }) => ({ kind: "available", model, stream: makeSimpleStream("reply from pod B") }),
+  });
   try {
-    const configA = makeConfig("portable-cfg-v1", {
-      cwd: "/machine-a/workspace",
-      stream: makeSimpleStream("reply from pod A"),
-    });
+    const configA = makeConfig("You are a concise test assistant.");
     const agentA = await runtimeA.createAgent(configA, { idempotencyKey: "agent-a" });
 
     // Run 3 turns; the first 2 are compacted into a summary.
     for (let t = 0; t < 3; t++) {
       const run = await runtimeA.run(agentA, `turn-${t} ${"BIG_ANCIENT_DETAIL_".repeat(t < 2 ? 400 : 1)}`, {
         idempotencyKey: `pod-a-turn-${t}`,
+        cwd: "/machine-a/workspace",
       });
       const boundary = await run.wait();
       expect(boundary.type).toBe("completed");
@@ -373,22 +388,17 @@ test("exportWorkingSet and hydrateWorkingSet transfer post-compaction state acro
       details: { argument: "expectedAnchor" },
     });
 
-    // Hydrate into Pod B with Pod B's local cwd and verify next turn runs seamlessly.
+    // Hydrate into Pod B and verify next turn runs seamlessly with Pod B's local cwd.
     const agentB = await runtimeB.hydrateWorkingSet(ws, {
       idempotencyKey: "hydrate-pod-b",
-      cwd: "/machine-b/workspace",
       expectedAnchor: anchor,
       expectedConfigDigest: ws.configDigest,
     });
 
-    // Attach a stream callback on Pod B to execute turn 3.
-    await runtimeB.updateAgentConfig(
-      agentB,
-      { ...ws.configuration, cwd: "/machine-b/workspace", stream: makeSimpleStream("reply from pod B") },
-      { idempotencyKey: "attach-pod-b-stream" },
-    );
-
-    const runB = await runtimeB.run(agentB, "turn-3 continuing on pod B", { idempotencyKey: "pod-b-turn-3" });
+    const runB = await runtimeB.run(agentB, "turn-3 continuing on pod B", {
+      idempotencyKey: "pod-b-turn-3",
+      cwd: "/machine-b/workspace",
+    });
     const boundaryB = await runB.wait();
     if (boundaryB.type !== "completed") throw new Error(`runB failed: ${JSON.stringify(boundaryB)}`);
     expect(boundaryB.type).toBe("completed");
@@ -414,7 +424,6 @@ test("exportWorkingSet and hydrateWorkingSet transfer post-compaction state acro
       summary: "Different compaction summary.",
     };
     const wsDiffConfigDigest = ws.configDigest;
-    const { sha256Hex } = await import("../../src/runtime/configuration-snapshot");
     const { canonicalJson } = await import("../../src/runtime/json");
     const diffWs: PortableWorkingSet = {
       ...ws,
@@ -422,8 +431,10 @@ test("exportWorkingSet and hydrateWorkingSet transfer post-compaction state acro
       workingSetDigest: sha256Hex(canonicalJson({
         version: ws.version,
         agentId: ws.agentId,
-        configDigest: wsDiffConfigDigest,
+        scope: ws.scope,
         configuration: ws.configuration,
+        configDigest: wsDiffConfigDigest,
+        snapshots: ws.snapshots,
         compaction: diffCompaction,
         activeMessages: ws.activeMessages,
         anchor: ws.anchor,
@@ -432,7 +443,6 @@ test("exportWorkingSet and hydrateWorkingSet transfer post-compaction state acro
     await expect(
       runtimeB.hydrateWorkingSet(diffWs, {
         idempotencyKey: "hydrate-pod-b",
-        cwd: "/machine-b/workspace",
         expectedAnchor: anchor,
         expectedConfigDigest: ws.configDigest,
       }),

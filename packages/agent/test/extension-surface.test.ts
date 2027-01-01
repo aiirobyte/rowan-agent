@@ -6,7 +6,7 @@ import { models } from "../src/index";
 import type {
   ExtensionAPI,
   ExtensionFactory,
-  Phase,
+  Tool,
 } from "../src/index";
 import {
   AgentRuntime,
@@ -14,8 +14,16 @@ import {
   InMemoryStore,
   loadExtensions,
   loadPhase,
+  requireSingleResource,
+  type ExtensionActivationResult,
 } from "../src/runtime";
-import { createAgentWith, testDefinition } from "./fixtures/configuration";
+import {
+  createAgentWith,
+  initTestRuntime,
+  TEST_SOURCE,
+  testDefinition,
+  type TestPhase as Phase,
+} from "./fixtures/configuration";
 import { stopResponse } from "./runtime/route-test-utils";
 import type { StreamFn } from "@mori-ai/models";
 import { loadExtensionFromFactory } from "../src/extensions/loader";
@@ -34,7 +42,7 @@ test("ExtensionAPI shape: removed members are gone and new members exist", async
     capturedApi = api;
   }, process.cwd(), "<test:shape>");
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (reg) => {
@@ -101,7 +109,7 @@ test("api.models.registerProvider works dynamically", async () => {
     capturedApi = api;
   }, process.cwd(), "<test:models-prov>");
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (reg) => {
@@ -158,7 +166,7 @@ test("api.agents.* reach the runtime and consume is durable, checkpointed, and s
     yield { type: "done", response: stopResponse("hello") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (reg) => {
@@ -248,77 +256,79 @@ test("Extension Phase: activated once per Scope, hooks fire across Runs, execute
   let disposerCalled = false;
   let executedPhaseRuns = 0;
 
-  const root = await mkdtemp(join(tmpdir(), "rowan-extension-phase-"));
-  const phaseDir = join(root, "ext-phase");
-  await mkdir(phaseDir, { recursive: true });
-
-  await writeFile(join(phaseDir, "PHASE.md"), `---
-name: ext-phase
-description: An extension phase.
----
-Phase body prompt.
-`);
-
-  // Write index.ts that exports a default ExtensionFactory
-  await writeFile(join(phaseDir, "index.ts"), `
-export default function(api) {
-  return () => {};
-}
-`);
-
-  const phase = await loadPhase(phaseDir);
-  expect(phase.extensionFactory).toBeDefined();
-
-  // Override the extension factory in memory for inspection
-  phase.extensionFactory = async (api) => {
-    activations += 1;
-    api.hooks.on("run_start", () => {
-      hooksFired += 1;
-    });
-    api.phases.execute(async (context, execution) => {
-      executedPhaseRuns += 1;
-      const modelOut = await execution.runInternalModelLoop(context, {
-        prompt: "compute step",
+  const phase: Phase = {
+    name: "ext-phase",
+    description: "An extension phase.",
+    filePath: "<test:ext-phase>",
+    baseDir: "<test:ext-phase>",
+    content: "Phase body prompt.",
+    extensionFactory: async (api) => {
+      activations += 1;
+      api.hooks.on("before_tool_call", () => {
+        hooksFired += 1;
       });
-      return {
-        message: "phase executed successfully: " + (modelOut.text ?? "ok"),
-        route: "stop",
+      api.phases.execute(async (context, execution) => {
+        executedPhaseRuns += 1;
+        const modelOut = await execution.runInternalModelLoop(context, {
+          prompt: "compute step",
+        });
+        return {
+          message: "phase executed successfully: " + (modelOut.text ?? "ok"),
+          route: "stop",
+        };
+      });
+      return () => {
+        disposerCalled = true;
       };
-    });
-    return () => {
-      disposerCalled = true;
-    };
+    },
   };
 
-  const stream: StreamFn = async function* (req) {
+  const echoTool: Tool = {
+    name: "echo_tool",
+    description: "Echo a value.",
+    version: "1",
+    parameters: {
+      type: "object",
+      properties: { value: { type: "string" } },
+      required: ["value"],
+    },
+    async execute(args) {
+      const value = String((args as { value?: unknown }).value ?? "");
+      return { content: [{ type: "text", text: `echo:${value}` }], details: {} };
+    },
+  };
+
+  let streamCalls = 0;
+  const stream: StreamFn = async function* () {
+    streamCalls += 1;
+    if (streamCalls % 2 === 1) {
+      const id = `call-echo-${streamCalls}`;
+      const args = JSON.stringify({ value: "hook" });
+      const partial = {
+        role: "assistant" as const,
+        contentBlocks: [{ type: "tool_call" as const, id, name: "echo_tool", args }],
+      };
+      yield { type: "tool_call_start", id, name: "echo_tool", partial };
+      yield { type: "tool_call_delta", id, arguments: args, partial };
+      yield { type: "tool_call_end", id, name: "echo_tool", arguments: args, partial };
+      yield { type: "done" };
+      return;
+    }
     yield { type: "text_delta", text: "loop-done", partial: { role: "assistant", contentBlocks: [{ type: "text", text: "loop-done" }] } };
     yield { type: "done", response: stopResponse("loop-done") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
   });
 
   try {
-    // Load the phase into runtime
-    await runtime.load({
-      kind: "phase",
-      sourceId: "ext-phase-source",
-      values: [phase],
-    });
-
-    // Finding 2: Shared phase object is NOT mutated!
-    expect(phase.run).toBeUndefined();
-
-    // Activated once upon registration
-    expect(activations).toBe(1);
-
-    // Create an agent using this phase as entry
     const agentId = await createAgentWith(runtime, {
       identity: "agent-ext-phase",
       stream,
       phases: [phase],
+      tools: [echoTool],
       definition: {
         phases: {
           entry: "ext-phase",
@@ -327,6 +337,10 @@ export default function(api) {
       },
       options: { idempotencyKey: "agent-ext-phase-idempotent" },
     });
+
+    // Declaration stays pure; behaviour activates lazily on first resolve.
+    expect(phase.run).toBeUndefined();
+    expect(activations).toBe(0);
 
     // Run 1
     const run1 = await runtime.run(agentId, "turn 1", { idempotencyKey: "run-ext-phase-1" });
@@ -345,15 +359,14 @@ export default function(api) {
     expect(hooksFired).toBe(2); // Hook fired across both runs!
 
     // Unload phase -> disposer runs
-    await runtime.unload({ kind: "phase", sourceId: "ext-phase-source" });
+    await runtime.unload({ kind: "phase", sourceId: TEST_SOURCE });
     expect(disposerCalled).toBe(true);
   } finally {
     await runtime.close();
-    await rm(root, { recursive: true, force: true });
   }
 });
 
-test("Phase exporting both run and default throws on loadPhase", async () => {
+test("Phase loader keeps a declaration whose module exports both run and default", async () => {
   const root = await mkdtemp(join(tmpdir(), "rowan-both-exports-"));
   const phaseDir = join(root, "invalid-both");
   await mkdir(phaseDir, { recursive: true });
@@ -371,7 +384,90 @@ export async function run(context, execution) {}
 `);
 
   try {
-    await expect(loadPhase(phaseDir)).rejects.toThrow("cannot export both run and default");
+    const result = await loadPhase(phaseDir);
+    expect(result.skipped).toEqual([]);
+    const phase = requireSingleResource(result);
+    expect(phase.name).toBe("invalid-both");
+    expect("run" in phase).toBe(false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Extension file Phase registration forwards child diagnostics to activation", async () => {
+  const root = await mkdtemp(join(tmpdir(), "rowan-ext-phase-diag-"));
+  try {
+    const phaseDir = join(root, "ext-phase");
+    await mkdir(join(phaseDir, "skills", "broken"), { recursive: true });
+    await writeFile(join(phaseDir, "PHASE.md"), `---
+name: ext-phase
+description: Extension phase.
+---
+Phase body.
+`);
+    await writeFile(
+      join(phaseDir, "skills", "broken", "SKILL.md"),
+      "---\nname: broken\n---\nMissing description.\n",
+    );
+    const ext = loadExtensionFromFactory(async (api) => {
+      await api.phases.register(phaseDir);
+    }, root, "<test:phase-diagnostics>");
+
+    let activation: ExtensionActivationResult | undefined;
+    const runtime = await initTestRuntime({
+      store: new InMemoryStore(),
+      concurrency: 1,
+      bootstrap: async (reg) => {
+        activation = await reg.loadExtensions([ext]);
+      },
+    });
+    try {
+      expect(activation?.errors).toEqual([]);
+      expect(activation?.skipped).toContainEqual(expect.objectContaining({
+        kind: "invalid",
+        code: "invalid_metadata",
+        resourceKind: "skill",
+        sourceId: "rowan.extensions",
+        path: "skills/broken/SKILL.md",
+      }));
+    } finally {
+      await runtime.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Extension file Phase registration reports diagnostics when the parent is invalid", async () => {
+  const root = await mkdtemp(join(tmpdir(), "rowan-ext-phase-invalid-"));
+  try {
+    const phaseDir = join(root, "broken-phase");
+    await mkdir(phaseDir, { recursive: true });
+    await writeFile(join(phaseDir, "PHASE.md"), "---\nname: Bad Name\ndescription: Invalid name.\n---\nBody.\n");
+    const ext = loadExtensionFromFactory(async (api) => {
+      await api.phases.register(phaseDir);
+    }, root, "<test:phase-invalid>");
+
+    let activation: ExtensionActivationResult | undefined;
+    const runtime = await initTestRuntime({
+      store: new InMemoryStore(),
+      concurrency: 1,
+      bootstrap: async (reg) => {
+        activation = await reg.loadExtensions([ext]);
+      },
+    });
+    try {
+      expect(activation?.errors).toHaveLength(1);
+      expect(activation?.skipped).toContainEqual(expect.objectContaining({
+        kind: "invalid",
+        code: "invalid_resource_name",
+        resourceKind: "phase",
+        sourceId: "rowan.extensions",
+        path: "PHASE.md",
+      }));
+    } finally {
+      await runtime.close();
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -398,15 +494,12 @@ test("Extension Phase with no execute handler runs as model Phase", async () => 
     yield { type: "done", response: stopResponse("model answered") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
   });
 
   try {
-    await runtime.load({ kind: "phase", sourceId: "fallback-source", values: [phase] });
-    expect(activations).toBe(1);
-
     const agentId = await createAgentWith(runtime, {
       identity: "agent-fallback",
       stream,
@@ -414,11 +507,13 @@ test("Extension Phase with no execute handler runs as model Phase", async () => 
       definition: { phases: { entry: "model-fallback-phase", select: ["model-fallback-phase"] } },
       options: { idempotencyKey: "agent-fallback-key" },
     });
+    expect(activations).toBe(0);
 
     const run = await runtime.run(agentId, "hello", { idempotencyKey: "run-fallback-key" });
     const b = await run.wait();
     expect(b.type).toBe("completed");
     expect(modelCalled).toBe(true);
+    expect(activations).toBe(1);
   } finally {
     await runtime.close();
   }
@@ -434,12 +529,25 @@ test("an Extension Phase asks the host for namespaces as a phase", async () => {
     content: "Please respond.",
     extensionFactory: async () => {},
   };
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     host: new InMemoryExtensionHost({ extendApi: (id, kind) => { asked.push(`${kind}:${id}`); return undefined; } }),
   });
   try {
-    await runtime.load({ kind: "phase", sourceId: "kind-source", values: [phase] });
+    const agentId = await createAgentWith(runtime, {
+      identity: "agent-kind",
+      stream: async function* () {
+        yield { type: "text_delta", text: "ok", partial: { role: "assistant", contentBlocks: [{ type: "text", text: "ok" }] } };
+        yield { type: "done", response: stopResponse("ok") };
+      },
+      phases: [phase],
+      definition: { phases: { entry: "kind-phase", select: ["kind-phase"] } },
+      options: { idempotencyKey: "agent-kind-key" },
+    });
+    expect(asked).toEqual([]);
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "run-kind-key" });
+    const b = await run.wait();
+    expect(b.type).toBe("completed");
     expect(asked).toEqual(["phase:kind-phase"]);
   } finally {
     await runtime.close();
@@ -460,14 +568,12 @@ test("Simple run Phase still works", async () => {
     },
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
   });
 
   try {
-    await runtime.load({ kind: "phase", sourceId: "simple-source", values: [phase] });
-
     const agentId = await createAgentWith(runtime, {
       identity: "agent-simple",
       stream: async function* () { yield { type: "done" }; },
@@ -509,7 +615,7 @@ Phase body.
     },
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (reg) => {
@@ -527,23 +633,25 @@ Phase body.
   }
 });
 
-test("Extension Phase registered in a non-Global Scope resolves handler when Run has that Scope", async () => {
+test("Extension Phase registered in a non-Global Scope pins its handler and isolates activation per canonical Scope", async () => {
   const wsScope = [{ kind: "workspace", id: "ws-alpha" }];
   const otherWsScope = [{ kind: "workspace", id: "ws-beta" }];
 
   let scopedPhaseRan = false;
-  const scopedPhase: Phase = {
+  let factoryActivations = 0;
+  const scopedPhase = {
     name: "scoped-ext-phase",
     description: "Scoped extension phase",
     filePath: "<test:scoped>",
     baseDir: "<test:scoped>",
     content: "Scoped prompt.",
-    extensionFactory: async (api) => {
-      api.phases.execute(async (ctx, exec) => {
-        scopedPhaseRan = true;
-        return { message: "scoped phase executed", route: "stop" };
-      });
-    },
+  };
+  const scopedFactory: ExtensionFactory = async (api) => {
+    factoryActivations += 1;
+    api.phases.execute(async () => {
+      scopedPhaseRan = true;
+      return { message: "scoped phase executed", route: "stop" };
+    });
   };
 
   let modelCalled = false;
@@ -556,10 +664,16 @@ test("Extension Phase registered in a non-Global Scope resolves handler when Run
   const runtime = await AgentRuntime.init({
     store: new InMemoryStore(),
     concurrency: 1,
+    defaultModel: { provider: "mock", id: "mock" },
+    resolveModelStream: ({ model }) => ({ kind: "available", model, stream }),
+    resources: () => ["test-agents", "rowan.extensions", "rowan.extensions:workspace:ws-alpha"],
     bootstrap: async (reg) => {
       await reg.loadExtensions([
         extension("scoped-phase-ext", async (api) => {
-          await api.phases.register(scopedPhase, wsScope);
+          await api.phases.register({
+            definition: scopedPhase,
+            behavior: { kind: "factory", id: "scoped-ext-phase", version: "1", factory: scopedFactory },
+          }, wsScope);
         }),
       ]);
     },
@@ -571,9 +685,9 @@ test("Extension Phase registered in a non-Global Scope resolves handler when Run
 
   try {
     // Shared phase object not mutated
-    expect(scopedPhase.run).toBeUndefined();
+    expect("run" in scopedPhase).toBe(false);
 
-    // Create agent with resourceView pointing to the scoped extension source
+    // Create agent with definition selecting the scoped extension phase
     const def = testDefinition({
       phases: {
         entry: "scoped-ext-phase",
@@ -583,16 +697,8 @@ test("Extension Phase registered in a non-Global Scope resolves handler when Run
     await runtime.load({ kind: "agent", sourceId: "test-agents", values: [def] });
 
     const agentId = await runtime.createAgent({
-      identity: "agent-scoped",
-      definition: { name: def.name },
-      resourceView: {
-        agents: ["test-agents"],
-        tools: ["rowan.extensions"],
-        skills: ["rowan.extensions"],
-        phases: ["rowan.extensions:workspace:ws-alpha"],
-      },
+      definition: def.name,
       model: { provider: "mock", id: "mock" },
-      stream,
     }, { idempotencyKey: "agent-scoped-key" });
 
     // Run with wsScope -> finds scoped handler and executes it
@@ -604,19 +710,25 @@ test("Extension Phase registered in a non-Global Scope resolves handler when Run
     expect(b1.type).toBe("completed");
     expect(scopedPhaseRan).toBe(true);
     expect(modelCalled).toBe(false);
+    expect(factoryActivations).toBe(1);
 
     // Reset flag
     scopedPhaseRan = false;
 
-    // Run with otherWsScope -> does NOT find ws-alpha handler, falls back to model phase
-    const run2 = await runtime.run(agentId, "hello again", {
+    // A second conversation running in a different canonical Scope activates a separate binding instance.
+    const agentId2 = await runtime.createAgent({
+      definition: def.name,
+      model: { provider: "mock", id: "mock" },
+    }, { idempotencyKey: "agent-scoped-key-2" });
+    const run2 = await runtime.run(agentId2, "hello again", {
       scope: otherWsScope,
       idempotencyKey: "run-scoped-2",
     });
     const b2 = await run2.wait();
     expect(b2.type).toBe("completed");
-    expect(scopedPhaseRan).toBe(false);
-    expect(modelCalled).toBe(true);
+    expect(scopedPhaseRan).toBe(true);
+    expect(modelCalled).toBe(false);
+    expect(factoryActivations).toBe(2);
   } finally {
     await runtime.close();
   }

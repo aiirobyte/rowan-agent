@@ -4,7 +4,7 @@ import {
   RuntimeExtensionLifetime,
 } from "../../src/runtime/extension-lifetime";
 import { ResourceRegistry } from "../../src/runtime/resource-registry";
-import { scopeToKey } from "../../src/extensions/host";
+import { extensionSourceId } from "../../src/extensions";
 import type { LoadedExtension, ScopeRef } from "../../src/extensions";
 
 const extension = (
@@ -23,6 +23,7 @@ test("R1: api.<kind>.register with and without scope commits to per-Scope source
     await api.tools.register({
       name: "global_tool",
       description: "Global Tool",
+      version: "1",
       parameters: { type: "object" },
       execute: async () => ({ content: [] }),
     });
@@ -32,6 +33,7 @@ test("R1: api.<kind>.register with and without scope commits to per-Scope source
       {
         name: "team_tool",
         description: "Team Tool",
+        version: "1",
         parameters: { type: "object" },
         execute: async () => ({ content: [] }),
       },
@@ -43,6 +45,7 @@ test("R1: api.<kind>.register with and without scope commits to per-Scope source
       {
         name: "project_tool",
         description: "Project Tool",
+        version: "1",
         parameters: { type: "object" },
         execute: async () => ({ content: [] }),
       },
@@ -79,8 +82,8 @@ test("R1: api.<kind>.register with and without scope commits to per-Scope source
   try {
     await registry.loadExtensions([ext]);
 
-    const teamSourceId = `rowan.extensions:${scopeToKey(teamScope)}`;
-    const projectSourceId = `rowan.extensions:${scopeToKey(projectScope)}`;
+    const teamSourceId = extensionSourceId(teamScope);
+    const projectSourceId = extensionSourceId(projectScope);
 
     expect(teamSourceId).toBe("rowan.extensions:team:alpha");
     expect(projectSourceId).toBe("rowan.extensions:team:alpha/project:beta");
@@ -92,7 +95,7 @@ test("R1: api.<kind>.register with and without scope commits to per-Scope source
       skills: ["rowan.extensions"],
       phases: [],
     });
-    expect(globalView.tools.map((t) => t.name)).toEqual(["global_tool"]);
+    expect(globalView.tools.map((t) => t.definition.name)).toEqual(["global_tool"]);
     expect(globalView.skills.map((s) => s.name)).toEqual(["global-skill"]);
 
     // Team view resolves team resources
@@ -102,7 +105,7 @@ test("R1: api.<kind>.register with and without scope commits to per-Scope source
       skills: [teamSourceId],
       phases: [],
     });
-    expect(teamView.tools.map((t) => t.name)).toEqual(["team_tool"]);
+    expect(teamView.tools.map((t) => t.definition.name)).toEqual(["team_tool"]);
     expect(teamView.skills.map((s) => s.name)).toEqual(["team-skill"]);
 
     // Project view resolves project resources
@@ -112,7 +115,7 @@ test("R1: api.<kind>.register with and without scope commits to per-Scope source
       skills: [],
       phases: [],
     });
-    expect(projectView.tools.map((t) => t.name)).toEqual(["project_tool"]);
+    expect(projectView.tools.map((t) => t.definition.name)).toEqual(["project_tool"]);
 
     // Unregister scoped tool removes it from that specific source
     await capturedApi.tools.unregister("team_tool", teamScope);
@@ -130,7 +133,7 @@ test("R1: api.<kind>.register with and without scope commits to per-Scope source
       skills: [],
       phases: [],
     });
-    expect(stillGlobalView.tools.map((t) => t.name)).toEqual(["global_tool"]);
+    expect(stillGlobalView.tools.map((t) => t.definition.name)).toEqual(["global_tool"]);
   } finally {
     await lifetime.close();
   }
@@ -141,6 +144,7 @@ test("R2: rowan.extensions is NOT implicitly added to views; only rowan.core is 
     await api.tools.register({
       name: "ext_tool",
       description: "Ext Tool",
+      version: "1",
       parameters: { type: "object" },
       execute: async () => ({ content: [] }),
     });
@@ -161,8 +165,8 @@ test("R2: rowan.extensions is NOT implicitly added to views; only rowan.core is 
       phases: [],
     });
 
-    expect(emptyToolsView.tools.map((t) => t.name)).toContain("route");
-    expect(emptyToolsView.tools.some((t) => t.name === "ext_tool")).toBe(false);
+    expect(emptyToolsView.tools.map((t) => t.definition.name)).toContain("route");
+    expect(emptyToolsView.tools.some((t) => t.definition.name === "ext_tool")).toBe(false);
 
     // Explicitly naming rowan.extensions resolves ext_tool
     const explicitView = registry.resolveView({
@@ -171,7 +175,7 @@ test("R2: rowan.extensions is NOT implicitly added to views; only rowan.core is 
       skills: [],
       phases: [],
     });
-    expect(explicitView.tools.some((t) => t.name === "ext_tool")).toBe(true);
+    expect(explicitView.tools.some((t) => t.definition.name === "ext_tool")).toBe(true);
   } finally {
     await lifetime.close();
   }

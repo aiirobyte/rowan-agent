@@ -23,6 +23,9 @@ test("runtime public value exports snapshot", () => {
   expect(typeof runtimeExports.createCoreTools).toBe("function");
   expect(typeof runtimeExports.loadSkills).toBe("function");
   expect(typeof runtimeExports.loadPhases).toBe("function");
+  expect(typeof runtimeExports.loadAgent).toBe("function");
+  expect(typeof runtimeExports.loadAgents).toBe("function");
+  expect(typeof runtimeExports.requireSingleResource).toBe("function");
   expect(typeof runtimeExports.loadExtensions).toBe("function");
   expect(typeof runtimeExports.parseFrontmatter).toBe("function");
 });

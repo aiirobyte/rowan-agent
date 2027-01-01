@@ -59,7 +59,7 @@ export type {
 } from "./hooks";
 
 // Host
-export { InMemoryExtensionHost, scopeToKey } from "./host";
+export { InMemoryExtensionHost, scopeKey } from "./host";
 
 // Runner
 export { ExtensionRunner, createExtensionRunner, extensionSourceId } from "./runner";
@@ -81,7 +81,7 @@ export type {
   HostApiKind,
   ExtensionStateStore,
   PhaseRegistration,
-  PhaseRun,
+  PhaseBehaviorRegistration,
   PhaseDefinition,
   RegisteredPhase,
   SkillRegistration,

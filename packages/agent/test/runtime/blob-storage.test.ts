@@ -146,8 +146,9 @@ describe("SqliteStore blob deduplication, ref-counting, and rollback safety", ()
       const now = "2026-01-01T00:00:00.000Z";
 
       repo.withWrite(() => {
-        repo.upsertAgent({ id: agentAId, metadata: { name: "a" }, createdAt: now, updatedAt: now }, 1);
-        repo.upsertAgent({ id: agentBId, metadata: { name: "b" }, createdAt: now, updatedAt: now }, 1);
+        const cfg = { definition: "test", model: { provider: "test", id: "model" } };
+        repo.upsertAgent({ id: agentAId, currentConfig: cfg, metadata: { name: "a" }, createdAt: now, updatedAt: now }, 1);
+        repo.upsertAgent({ id: agentBId, currentConfig: cfg, metadata: { name: "b" }, createdAt: now, updatedAt: now }, 1);
         repo.upsertRun({ id: runAId, agentId: agentAId, agentSequence: 1, state: "completed", revision: 1, createdAt: now, updatedAt: now }, 1);
         repo.upsertRun({ id: runBId, agentId: agentBId, agentSequence: 1, state: "completed", revision: 1, createdAt: now, updatedAt: now }, 1);
         repo.upsertMessage({
@@ -232,7 +233,7 @@ describe("SqliteStore blob deduplication, ref-counting, and rollback safety", ()
       const agentId = "agt_rb" as any;
       const now = "2026-01-01T00:00:00.000Z";
       repo.withWrite(() => {
-        repo.upsertAgent({ id: agentId, metadata: { name: "rb" }, createdAt: now, updatedAt: now }, 1);
+        repo.upsertAgent({ id: agentId, currentConfig: { definition: "test", model: { provider: "test", id: "model" } }, metadata: { name: "rb" }, createdAt: now, updatedAt: now }, 1);
       });
       const largePayload = "rollback-payload-".repeat(500);
 

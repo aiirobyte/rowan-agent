@@ -7,13 +7,14 @@ import type { PhaseContext } from "../../src/harness/phases/types";
 import type { InternalModelLoopOptions, ModelInvokeOutput, PhaseExecution } from "../../src/loop/execution";
 import { runInternalModelLoop } from "../../src/harness/phases/core-phases";
 import { AgentRuntime, InMemoryStore } from "../../src/runtime/index";
-import { createPhaseAgent } from "../fixtures/configuration";
+import { createPhaseAgent, initTestRuntime } from "../fixtures/configuration";
 import { stopResponse } from "../runtime/route-test-utils";
 
 function createDummyTool(name: string): Tool {
   return {
     name,
     description: `Dummy tool ${name}`,
+    version: "1",
     parameters: {} as Tool["parameters"],
     execute: async () => ({
       ok: true,
@@ -174,7 +175,7 @@ test("compaction keeps the conversation context while marking its provider call 
     yield { type: "text_delta", text, partial: { role: "assistant", contentBlocks: [{ type: "text", text }] } };
     yield { type: "done", response: stopResponse(text) };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createPhaseAgent(runtime, {
       identity: "internal-loop-prefix-agent",

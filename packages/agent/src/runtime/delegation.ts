@@ -1,6 +1,5 @@
 import type { AgentId, JsonObject, RunId } from "../runtime-events";
-import type { AgentRun, AgentRecord, DurableConsumer, DurableRunEvent, OwnedStore, UserInput } from "./contracts";
-import type { ConfigCommandService } from "./config-commands";
+import type { AgentConfig, AgentRun, AgentRecord, DurableConsumer, DurableRunEvent, OwnedStore, UserInput } from "./contracts";
 import type { DelegateOptions, DelegateResult } from "../loop/execution";
 import type { RunInteraction } from "../harness/phases/interactions";
 import { CHILD_REPORTS_CONSUMER_ID, childInteractionInput, childOutcomeInput, isSettledChildRun, toolCallOf } from "./child-reports";
@@ -9,9 +8,13 @@ import { RuntimeError } from "./errors";
 
 export type DelegationHost = Readonly<{
   owned: OwnedStore;
-  commands: ConfigCommandService;
   assertOpen(): void;
   requireAgent(agentId: AgentId): Promise<AgentRecord>;
+  createAgent(config: AgentConfig, options: {
+    idempotencyKey: string;
+    metadata?: JsonObject;
+    parentAgentId?: AgentId;
+  }): Promise<AgentId>;
   start(
     agentId: AgentId,
     input: UserInput,
@@ -43,8 +46,7 @@ export class DelegationCoordinator {
       return { agentId: child.id, runId: (await start(child.id)).id, created: false };
     }
     this.host.assertOpen();
-    const agentId = await this.host.commands.createAgent({
-      config: await options.create(),
+    const agentId = await this.host.createAgent(await options.create(), {
       ...metadata,
       parentAgentId,
       idempotencyKey: `delegate:${parentAgentId}:${options.idempotencyKey}`,

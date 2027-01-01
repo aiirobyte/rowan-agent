@@ -3,8 +3,13 @@ import { Database } from "bun:sqlite";
 import { readFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SqliteStore } from "../../src/runtime/index";
-import type { ConfigToken, ExecutionId, MessageId, OutcomeId, RunId, ToolCallId } from "../../src/runtime-events";
+import { SqliteStore, type AgentConfig } from "../../src/runtime/index";
+import type { ExecutionId, MessageId, OutcomeId, RunId, ToolCallId } from "../../src/runtime-events";
+
+const defaultConfig: AgentConfig = {
+  definition: { prompt: "Test prompt." },
+  model: { provider: "test", id: "model" },
+};
 
 async function tableCatalog(filename: string): Promise<string[]> {
   const database = new Database(filename, { create: true, readwrite: true, strict: true });
@@ -55,7 +60,6 @@ test("SQLite DurableStore initializes the canonical rowan:1 DDL", async () => {
       "agents",
       "blob_refs",
       "blobs",
-      "config_operations",
       "config_snapshots",
       "consumer_checkpoints",
       "context_compactions",
@@ -74,7 +78,6 @@ test("SQLite DurableStore initializes the canonical rowan:1 DDL", async () => {
       "agents_created_idx",
       "blob_refs_agent_idx",
       "blob_refs_hash_idx",
-      "config_operations_agent_idx",
       "config_snapshots_agent_idx",
       "history_seeds_agent_idx",
       "input_requests_run_idx",
@@ -100,11 +103,11 @@ test("SQLite DurableStore initializes the canonical rowan:1 DDL", async () => {
     expect(columns("runtime_owner")).toEqual([
       "singleton", "owner_id", "owner_token", "epoch", "expires_at", "released_epoch",
     ]);
-    expect(columns("config_snapshots")).toEqual([
-      "token", "agent_id", "identity", "digest", "config_json", "created_at",
+    expect(columns("agents")).toEqual([
+      "id", "agent_sequence", "metadata_json", "parent_agent_id", "config_json", "scope_json", "created_at", "activated_at", "updated_at",
     ]);
-    expect(columns("config_operations")).toEqual([
-      "operation_id", "agent_id", "identity", "digest", "token", "created_at",
+    expect(columns("config_snapshots")).toEqual([
+      "token", "agent_id", "digest", "config_json", "created_at",
     ]);
     expect(columns("history_seeds")).toEqual(["agent_id", "sequence", "payload_json"]);
     expect(columns("context_compactions")).toEqual(["agent_id", "payload_json"]);
@@ -112,20 +115,12 @@ test("SQLite DurableStore initializes the canonical rowan:1 DDL", async () => {
 
     expect(() => database.run("INSERT INTO runtime_owner (singleton, epoch) VALUES (2, 0)")).toThrow();
     database.run(
-      `INSERT INTO config_snapshots (token, agent_id, identity, digest, config_json, created_at)
-       VALUES ('tok-1', 'agt-1', 'identity-1', 'digest-1', '{}', '2026-01-01T00:00:00.000Z')`,
+      `INSERT INTO config_snapshots (token, agent_id, digest, config_json, created_at)
+       VALUES ('tok-1', 'agt-1', 'digest-1', '{}', '2026-01-01T00:00:00.000Z')`,
     );
     expect(() => database.run(
-      `INSERT INTO config_snapshots (token, agent_id, identity, digest, config_json, created_at)
-       VALUES ('tok-2', 'agt-1', 'identity-1', 'digest-1', '{}', '2026-01-01T00:00:00.000Z')`,
-    )).toThrow();
-    database.run(
-      `INSERT INTO config_operations (operation_id, agent_id, identity, digest, token, created_at)
-       VALUES ('op-1', 'agt-1', 'identity-1', 'digest-1', 'tok-1', '2026-01-01T00:00:00.000Z')`,
-    );
-    expect(() => database.run(
-      `INSERT INTO config_operations (operation_id, agent_id, identity, digest, token, created_at)
-       VALUES ('op-2', 'agt-1', 'identity-1', 'digest-1', 'tok-1', '2026-01-01T00:00:00.000Z')`,
+      `INSERT INTO config_snapshots (token, agent_id, digest, config_json, created_at)
+       VALUES ('tok-2', 'agt-1', 'digest-1', '{}', '2026-01-01T00:00:00.000Z')`,
     )).toThrow();
 
     await owner.sealAndReleaseOwner();
@@ -172,7 +167,7 @@ test("SQLite DurableStore rejects legacy runtime_state databases with a recreate
     const store = new SqliteStore(filename);
     await expect(store.openOwner({ ownerId: "owner-1", leaseMs: 10_000 })).rejects.toMatchObject({
       code: "unsupported_store_version",
-      details: { found: "rowan.agent.runtime:3", supported: "rowan:1" },
+      details: { supported: "rowan:1" },
       message: expect.stringContaining("recreate"),
     });
     store.close();
@@ -242,7 +237,7 @@ test("SQLite DurableStore lists materialized Events without hydrating aggregate 
   const store = new SqliteStore(filename);
   try {
     const owner = await store.openOwner({ ownerId: "owner-events", leaseMs: 10_000 });
-    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-events" });
+    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-events", configuration: defaultConfig });
     await owner.createRun({ agentId: agent.id, input: "hello", idempotencyKey: "run-events" });
 
     const parse = spyOn(JSON, "parse");
@@ -277,7 +272,7 @@ test("SQLite DurableStore appends semantic Events to an owner-only session archi
   const store = new SqliteStore(filename, { archiveEvents: true });
   try {
     const owner = await store.openOwner({ ownerId: "owner-mirror", leaseMs: 10_000 });
-    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-mirror" });
+    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-mirror", configuration: defaultConfig });
     const run = await owner.createRun({ agentId: agent.id, input: "hello", idempotencyKey: "run-mirror" });
     await owner.claimRun({ runId: run.id, expectedRevision: run.revision, executionId: "exec-mirror" as ExecutionId });
     const sessionPath = join(directory, "context-archives", String(agent.id), "session.jsonl");
@@ -298,7 +293,7 @@ test("SQLite DurableStore does not archive Events from a rolled-back transaction
   const store = new SqliteStore(filename, { archiveEvents: true });
   try {
     const owner = await store.openOwner({ ownerId: "owner-mirror-rollback", leaseMs: 10_000 });
-    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-mirror-rollback" });
+    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-mirror-rollback", configuration: defaultConfig });
     const run = await owner.createRun({ agentId: agent.id, input: "hello", idempotencyKey: "run-mirror-rollback" });
     const claim = await owner.claimRun({ runId: run.id, expectedRevision: run.revision });
     const sessionPath = join(directory, "context-archives", String(agent.id), "session.jsonl");
@@ -328,52 +323,31 @@ test("SQLite DurableStore does not archive Events from a rolled-back transaction
   }
 });
 
-test("SQLite DurableStore preserves liveSnapshots and context archive on rolled-back delete", async () => {
+test("SQLite DurableStore preserves context archive on rolled-back delete", async () => {
   const directory = await mkdtemp(join(tmpdir(), "rowan-durable-delete-rollback-"));
   const filename = join(directory, "runtime.sqlite");
   const store = new SqliteStore(filename, { archiveEvents: true });
   try {
     const owner = await store.openOwner({ ownerId: "owner-delete-rollback", leaseMs: 10_000 });
-    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-delete-rollback" });
+    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-delete-rollback", configuration: defaultConfig });
     await owner.createRun({ agentId: agent.id, input: "hello", idempotencyKey: "run-delete-rollback" });
-    const stream = () => {
-      throw new Error("should not be called");
-    };
-    const putResult = await store.defaultConfigProvider().put({
-      agentId: agent.id,
-      config: {
-        identity: "live-delete-rollback-v1",
-        prompt: "Keep live snapshot on rollback.",
-        model: { provider: "test", id: "model" },
-        stream,
-      },
-      operationId: "op-live-delete-rollback",
-      signal: AbortSignal.timeout(5_000),
-    });
-    expect(putResult.kind).toBe("stored");
-    if (putResult.kind !== "stored") throw new Error("expected stored token");
-    const token = putResult.token;
 
     const sessionPath = join(directory, "context-archives", String(agent.id), "session.jsonl");
     const archiveBefore = await readFile(sessionPath, "utf8");
     const repo = (store as unknown as {
       sqliteRepo: {
         withWrite<T>(fn: () => T): T;
-        deleteConfigForAgent(agentId: typeof agent.id): void;
+        deleteSnapshotsForAgent(agentId: typeof agent.id): void;
         deleteContextArchive(agentId: typeof agent.id): void;
-        resolveConfigSnapshot(agentId: typeof agent.id, configToken: typeof token): { kind: string; config?: { stream?: unknown } };
       };
     }).sqliteRepo;
 
     expect(() => repo.withWrite(() => {
-      repo.deleteConfigForAgent(agent.id);
+      repo.deleteSnapshotsForAgent(agent.id);
       repo.deleteContextArchive(agent.id);
       throw new Error("rollback delete");
     })).toThrow("rollback delete");
 
-    const resolved = repo.resolveConfigSnapshot(agent.id, token);
-    expect(resolved.kind).toBe("available");
-    expect(resolved.config?.stream).toBe(stream);
     expect(await readFile(sessionPath, "utf8")).toBe(archiveBefore);
 
     await owner.sealAndReleaseOwner();
@@ -389,8 +363,8 @@ test("SQLite DurableStore persists domain state and fences expired executions", 
   const firstStore = new SqliteStore(filename);
   try {
     const first = await firstStore.openOwner({ ownerId: "owner-1", leaseMs: 20 });
-    const agent = await first.createAgentWithConfiguration({ idempotencyKey: "agent-1", metadata: { name: "persisted" } });
-    await first.updateAgentConfigToken({ agentId: agent.id, token: "cfg-1" as ConfigToken, idempotencyKey: "config-1" });
+    const agent = await first.createAgentWithConfiguration({ idempotencyKey: "agent-1", metadata: { name: "persisted" }, configuration: defaultConfig });
+    await first.updateAgentConfig({ agentId: agent.id, configuration: { definition: { prompt: "Updated prompt." }, model: { provider: "test", id: "model" } }, idempotencyKey: "config-1" });
     const run = await first.createRun({ agentId: agent.id, input: "hello", idempotencyKey: "run-1" });
     const claim = await first.claimRun({
       runId: run.id,
@@ -430,7 +404,7 @@ test("SQLite DurableStore persists domain state and fences expired executions", 
 async function claimRunningRun(filename: string, ownerId: string): Promise<{ runId: RunId; epoch: number }> {
   const store = new SqliteStore(filename);
   const owner = await store.openOwner({ ownerId, leaseMs: 20 });
-  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-1", metadata: { name: "crash" } });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-1", metadata: { name: "crash" }, configuration: defaultConfig });
   const run = await owner.createRun({ agentId: agent.id, input: "hello", idempotencyKey: "run-1" });
   const claim = await owner.claimRun({ runId: run.id, expectedRevision: run.revision, executionId: "exec-1" as ExecutionId });
   expect(claim.run.state).toBe("running");
@@ -515,7 +489,7 @@ test("SQLite DurableStore assigns terminal message sequence after durable Tool m
   const store = new SqliteStore(filename);
   try {
     const owner = await store.openOwner({ ownerId: "owner-tool-terminal", leaseMs: 10_000 });
-    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-tool-terminal" });
+    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-tool-terminal", configuration: defaultConfig });
     const run = await owner.createRun({ agentId: agent.id, input: "hello", idempotencyKey: "run-tool-terminal" });
     const claim = await owner.claimRun({ runId: run.id, expectedRevision: run.revision, executionId: "exec-tool-terminal" as ExecutionId });
     const reserved = await owner.reserveToolCall({
@@ -639,7 +613,7 @@ test("SqliteStore persists entryPhases and round-trips across store reopen", asy
     ];
     try {
       const owner1 = await store1.openOwner({ ownerId: "owner-1", leaseMs: 10_000 });
-      const agent = await owner1.createAgentWithConfiguration({ idempotencyKey: "agent-sqlite-fanout" });
+      const agent = await owner1.createAgentWithConfiguration({ idempotencyKey: "agent-sqlite-fanout", configuration: defaultConfig });
 
       const run = await owner1.createRun({
         agentId: agent.id,
@@ -678,7 +652,7 @@ test("SQLite DurableStore read operations observe SQLite rows directly", async (
   const store = new SqliteStore(filename);
   try {
     const owner = await store.openOwner({ ownerId: "owner-1", leaseMs: 10_000 });
-    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-1" });
+    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-1", configuration: defaultConfig });
     const run = await owner.createRun({ agentId: agent.id, input: "hello", idempotencyKey: "run-1" });
 
     const database = (store as any).database as Database;
@@ -725,7 +699,7 @@ test("SQLite DurableStore incremental persist survives reopen with identical exp
   let exportedBefore: any;
   try {
     const owner1 = await store1.openOwner({ ownerId: "owner-1", leaseMs: 10_000 });
-    const agent = await owner1.createAgentWithConfiguration({ idempotencyKey: "agent-reopen" });
+    const agent = await owner1.createAgentWithConfiguration({ idempotencyKey: "agent-reopen", configuration: defaultConfig });
     const run = await owner1.createRun({
       agentId: agent.id,
       input: "test input",
@@ -804,7 +778,7 @@ test("SQLite DurableStore failed write leaves no in-memory divergence from disk"
   const store = new SqliteStore(filename);
   try {
     const owner = await store.openOwner({ ownerId: "owner-1", leaseMs: 10_000 });
-    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-fail" });
+    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-fail", configuration: defaultConfig });
     const run = await owner.createRun({ agentId: agent.id, input: "ok", idempotencyKey: "run-fail" });
 
     const claim = await owner.claimRun({ runId: run.id, expectedRevision: run.revision });
@@ -834,7 +808,7 @@ test("SQLite DurableStore drops operation receipts for terminal runs and compact
   const store1 = new SqliteStore(filename);
   try {
     const owner1 = await store1.openOwner({ ownerId: "owner-1", leaseMs: 10_000 });
-    const agent = await owner1.createAgentWithConfiguration({ idempotencyKey: "agent-term" });
+    const agent = await owner1.createAgentWithConfiguration({ idempotencyKey: "agent-term", configuration: defaultConfig });
     const run1 = await owner1.createRun({ agentId: agent.id, input: "run1", idempotencyKey: "run-term-1" });
     const claim1 = await owner1.claimRun({ runId: run1.id, expectedRevision: run1.revision });
     const reserved1 = await owner1.reserveToolCall({
@@ -911,7 +885,6 @@ test("SQLite DurableStore drops revise_message receipts for replacement runs aft
   const directory = await mkdtemp(join(tmpdir(), "rowan-revision-receipt-reopen-"));
   const filename = join(directory, "revision.sqlite");
   const operationId = "restart-cleanup";
-  const configToken = "revision-receipt-config" as ConfigToken;
   let operationKey = "";
   let replacementRunId = "" as RunId;
   const firstStore = new SqliteStore(filename);
@@ -919,8 +892,7 @@ test("SQLite DurableStore drops revise_message receipts for replacement runs aft
     const owner = await firstStore.openOwner({ ownerId: "revision-receipt-1", leaseMs: 10_000 });
     const agent = await owner.createAgentWithConfiguration({
       idempotencyKey: "agent-revision-receipt",
-      configToken,
-      configIdentity: "revision-receipt-config",
+      configuration: defaultConfig,
     });
     operationKey = `revise_message:${agent.id}:${operationId}`;
     const run = await owner.createRun({
@@ -931,7 +903,6 @@ test("SQLite DurableStore drops revise_message receipts for replacement runs aft
     const claim = await owner.claimRun({
       runId: run.id,
       expectedRevision: run.revision,
-      configToken,
     });
     const revised = await owner.reviseMessage({
       agentId: agent.id,
@@ -963,7 +934,6 @@ test("SQLite DurableStore drops revise_message receipts for replacement runs aft
     const claim = await owner.claimRun({
       runId: replacementRunId,
       expectedRevision: replacement.revision,
-      configToken,
     });
     await owner.commitOutcome({
       runId: replacementRunId,
@@ -987,7 +957,7 @@ test("SQLite DurableStore allows idempotent replay of live-run receipts", async 
   const store = new SqliteStore(filename);
   try {
     const owner = await store.openOwner({ ownerId: "owner-1", leaseMs: 10_000 });
-    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-replay" });
+    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-replay", configuration: defaultConfig });
     const run = await owner.createRun({ agentId: agent.id, input: "replay test", idempotencyKey: "run-replay" });
     const claim = await owner.claimRun({ runId: run.id, expectedRevision: run.revision });
 
@@ -1040,7 +1010,7 @@ test("SQLite DurableStore benchmark fixture with 500 receipts and 800 events ach
   const store = new SqliteStore(filename);
   try {
     const owner = await store.openOwner({ ownerId: "owner-bm", leaseMs: 60_000 });
-    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-bm" });
+    const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-bm", configuration: defaultConfig });
     const run = await owner.createRun({ agentId: agent.id, input: "bench", idempotencyKey: "run-bm" });
 
     const db = (store as any).database as Database;

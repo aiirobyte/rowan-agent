@@ -2,8 +2,8 @@ import { expect, test } from "bun:test";
 import type { StreamFn } from "@mori-ai/models";
 import { AgentRuntime, InMemoryStore } from "../../src/runtime/index";
 import { loadExtensionFromFactory } from "../../src/extensions/loader";
-import { createPhaseAgent } from "../fixtures/configuration";
-import type { Phase } from "../../src/harness/phases/types";
+import { createPhaseAgent, initTestRuntime } from "../fixtures/configuration";
+import type { TestPhase as Phase } from "../fixtures/configuration";
 import { stopResponse } from "./route-test-utils";
 
 test("integration: model Phase with frontmatter-style metadata calling a Tool -> before_tool_call sees event.phase", async () => {
@@ -14,6 +14,7 @@ test("integration: model Phase with frontmatter-style metadata calling a Tool ->
     api.tools.register({
       name: "test_tool",
       description: "A test tool",
+      version: "1",
       parameters: { type: "object", properties: { input: { type: "string" } } },
       execute: async (args: any) => ({ content: [{ type: "text", text: `ok: ${args.input}` }] }),
     });
@@ -51,7 +52,7 @@ test("integration: model Phase with frontmatter-style metadata calling a Tool ->
     description: "Review phase",
     filePath: "",
     baseDir: "",
-    skills: [],
+    bundledSkills: [],
     content: "Review phase body",
     metadata: {
       permission: "admin",
@@ -59,7 +60,7 @@ test("integration: model Phase with frontmatter-style metadata calling a Tool ->
     },
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => {
@@ -114,6 +115,7 @@ test("integration: Tool call issued by a code Phase's runInternalModelLoop sees 
     api.tools.register({
       name: "loop_tool",
       description: "Loop tool",
+      version: "1",
       parameters: { type: "object", properties: { query: { type: "string" } } },
       execute: async (args: any) => ({ content: [{ type: "text", text: `loop-ok: ${args.query}` }] }),
     });
@@ -151,7 +153,7 @@ test("integration: Tool call issued by a code Phase's runInternalModelLoop sees 
     description: "Code phase with run()",
     filePath: "",
     baseDir: "",
-    skills: [],
+    bundledSkills: [],
     content: "Code phase body",
     metadata: {
       permission: "internal",
@@ -166,7 +168,7 @@ test("integration: Tool call issued by a code Phase's runInternalModelLoop sees 
     },
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => {

@@ -1,26 +1,28 @@
 import { expect, test } from "bun:test";
-import type { PhaseRegistry } from "../src/harness/phases/types";
+import type { PhaseRegistrySnapshot, PhaseSnapshot } from "../src/runtime/phase-bindings";
 import { createExtensionRunner } from "../src/extensions";
 import type { LoadedExtension } from "../src/extensions";
 
 const phaseFixture = (name: string): string => `${process.cwd()}/packages/agent/test/fixtures/phases/${name}`;
 
-test("PhaseRegistry is Map-based with entryPhaseId", () => {
-  const phases = new Map();
-  phases.set("a", { name: "a", description: "a phase", filePath: "", baseDir: "", content: "" });
-  phases.set("b", { name: "b", description: "b phase", filePath: "", baseDir: "", content: "" });
-
-  const registry: PhaseRegistry = { phases, entryPhaseId: "a" };
-  expect(registry.entryPhaseId).toBe("a");
-  expect(registry.phases.size).toBe(2);
-  expect(registry.phases.has("a")).toBe(true);
-  expect(registry.phases.has("b")).toBe(true);
+const phaseSnapshot = (name: string): PhaseSnapshot => ({
+  definition: { name, description: `${name} phase`, filePath: "", baseDir: "", content: "" },
+  origin: { kind: "inline", phaseName: name },
 });
 
-test("PhaseRegistry supports null entryPhaseId", () => {
-  const registry: PhaseRegistry = { phases: new Map(), entryPhaseId: null };
+test("PhaseRegistrySnapshot is ordered with entryPhaseId", () => {
+  const entries = [phaseSnapshot("a"), phaseSnapshot("b")];
+
+  const registry: PhaseRegistrySnapshot = { entries, entryPhaseId: "a" };
+  expect(registry.entryPhaseId).toBe("a");
+  expect(registry.entries).toHaveLength(2);
+  expect(registry.entries.map(({ definition }) => definition.name)).toEqual(["a", "b"]);
+});
+
+test("PhaseRegistrySnapshot supports null entryPhaseId", () => {
+  const registry: PhaseRegistrySnapshot = { entries: [], entryPhaseId: null };
   expect(registry.entryPhaseId).toBeNull();
-  expect(registry.phases.size).toBe(0);
+  expect(registry.entries).toHaveLength(0);
 });
 
 test("ExtensionRunner loads phases from extensions", async () => {
@@ -37,14 +39,10 @@ test("ExtensionRunner loads phases from extensions", async () => {
   await runner.loadExtensions([ext]);
   runner.bind();
 
-  const phases = runner.getPhases();
-  expect(phases.some(p => p.name === "custom")).toBe(true);
-  expect("id" in phases.find((p) => p.name === "custom")!).toBe(false);
-
-  const registry = runner.createPhaseRegistry({ entryPhaseId: "custom" });
-  expect(registry.entryPhaseId).toBe("custom");
-  expect(registry.phases.has("custom")).toBe(true);
-  expect(registry.phases.get("custom")?.name).toBe("custom");
+  const phases = runner.getRegisteredPhases();
+  expect(phases.some((p) => p.definition.name === "custom")).toBe(true);
+  expect("id" in phases.find((p) => p.definition.name === "custom")!.definition).toBe(false);
+  expect(phases.find((p) => p.definition.name === "custom")?.definition.name).toBe("custom");
 });
 
 test("ExtensionRunner rejects duplicate phase names", async () => {

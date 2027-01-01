@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { StreamFn } from "@mori-ai/models";
 import { AgentRuntime, InMemoryStore, SqliteStore } from "../../src/runtime/index";
-import type { Phase } from "../../src/harness/phases/types";
-import { createPhaseAgent } from "../fixtures/configuration";
+import type { TestPhase as Phase } from "../fixtures/configuration";
+import { createPhaseAgent, initTestRuntime, TEST_SOURCE, testDefinition, toPhaseRegistration } from "../fixtures/configuration";
 import { stopResponse } from "./route-test-utils";
 
 function agentWithPhases(
@@ -18,7 +18,7 @@ function agentWithPhases(
 }
 
 test("AgentRuntime.start validates entryPhases arguments", async () => {
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 2 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 2 });
   try {
     const dummyPhase: Phase = {
       name: "entry",
@@ -132,7 +132,7 @@ test("two entry phases run concurrently and join to entry phase with both output
     },
   };
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 2 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 2 });
   try {
     const agentId = await agentWithPhases(
       runtime,
@@ -211,7 +211,7 @@ test("exactly 1 entry behaves identically to entryPhaseId = that phase + phasePa
     run: async () => ({ message: "default entry done", route: "stop" }),
   };
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await agentWithPhases(
       runtime,
@@ -252,7 +252,7 @@ test("unknown phase names fail the Run clearly", async () => {
     run: async () => ({ message: "ok", route: "stop" }),
   };
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 2 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 2 });
   try {
     const agentId = await agentWithPhases(
       runtime,
@@ -331,7 +331,7 @@ test("resume after suspension mid-run does not re-dispatch completed parallel en
     const store = new SqliteStore(filename);
     let runId: string;
 
-    const runtime1 = await AgentRuntime.init({ store, concurrency: 2 });
+    const runtime1 = await initTestRuntime({ store, concurrency: 2 });
     try {
       const agentId = await agentWithPhases(
         runtime1,
@@ -368,7 +368,27 @@ test("resume after suspension mid-run does not re-dispatch completed parallel en
     }
 
     // Now resume the run
-    const runtime2 = await AgentRuntime.init({ store, concurrency: 2 });
+    const runtime2 = await initTestRuntime({
+      store,
+      concurrency: 2,
+      stream: async function* () {
+        yield { type: "done", response: stopResponse("Resumed and done") };
+      },
+      bootstrap: async (registry) => {
+        await registry.load({
+          kind: "agent",
+          sourceId: TEST_SOURCE,
+          values: [testDefinition({
+            phases: { entry: joinPhase.name, select: [workerA.name, workerB.name, joinPhase.name] },
+          })],
+        });
+        await registry.load({
+          kind: "phase",
+          sourceId: TEST_SOURCE,
+          values: [workerA, workerB, joinPhase].map(toPhaseRegistration),
+        });
+      },
+    });
     try {
       const resumed = runtime2.getRun(runId as never);
       const snapshot = await resumed.snapshot();
@@ -414,7 +434,7 @@ test("model-backed parallel entry phases commit their replies and keep them out 
   const phase = (name: string, content: string): Phase => ({
     name, description: name, filePath: "<test>", baseDir: "<test>", content,
   });
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 2 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 2 });
   try {
     const agentId = await agentWithPhases(
       runtime,

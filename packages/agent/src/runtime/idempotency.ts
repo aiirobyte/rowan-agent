@@ -1,18 +1,13 @@
 import type { ScopeRef } from "@mori-ai/models";
-import type { AgentId, JsonObject, JsonValue } from "../runtime-events";
+import type { AgentId, ContextCandidate, JsonObject, JsonValue } from "../runtime-events";
 import type { EntryPhaseSpec, UserInput } from "./contracts";
 import { assertUtf8ByteLimit, canonicalJson } from "./json";
 import { normalizeUserInput } from "./contracts";
-export { assertConfigIdentity, CONFIG_IDENTITY_BYTES } from "./config-identity";
 
 export const IDEMPOTENCY_KEY_BYTES = 256;
-export const CONSUMER_ID_BYTES = 256;
-export const CONFIG_TOKEN_BYTES = 1_024;
 export const METADATA_JSON_BYTES = 64 * 1024;
 export const MESSAGE_CONTENT_JSON_BYTES = 16 * 1024 * 1024;
-export const CHECKPOINT_JSON_BYTES = 4 * 1024 * 1024;
 export const TOOL_VALUE_JSON_BYTES = 16 * 1024 * 1024;
-export const OUTCOME_JSON_BYTES = 4 * 1024 * 1024;
 export type CreateAgentIdempotencyScope = readonly ["create_agent", string];
 export type UpdateAgentConfigIdempotencyScope = readonly ["update_agent_config", AgentId, string];
 export type StartRunIdempotencyScope = readonly ["start_run", AgentId, string];
@@ -44,6 +39,7 @@ export function canonicalStartRunRequest(
   entryPhases?: readonly EntryPhaseSpec[],
   scope?: ScopeRef,
   cwd?: string,
+  turnContexts?: readonly ContextCandidate[],
 ): string {
   const normalized = normalizeUserInput(input);
   if (metadata !== undefined) assertUtf8ByteLimit(canonicalJson(metadata), METADATA_JSON_BYTES, "run.metadata");
@@ -57,5 +53,6 @@ export function canonicalStartRunRequest(
     ...(entryPhases === undefined ? {} : { entryPhases }),
     ...(scope === undefined ? {} : { scope }),
     ...(cwd === undefined ? {} : { cwd }),
+    ...(turnContexts === undefined || turnContexts.length === 0 ? {} : { turnContexts }),
   } as never);
 }

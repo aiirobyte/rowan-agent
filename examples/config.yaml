@@ -12,6 +12,11 @@ model:
 # Levels: debug | info | warn | error | silent
 logLevel: info
 
+# ── Executable Phases ────────────────────────────────────────────────────────
+# Set to true only when you trust index.ts / index.js modules in .rowan/phases
+# and Extension-registered Phase directories.
+allowExecutablePhases: false
+
 # ── Providers ────────────────────────────────────────────────────────────────
 providers:
   # --- OpenAI (openai-responses protocol) ---

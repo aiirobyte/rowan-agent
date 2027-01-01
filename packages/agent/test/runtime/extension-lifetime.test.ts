@@ -9,7 +9,7 @@ import {
 import { resolveConfigurationSnapshot } from "../../src/runtime/configuration-snapshot";
 import { assembleRegisteredExtensions } from "../../src/runtime/extensions";
 import type { ExtensionAPI, LoadedExtension } from "../../src/extensions";
-import type { Phase } from "../../src/harness/phases/types";
+import { toPhaseRegistration, type TestPhase as Phase } from "../fixtures/configuration";
 
 const extension = (
   path: string,
@@ -23,6 +23,7 @@ test("global Extension activation skips one failure and keeps successful contrib
       api.tools.register({
         name: "good_tool",
         description: "Good",
+        version: "1",
         parameters: { type: "object", properties: {} },
         execute: async () => ({ content: [{ type: "text", text: "good" }] }),
       });
@@ -31,6 +32,7 @@ test("global Extension activation skips one failure and keeps successful contrib
       api.tools.register({
         name: "bad_tool",
         description: "Bad",
+        version: "1",
         parameters: { type: "object", properties: {} },
         execute: async () => ({ content: [{ type: "text", text: "bad" }] }),
       });
@@ -76,8 +78,21 @@ test("bootstrap phase resources activate and unload through the discriminated AP
     },
   };
   try {
-    await registry.load({ kind: "phase", sourceId: "bootstrap", values: [phase] });
+    await registry.load({ kind: "phase", sourceId: "bootstrap", values: [toPhaseRegistration(phase)] });
+    expect(activations).toEqual([]);
+
+    const view = registry.resolveView({ agents: [], tools: [], skills: [], phases: ["bootstrap"] });
+    const snapshot = view.phases.find((entry) => entry.definition.name === "bootstrap-phase");
+    expect(snapshot?.binding).toEqual({ kind: "extension", id: "bootstrap-phase", version: "1" });
+    const activated = await registry.phaseBindings.resolve(snapshot!.binding!, {
+      agentId: "agt_bootstrap" as never,
+      scope: [],
+      origin: snapshot!.origin,
+      signal: new AbortController().signal,
+    });
     expect(activations).toEqual(["active"]);
+    expect(activated.executor.kind).toBe("model");
+    await activated.dispose();
 
     await registry.unload({ kind: "phase", sourceId: "bootstrap" });
     expect(activations).toEqual(["active", "disposed"]);
@@ -104,20 +119,36 @@ test("reloading a phase source replaces its active handler", async () => {
     },
   });
 
-  try {
-    await registry.load({ kind: "phase", sourceId: "reload-source", values: [createPhase("old")] });
-    const oldHandler = registry.extensionRunner.getPhaseHandler("reload-phase");
-    expect(oldHandler).toBeDefined();
-    if (!oldHandler) throw new Error("Expected the initial phase handler to be active");
-    expect(await oldHandler({} as never, {} as never)).toEqual({ message: "old" });
+  const resolveHandler = async () => {
+    const view = registry.resolveView({ agents: [], tools: [], skills: [], phases: ["reload-source"] });
+    const snapshot = view.phases.find((p) => p.definition.name === "reload-phase");
+    expect(snapshot?.binding).toEqual({ kind: "extension", id: "reload-phase", version: "1" });
+    const activated = await registry.phaseBindings.resolve(snapshot!.binding!, {
+      agentId: "agt_reload" as never,
+      scope: [],
+      origin: snapshot!.origin,
+      signal: new AbortController().signal,
+    });
+    if (activated.executor.kind !== "handler") throw new Error("Expected a handler executor");
+    return { activated, run: activated.executor.run };
+  };
 
-    await registry.load({ kind: "phase", sourceId: "reload-source", values: [createPhase("new")] });
-    const newHandler = registry.extensionRunner.getPhaseHandler("reload-phase");
+  try {
+    await registry.load({ kind: "phase", sourceId: "reload-source", values: [toPhaseRegistration(createPhase("old"))] });
+    const first = await resolveHandler();
+    expect(await first.run({} as never, {} as never)).toEqual({ message: "old" });
+    await first.activated.dispose();
+
+    await registry.load({ kind: "phase", sourceId: "reload-source", values: [toPhaseRegistration(createPhase("new"))] });
+    const start = Date.now();
+    while (disposed.length === 0 && Date.now() - start < 1000) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
     expect(disposed).toEqual(["old"]);
-    expect(newHandler).toBeDefined();
-    expect(newHandler).not.toBe(oldHandler);
-    if (!newHandler) throw new Error("Expected the reloaded phase handler to be active");
-    expect(await newHandler({} as never, {} as never)).toEqual({ message: "new" });
+    const second = await resolveHandler();
+    expect(second.activated).not.toBe(first.activated);
+    expect(await second.run({} as never, {} as never)).toEqual({ message: "new" });
+    await second.activated.dispose();
   } finally {
     await registry.closeExtensions();
   }
@@ -158,13 +189,16 @@ test("Extension registers a Skill directory, appears in resolved Definition cont
     expect(lifetime.skills().map((s) => s.name)).toEqual(["custom-skill"]);
 
     // Appears in resolved Definition context (selected by name)
-    const snapshot = resolveConfigurationSnapshot(registry, {
-      identity: "test-run",
-      definition: { name: "test-agent" },
-      resourceView: { agents: ["definitions"], tools: [], skills: ["rowan.extensions"], phases: [] },
+    const { snapshot } = resolveConfigurationSnapshot(registry, {
+      definition: "test-agent",
       model: { provider: "mock", id: "mock" },
+    }, {
+      grants: [
+        { sourceId: "definitions", kinds: ["agent"] },
+        { sourceId: "rowan.extensions", kinds: ["skill"] },
+      ],
     });
-    const assembly = assembleRegisteredExtensions(snapshot, registry.extensionRunner);
+    const assembly = await assembleRegisteredExtensions(snapshot, registry.extensionRunner);
     expect(assembly.context.skills.map((s) => s.name)).toEqual(["custom-skill"]);
     expect(assembly.context.skills[0].description).toBe("A custom extension skill.");
 
@@ -206,6 +240,7 @@ test("Post-activation registrations and unregistrations reach the Registry and r
     api.tools.register({
       name: "initial_tool",
       description: "Initial tool description",
+      version: "1",
       parameters: { type: "object" },
       execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
     });
@@ -228,14 +263,16 @@ test("Post-activation registrations and unregistrations reach the Registry and r
 
     await registry.loadExtensions([ext]);
 
-    const initialSnapshot = resolveConfigurationSnapshot(registry, {
-      identity: "run-1",
-      definition: { name: "test-agent" },
-      resourceView: { agents: ["definitions"], tools: ["rowan.extensions"], skills: ["rowan.extensions"], phases: [] },
+    const grants = [
+      { sourceId: "definitions", kinds: ["agent"] as const },
+      { sourceId: "rowan.extensions", kinds: ["tool", "skill"] as const },
+    ];
+    const { snapshot: initialSnapshot } = resolveConfigurationSnapshot(registry, {
+      definition: "test-agent",
       model: { provider: "mock", id: "mock" },
-    });
+    }, { grants });
 
-    expect(initialSnapshot.resources.tools.some((t) => t.name === "initial_tool")).toBe(true);
+    expect(initialSnapshot.resources.tools.some((t) => t.definition.name === "initial_tool")).toBe(true);
     expect(initialSnapshot.resources.skills.some((s) => s.name === "initial-skill")).toBe(true);
 
     // From a config-changed-style callback after activation:
@@ -249,14 +286,12 @@ test("Post-activation registrations and unregistrations reach the Registry and r
     await registry.extensionRunner.notifyConfigChanged("live-ext", []);
 
     // Freshly resolved configuration snapshot reflects the update
-    const updatedSnapshot = resolveConfigurationSnapshot(registry, {
-      identity: "run-2",
-      definition: { name: "test-agent" },
-      resourceView: { agents: ["definitions"], tools: ["rowan.extensions"], skills: ["rowan.extensions"], phases: [] },
+    const { snapshot: updatedSnapshot } = resolveConfigurationSnapshot(registry, {
+      definition: "test-agent",
       model: { provider: "mock", id: "mock" },
-    });
+    }, { grants });
 
-    expect(updatedSnapshot.resources.tools.some((t) => t.name === "initial_tool")).toBe(false);
+    expect(updatedSnapshot.resources.tools.some((t) => t.definition.name === "initial_tool")).toBe(false);
     expect(updatedSnapshot.resources.skills.some((s) => s.name === "initial-skill")).toBe(false);
     expect(updatedSnapshot.resources.skills.some((s) => s.name === "fresh-skill")).toBe(true);
   } finally {

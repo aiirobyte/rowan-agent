@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
 import type { StreamFn } from "@mori-ai/models";
 import { AgentRuntime, InMemoryStore } from "../../src/runtime/index";
-import type { Phase, PhaseRegistry } from "../../src/harness/phases/types";
+import type { TestPhase as Phase } from "../fixtures/configuration";
 import type { ResourceLoadInput } from "../../src/runtime/resource-registry";
-import { createAgentWith } from "../fixtures/configuration";
+import { createAgentWith, initTestRuntime } from "../fixtures/configuration";
+
+type PhaseRegistry = Readonly<{ phases: Map<string, Phase>; entryPhaseId: string | null }>;
 
 /** An Agent whose Phases are registered the Host way, with core in the view. */
 function phaseAgent(
@@ -69,7 +71,7 @@ test("Runtime falls back to its built-in default when a custom Phase registry ha
     phases: new Map([[customPhase.name, customPhase]]),
     entryPhaseId: null,
   };
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
   });
@@ -108,7 +110,7 @@ test("Runtime preserves an explicit custom Phase entry", async () => {
       return { message: "custom complete", route: "stop" };
     },
   };
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
   });
@@ -144,7 +146,7 @@ test("Durable phase_entered events preserve repeated phase entries in order", as
     ["c", makePhase("c", "stop")],
   ]);
   phases.set("a", { ...makePhase("a", "b"), run: async (context) => ({ message: "a", route: context.state.iterations >= 3 ? "stop" : "b" }) });
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore() });
+  const runtime = await initTestRuntime({ store: new InMemoryStore() });
   try {
     const agentId = await phaseAgent(runtime, {
       identity: "durable-phase-entry-order",
@@ -210,9 +212,9 @@ test("default keeps root Skills while a file Phase adds its Bundle Skills", asyn
       observed.push(context.skills.map(({ name }) => name));
       return { message: "enter default", route: "default" };
     },
-    skills: [bundleSkill],
+    bundledSkills: [bundleSkill],
   };
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
   });
@@ -289,7 +291,7 @@ test("parallel file Phases add their Bundle Skills to root Skills", async () => 
         baseDir: "<left>",
         content: "Left",
         isolated: false,
-        skills: [bundled("root-skill")],
+        bundledSkills: [bundled("root-skill")],
         run: async (context) => {
           observed.left = context.skills.map(({ name }) => name);
           observedDescriptions.left = context.skills.map(({ description }) => description);
@@ -303,7 +305,7 @@ test("parallel file Phases add their Bundle Skills to root Skills", async () => 
         baseDir: "<right>",
         content: "Right",
         isolated: false,
-        skills: [bundled("right-skill")],
+        bundledSkills: [bundled("right-skill")],
         run: async (context) => {
           observed.right = context.skills.map(({ name }) => name);
           observedDescriptions.right = context.skills.map(({ description }) => description);
@@ -313,7 +315,7 @@ test("parallel file Phases add their Bundle Skills to root Skills", async () => 
     ]),
     entryPhaseId: "entry",
   };
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
   });
@@ -353,7 +355,7 @@ test("Runtime replaces its built-in default when a Context Phase names default",
       return { message: "host default complete", route: "stop" };
     },
   };
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
   });

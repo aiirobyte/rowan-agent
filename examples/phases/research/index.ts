@@ -9,11 +9,11 @@
 import type { ExtensionAPI } from "@mori-ai/rowan-agent";
 
 export default async function(api: ExtensionAPI) {
-  api.on("before_phase", () => {
+  api.hooks.on("before_phase", () => {
     console.log("[research] phase starting");
   });
 
-  api.on("after_phase", () => {
+  api.hooks.on("after_phase", () => {
     console.log("[research] phase completed");
   });
 }

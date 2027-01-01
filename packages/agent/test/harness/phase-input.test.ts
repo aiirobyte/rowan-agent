@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadPhase, preparePhasePayload } from "../../src/harness/phases";
+import { requireSingleResource } from "../../src/harness/resource-validation";
 
 async function createPhase(source: string): Promise<{ root: string; path: string }> {
   const root = await mkdtemp(join(tmpdir(), "rowan-phase-input-"));
@@ -28,7 +29,7 @@ input:
 Use the input.
 `);
   try {
-    await expect(loadPhase(phase.path)).resolves.toMatchObject({
+    expect(requireSingleResource(await loadPhase(phase.path))).toMatchObject({
       input: {
         provider: "codex",
         timeout: 15,
@@ -52,7 +53,13 @@ input: [not, a, mapping]
 Use the input.
 `);
   try {
-    await expect(loadPhase(phase.path)).rejects.toThrow("input must be a JSON-safe object");
+    const result = await loadPhase(phase.path);
+    expect(result.values).toEqual([]);
+    expect(result.skipped[0]).toMatchObject({
+      kind: "invalid",
+      code: "invalid_metadata",
+      message: expect.stringContaining("input must be a JSON-safe object"),
+    });
   } finally {
     await rm(phase.root, { recursive: true, force: true });
   }
@@ -68,7 +75,13 @@ input:
 Use the input.
 `);
   try {
-    await expect(loadPhase(phase.path)).rejects.toThrow("input must be a JSON-safe object");
+    const result = await loadPhase(phase.path);
+    expect(result.values).toEqual([]);
+    expect(result.skipped[0]).toMatchObject({
+      kind: "invalid",
+      code: "invalid_metadata",
+      message: expect.stringContaining("input must be a JSON-safe object"),
+    });
   } finally {
     await rm(phase.root, { recursive: true, force: true });
   }

@@ -5,15 +5,13 @@ import { join } from "node:path";
 import Type from "typebox";
 import type { LlmRequest, ProviderCallContext, StreamFn } from "@mori-ai/models";
 import {
-  AgentRuntime,
-  InMemoryConfigProvider,
   InMemoryStore,
   SqliteStore,
 } from "../../src/runtime/index";
 import type { Tool } from "../../src/runtime/contracts";
-import type { Phase } from "../../src/harness/phases/types";
+import type { TestPhase as Phase } from "../fixtures/configuration";
 import { loadExtensionFromFactory } from "../../src/extensions/loader";
-import { createAgentWith, seedResources } from "../fixtures/configuration";
+import { createAgentWith, initTestRuntime, seedResources } from "../fixtures/configuration";
 import { initRuntimeWithContextApi } from "../fixtures/runtime-context-api";
 import { routeResponse, stopResponse } from "./route-test-utils";
 
@@ -25,6 +23,7 @@ const plainResponse = (content: string) => ({
 const tool = (name: string) => ({
   name,
   description: `${name} tool`,
+  version: "1",
   parameters: Type.Object({}),
   execute: async () => ({ ok: true as const, content: `${name} result` }),
 });
@@ -35,7 +34,7 @@ const phase = (name: string, overrides: Partial<Phase> = {}): Phase => ({
   content: `${name} instructions`,
   filePath: `<${name}>`,
   baseDir: `<${name}>`,
-  skills: [],
+  bundledSkills: [],
   ...overrides,
 });
 
@@ -50,7 +49,7 @@ function phasePrompt(request: LlmRequest, name: string): boolean {
 }
 
 test("route follows the auto-invocable Phase count", async () => {
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const runCase = async (input: Readonly<{
       name: string;
@@ -134,7 +133,7 @@ test("route describes a selected Stop Phase even when it is not auto-invocable",
     request = next;
     yield { type: "done" as const, response: stopResponse("done") };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "disabled-auto-stop",
@@ -166,7 +165,7 @@ test("two auto-invocable custom Phases with an explicit entry keep route and sta
     request = next;
     yield { type: "done" as const, response: stopResponse("done") };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "two-custom-entry",
@@ -198,7 +197,7 @@ test("manual Phases do not create a route catalog but an explicit entry still ru
     request = next;
     yield plainResponse("manual phases");
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "manual-phase-count",
@@ -249,7 +248,7 @@ test("no entry with a route catalog starts a Phase-less entry Loop and routes in
     }
     yield plainResponse("final");
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "phase-less-entry-loop",
@@ -299,7 +298,7 @@ test("previous from the first routed Phase ends when the entry Loop has no previ
       response: routeResponse([{ phase: "previous" }], "alpha done"),
     };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "phase-less-previous",
@@ -348,7 +347,7 @@ test("route(stop) is terminal in a Phase-less entry Loop without the Stop Phase"
       response: routeResponse([{ phase: "stop" }], ""),
     };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "phase-less-no-stop",
@@ -398,7 +397,7 @@ test("a Phase-less entry Loop suspends and resumes inside a Tool call", async ()
       response: routeResponse([{ phase: "stop" }], "resumed after approval"),
     };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "phase-less-tool-resume",
@@ -450,7 +449,6 @@ test("a Phase-less entry Loop suspends and resumes inside a Tool call", async ()
 test("a suspended Phase-less entry Loop resumes after Runtime restart", async () => {
   const directory = await mkdtemp(join(tmpdir(), "rowan-entry-loop-restart-"));
   const filename = join(directory, "runtime.sqlite");
-  const configs = new InMemoryConfigProvider();
   let turn = 0;
   const stream: StreamFn = async function* () {
     turn += 1;
@@ -487,7 +485,7 @@ test("a suspended Phase-less entry Loop resumes after Runtime restart", async ()
   let runId: string | undefined;
   try {
     const firstStore = new SqliteStore(filename);
-    const firstRuntime = await AgentRuntime.init({ store: firstStore, configs, concurrency: 1 });
+    const firstRuntime = await initTestRuntime({ store: firstStore, concurrency: 1, stream });
     try {
       const agentId = await createAgentWith(firstRuntime, {
         identity: "entry-loop-restart",
@@ -513,7 +511,12 @@ test("a suspended Phase-less entry Loop resumes after Runtime restart", async ()
     }
 
     const secondStore = new SqliteStore(filename);
-    const secondRuntime = await AgentRuntime.init({ store: secondStore, configs, concurrency: 1 });
+    const secondRuntime = await initTestRuntime({
+      store: secondStore, concurrency: 1, stream,
+      bootstrap: async (registry) => {
+        await registry.load({ kind: "tool", sourceId: "test.source", values: [askTool] });
+      },
+    });
     try {
       const resumed = secondRuntime.getRun(runId as never);
       const waiting = await resumed.snapshot();
@@ -543,7 +546,7 @@ test("one auto-invocable Phase hosts a Single Loop with its own prompt, Tools, a
     request = next;
     yield plainResponse("single loop done");
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "single-custom-phase",
@@ -561,7 +564,7 @@ test("one auto-invocable Phase hosts a Single Loop with its own prompt, Tools, a
       phases: [phase("alpha", {
         tools: ["lookup", "-bash"],
         promptGuidelines: ["Use the alpha lookup guidance."],
-        skills: [{
+        bundledSkills: [{
           name: "alpha-skill",
           description: "Alpha guidance",
           filePath: "<alpha-skill>",
@@ -592,7 +595,7 @@ test("a sole auto-invocable custom Phase hosts Single Loop even when compact rem
     request = next;
     yield plainResponse("custom loop");
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "single-custom-with-compact",
@@ -642,7 +645,7 @@ test("a removed route is an unknown Tool inside a Single Loop", async () => {
     }
     yield plainResponse("done");
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "single-unknown-route",
@@ -673,7 +676,7 @@ test("the no-Phase Single Loop completes a Tool round through the existing hooks
       return { allow: true };
     });
   }, process.cwd(), "<single-loop-hook>");
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => {
@@ -732,7 +735,7 @@ test("compact without an auto-invocable entry runs a Phase-less Single Loop", as
     firstRequest ??= request;
     yield plainResponse("compaction summary");
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "single-compact-phase",
@@ -758,7 +761,7 @@ test("compact without an auto-invocable entry runs a Phase-less Single Loop", as
 });
 
 test("removing compact disables its Control Phase Run through the existing missing-Phase path", async () => {
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "removed-compact-control",
@@ -795,7 +798,7 @@ test("removing compact skips automatic pre-Run compaction", async () => {
     requests.push(request);
     yield { type: "done" as const, response: stopResponse("chat reply") };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1, contextWindow: 20_000 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "removed-compact-auto",
@@ -806,7 +809,7 @@ test("removing compact skips automatic pre-Run compaction", async () => {
         phases: { entry: null, select: ["-compact"] },
       },
       stream,
-      model: { provider: "test", id: "model", contextWindow: 20_000 },
+      model: { provider: "test", id: "model" },
       options: {
         idempotencyKey: "removed-compact-auto-agent",
         historySeed: [{
@@ -838,7 +841,7 @@ test("removing compact skips automatic pre-Run compaction", async () => {
 
 test("removing compact preserves the original context-overflow failure", async () => {
   let calls = 0;
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "removed-compact-overflow",
@@ -914,7 +917,7 @@ test("compact-only selection keeps automatic compression in the Phase-less Singl
         && message.content.includes('<phase_content name="compact">'));
     yield plainResponse(isCompaction ? "auto compact summary" : "chat reply");
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1, contextWindow: 20_000 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "compact-only-single-loop",
@@ -925,7 +928,7 @@ test("compact-only selection keeps automatic compression in the Phase-less Singl
         phases: { entry: null, select: ["-default", "-stop"] },
       },
       stream,
-      model: { provider: "test", id: "model", contextWindow: 20_000 },
+      model: { provider: "test", id: "model" },
       options: {
         idempotencyKey: "compact-only-single-loop-agent",
         historySeed: [{
@@ -966,7 +969,6 @@ test("compact-only selection keeps automatic compression in the Phase-less Singl
 test("a no-Phase Single Loop rebuilds the same reduced resources across Runtime restart", async () => {
   const directory = await mkdtemp(join(tmpdir(), "rowan-single-loop-restart-"));
   const filename = join(directory, "runtime.sqlite");
-  const configs = new InMemoryConfigProvider();
   const requests: LlmRequest[] = [];
   const stream: StreamFn = async function* (request) {
     requests.push(request);
@@ -974,7 +976,7 @@ test("a no-Phase Single Loop rebuilds the same reduced resources across Runtime 
   };
   try {
     const firstStore = new SqliteStore(filename);
-    const firstRuntime = await AgentRuntime.init({ store: firstStore, configs, concurrency: 1 });
+    const firstRuntime = await initTestRuntime({ store: firstStore, concurrency: 1, stream });
     try {
       const agentId = await createAgentWith(firstRuntime, {
         identity: "single-loop-restart",
@@ -999,7 +1001,7 @@ test("a no-Phase Single Loop rebuilds the same reduced resources across Runtime 
     }
 
     const secondStore = new SqliteStore(filename);
-    const secondRuntime = await AgentRuntime.init({ store: secondStore, configs, concurrency: 1 });
+    const secondRuntime = await initTestRuntime({ store: secondStore, concurrency: 1, stream });
     try {
       await seedResources(secondRuntime, {
         agents: [{

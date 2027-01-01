@@ -2,23 +2,25 @@ import { expect, test } from "bun:test";
 import {
   InMemoryStore,
   RuntimeError,
+  type AgentConfig,
 } from "../../src/runtime/index";
 import type {
   AgentId,
   AssistantMessage,
-  ConfigToken,
   MessageId,
   RunId,
 } from "../../src/runtime-events";
 import type { ExecutionCheckpoint, RunInteraction } from "../../src/runtime/contracts";
 
-const token = "config-1" as ConfigToken;
+const defaultConfig: AgentConfig = {
+  definition: { prompt: "Test prompt." },
+  model: { provider: "test", id: "model" },
+};
 
 test("Memory DurableStore keeps queued input out of canonical history until claim", async () => {
   const store = new InMemoryStore();
   const owner = await store.openOwner({ ownerId: "owner-1", leaseMs: 10_000 });
-  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-1", metadata: { name: "demo" }, configToken: token });
-  await owner.updateAgentConfigToken({ agentId: agent.id, token, idempotencyKey: "config-1" });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-1", metadata: { name: "demo" }, configuration: defaultConfig });
 
   const run = await owner.createRun({ agentId: agent.id, input: "hello", idempotencyKey: "run-1" });
   expect(run.state).toBe("queued");
@@ -38,8 +40,7 @@ test("Memory DurableStore keeps queued input out of canonical history until clai
 test("Memory DurableStore keeps manual input for every Control Run and skips empty system input", async () => {
   const store = new InMemoryStore();
   const owner = await store.openOwner({ ownerId: "owner-control", leaseMs: 10_000 });
-  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-control", configToken: token });
-  await owner.updateAgentConfigToken({ agentId: agent.id, token, idempotencyKey: "config-control" });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-control", configuration: defaultConfig });
 
   const manual = await owner.createRun({
     agentId: agent.id,
@@ -76,7 +77,7 @@ test("Memory DurableStore keeps manual input for every Control Run and skips emp
 test("Memory DurableStore replays a claim without duplicating the canonical input or events", async () => {
   const store = new InMemoryStore();
   const owner = await store.openOwner({ ownerId: "owner-1", leaseMs: 10_000 });
-  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent" });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent", configuration: defaultConfig });
   const run = await owner.createRun({ agentId: agent.id, input: "hello", idempotencyKey: "run" });
   const first = await owner.claimRun({
     runId: run.id,
@@ -97,16 +98,16 @@ test("Memory DurableStore replays a claim without duplicating the canonical inpu
 test("Memory DurableStore replays idempotent writes and rejects changed payloads", async () => {
   const store = new InMemoryStore();
   const owner = await store.openOwner({ ownerId: "owner-1", leaseMs: 10_000 });
-  const first = await owner.createAgentWithConfiguration({ idempotencyKey: "same", metadata: { a: 1 } });
-  const replay = await owner.createAgentWithConfiguration({ idempotencyKey: "same", metadata: { a: 1 } });
+  const first = await owner.createAgentWithConfiguration({ idempotencyKey: "same", metadata: { a: 1 }, configuration: defaultConfig });
+  const replay = await owner.createAgentWithConfiguration({ idempotencyKey: "same", metadata: { a: 1 }, configuration: defaultConfig });
   expect(replay.id).toBe(first.id);
-  await expect(owner.createAgentWithConfiguration({ idempotencyKey: "same", metadata: { a: 2 } })).rejects.toMatchObject({ code: "idempotency_conflict" });
+  await expect(owner.createAgentWithConfiguration({ idempotencyKey: "same", metadata: { a: 2 }, configuration: defaultConfig })).rejects.toMatchObject({ code: "idempotency_conflict" });
 });
 
 test("Memory DurableStore physically deletes an Agent and all owned Run data", async () => {
   const store = new InMemoryStore();
   const owner = await store.openOwner({ ownerId: "owner-delete", leaseMs: 10_000 });
-  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-delete" });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-delete", configuration: defaultConfig });
   const run = await owner.createRun({ agentId: agent.id, input: "remove me", idempotencyKey: "run-delete" });
 
   await owner.deleteAgent({
@@ -124,7 +125,7 @@ test("Memory DurableStore physically deletes an Agent and all owned Run data", a
 test("Memory DurableStore keeps an interrupted assistant output on cancellation", async () => {
   const store = new InMemoryStore();
   const owner = await store.openOwner({ ownerId: "owner-partial", leaseMs: 10_000 });
-  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-partial" });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-partial", configuration: defaultConfig });
   const run = await owner.createRun({ agentId: agent.id, input: "continue later", idempotencyKey: "run-partial" });
   const claim = await owner.claimRun({ runId: run.id, expectedRevision: run.revision });
   const output: AssistantMessage = {
@@ -155,8 +156,7 @@ test("Memory DurableStore keeps an interrupted assistant output on cancellation"
 test("Memory DurableStore rejects cancelled output whose message id belongs to another Run", async () => {
   const store = new InMemoryStore();
   const owner = await store.openOwner({ ownerId: "owner-cross-run", leaseMs: 10_000 });
-  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-cross-run", configToken: token });
-  await owner.updateAgentConfigToken({ agentId: agent.id, token, idempotencyKey: "config-cross-run" });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-cross-run", configuration: defaultConfig });
   const run1 = await owner.createRun({ agentId: agent.id, input: "first", idempotencyKey: "run-cross-run-1" });
   const claim1 = await owner.claimRun({ runId: run1.id, expectedRevision: run1.revision });
   const output1: AssistantMessage = {
@@ -199,7 +199,7 @@ test("Memory DurableStore rejects cancelled output whose message id belongs to a
 test("Memory DurableStore commits input boundaries and terminal outcomes atomically", async () => {
   const store = new InMemoryStore();
   const owner = await store.openOwner({ ownerId: "owner-1", leaseMs: 10_000 });
-  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent" });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent", configuration: defaultConfig });
   const run = await owner.createRun({ agentId: agent.id, input: "deploy", idempotencyKey: "run" });
   const claimed = await owner.claimRun({ runId: run.id, expectedRevision: 0 });
   const prompt: AssistantMessage = {
@@ -265,8 +265,7 @@ test("Memory DurableStore commits input boundaries and terminal outcomes atomica
 test("Memory DurableStore drops a Claim receipt when its Execution Attempt ends", async () => {
   const store = new InMemoryStore();
   const owner = await store.openOwner({ ownerId: "owner-claim-receipts", leaseMs: 10_000 });
-  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-claim-receipts", configToken: token });
-  await owner.updateAgentConfigToken({ agentId: agent.id, token, idempotencyKey: "config-claim-receipts" });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-claim-receipts", configuration: defaultConfig });
   const run = await owner.createRun({ agentId: agent.id, input: "deploy", idempotencyKey: "run-claim-receipts" });
   const claimReceiptKeys = () => store.exportState().operationReceipts
     .map(([key]) => key)
@@ -332,7 +331,7 @@ test("Memory DurableStore drops a Claim receipt when its Execution Attempt ends"
 test("Memory DurableStore drops a Claim receipt for an interrupted Execution Attempt", async () => {
   const store = new InMemoryStore();
   const owner = await store.openOwner({ ownerId: "owner-interrupt", leaseMs: 10_000 });
-  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-interrupt" });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-interrupt", configuration: defaultConfig });
   const run = await owner.createRun({ agentId: agent.id, input: "deploy", idempotencyKey: "run-interrupt" });
   const claimed = await owner.claimRun({ runId: run.id, expectedRevision: run.revision });
   expect(store.exportState().operationReceipts.map(([key]) => key))
@@ -350,8 +349,7 @@ test("Memory DurableStore drops a Claim receipt for an interrupted Execution Att
 test("Memory DurableStore drops Claim receipts left by a previous owner", async () => {
   const seededStore = new InMemoryStore();
   const seeded = await seededStore.openOwner({ ownerId: "owner-before", leaseMs: 10_000 });
-  const agent = await seeded.createAgentWithConfiguration({ idempotencyKey: "agent-before", configToken: token });
-  await seeded.updateAgentConfigToken({ agentId: agent.id, token, idempotencyKey: "config-before" });
+  const agent = await seeded.createAgentWithConfiguration({ idempotencyKey: "agent-before", configuration: defaultConfig });
   const run = await seeded.createRun({ agentId: agent.id, input: "deploy", idempotencyKey: "run-before" });
   const claimed = await seeded.claimRun({ runId: run.id, expectedRevision: run.revision });
   await seeded.commitOutcome({
@@ -406,7 +404,7 @@ test("Memory DurableStore resumes a Consumer from its durable checkpoint", async
   const owner = await store.openOwner({ ownerId: "owner-consumer", leaseMs: 10_000 });
   const first = await owner.openConsumer("consumer-1");
   expect(first.cursor).toBeUndefined();
-  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-consumer" });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-consumer", configuration: defaultConfig });
   await owner.createRun({ agentId: agent.id, input: "hello", idempotencyKey: "run-consumer" });
   const events = await owner.listEvents();
   await owner.advanceConsumerCheckpoint({ consumerId: "consumer-1", cursor: events[0]!.cursor });
@@ -427,6 +425,7 @@ test("InMemoryStore.fromState cancels open v0.12 Input Request runs with retirem
     incarnation: "v012-test",
     agents: [{
       id: "agt_1" as AgentId,
+      currentConfig: defaultConfig,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     }],
@@ -467,7 +466,7 @@ test("InMemoryStore.fromState cancels open v0.12 Input Request runs with retirem
 test("Memory DurableStore validates entryPhases arguments", async () => {
   const store = new InMemoryStore();
   const owner = await store.openOwner({ ownerId: "owner-entry-phases", leaseMs: 10_000 });
-  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-entry-phases" });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-entry-phases", configuration: defaultConfig });
 
   // Mutually exclusive with phasePayload
   await expect(owner.createRun({
@@ -513,7 +512,7 @@ test("Memory DurableStore validates entryPhases arguments", async () => {
 test("Memory DurableStore persists entryPhases and exposes them on snapshot", async () => {
   const store = new InMemoryStore();
   const owner = await store.openOwner({ ownerId: "owner-entry-phases-snap", leaseMs: 10_000 });
-  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-entry-phases-snap" });
+  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: "agent-entry-phases-snap", configuration: defaultConfig });
 
   const entryPhases = [
     { phase: "review", payload: { fast: true } },

@@ -1,11 +1,17 @@
 export { InMemoryStore } from "./durable-store";
 export { SqliteStore, type SqliteStoreOptions } from "./sqlite-durable-store";
-export { InMemoryConfigProvider, InMemoryConfigRepository, brandConfigToken, validateConfigResolution } from "./config-provider";
-export { ConfigCommandService, CONFIG_PROVIDER_DEADLINE_MS } from "./config-commands";
 export { pageAgents, pageRuns } from "./read-models";
 export { AgentRuntime } from "./durable-runtime";
 export { ResourceRegistry, ResourceRegistryError } from "./resource-registry";
-export { isConfigurationSnapshot, resolveConfigurationSnapshot } from "./configuration-snapshot";
+export { loadAgent, loadAgents } from "../harness/definitions";
+export { loadPhase, loadPhases } from "../harness/phases/loader";
+export { loadSkill, loadSkills } from "../harness/skills";
+export { requireSingleResource } from "../harness/resource-validation";
+export {
+  isConfigurationSnapshot,
+  parseAgentConfig,
+  resolveConfigurationSnapshot,
+} from "./configuration-snapshot";
 export {
   ExtensionLifetimeError,
   RuntimeBootstrapRegistry,
@@ -19,13 +25,13 @@ export type {
   ExtensionLifetimeErrorCode,
 } from "./extension-lifetime";
 export type {
+  AgentConfig,
   ContextCandidate,
   AgentRecord,
   AgentRun,
   AgentSummary,
   AgentRuntime as AgentRuntimeContract,
   AgentRuntimeOptions,
-  ConfigProvider,
   DurableConsumer,
   DurableStore,
   ExecutionCheckpoint,
@@ -40,17 +46,20 @@ export type {
   ModelStreamResolution,
   ModelStreamResolveInput,
   ModelStreamResolver,
+  PreparedTurn,
+  ResourceGrantEntry,
   RunSummary,
   RetentionResult,
   PortableWorkingSet,
+  PortableWorkingSetSnapshot,
   WorkingSetAnchor,
   OwnerLease,
   RunClaim,
+  RunOptions,
   RunRecord,
   DurableRunOptions,
   ControlPhaseRunOptions,
   EphemeralRunOptions,
-  ValidatedAgentConfiguration,
   RunSnapshot,
   RunBoundary,
   RunEvent,
@@ -105,35 +114,35 @@ export {
 } from "../harness/phases/interactions";
 export type {
   AgentDefinition,
+  FileResourceKind,
   LoadResult,
   ResourceDiagnostic,
+  ResourceDiagnosticCode,
   ResourceLoadInput,
+  ResourceLoadOptions,
+  ResourceLoadResult,
+  ResourceLoader,
   ResourceKind,
+  ResourceOwner,
   ResourceRef,
   ResourceRegistryErrorCode,
   ResourceSourceId,
   ResourceUnloadInput,
   ResourceView,
-  ResourceViewInput,
   ResolvedResourceView,
+  SourceDiagnostic,
 } from "./resource-registry";
 export type {
-  AgentConfiguration,
   AgentGenerationOptions,
   ConfigurationSnapshot,
-  DefinitionLayer,
-  InlineAgentConfiguration,
-  RegisteredAgentConfiguration,
 } from "./configuration-snapshot";
 export {
-  assertAgentConfiguration,
   assertToolExecutionResult,
   assertValidRunSnapshot,
   canonicalUserInput,
   isAssistantMessage,
   isRunFailure,
   normalizeUserInput,
-  validateAgentConfiguration,
   projectToolDefinition,
   mergeToolCall,
   isValidPresentationOutput,

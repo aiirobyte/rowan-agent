@@ -4,8 +4,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { InMemoryStore, SqliteStore } from "../../src/runtime/index";
-import type { AgentConfiguration, ExecutionCheckpoint } from "../../src/runtime/index";
+import type { AgentConfig, ExecutionCheckpoint } from "../../src/runtime/index";
 import type { EventCursor, MessageId, OutcomeId } from "../../src/runtime-events";
+import { canonicalAgentConfigDigest, resolveConfigurationSnapshot } from "../../src/runtime/configuration-snapshot";
+import { ResourceRegistry } from "../../src/runtime/resource-registry";
 
 function cursorSeq(cursor: EventCursor): number {
   return Number(String(cursor).split(":")[1]);
@@ -20,7 +22,6 @@ const CANONICAL_TABLES = [
   "agents",
   "blob_refs",
   "blobs",
-  "config_operations",
   "config_snapshots",
   "consumer_checkpoints",
   "context_compactions",
@@ -36,15 +37,27 @@ const CANONICAL_TABLES = [
   "tool_calls",
 ] as const;
 
-function makeConfig(identity: string, prompt = "You are concise."): AgentConfiguration {
+function makeConfig(prompt = "You are concise."): AgentConfig {
   return {
-    identity,
     model: { provider: "openai", id: "gpt-4.1-mini" },
-    name: "contract-assistant",
-    description: "Store contract test agent.",
-    prompt,
-    tools: [],
-    skills: [],
+    definition: {
+      name: "contract-assistant",
+      description: "Store contract test agent.",
+      prompt,
+      tools: [],
+      skills: [],
+    },
+  };
+}
+
+function makeTurn(config: AgentConfig) {
+  const { snapshot, sourceRevisions } = resolveConfigurationSnapshot(new ResourceRegistry(), config);
+  return {
+    snapshot,
+    turnContexts: [],
+    expectedConfigDigest: canonicalAgentConfigDigest(config),
+    expectedHistoryHead: null,
+    expectedSourceRevisions: sourceRevisions,
   };
 }
 
@@ -125,7 +138,6 @@ for (const { name, create } of stores) {
           ownerA.createAgentWithConfiguration({
             idempotencyKey: "stale-owner",
             configuration: makeConfig("stale:v1"),
-            configOperationId: "stale-op",
           }),
         ).rejects.toMatchObject({ code: "runtime_ownership_lost" });
 
@@ -134,7 +146,6 @@ for (const { name, create } of stores) {
           ownerB.createAgentWithConfiguration({
             idempotencyKey: "released-owner",
             configuration: makeConfig("released:v1"),
-            configOperationId: "released-op",
           }),
         ).rejects.toMatchObject({ code: "runtime_ownership_lost" });
       } finally {
@@ -142,45 +153,56 @@ for (const { name, create } of stores) {
       }
     });
 
-    test("atomic createAgentWithConfiguration, replay, conflict, and deleteAgent cleanup", async () => {
+    test("atomic createAgentWithConfiguration, updateAgentConfig replay/conflict, and deleteAgent cleanup", async () => {
       const { store, cleanup } = await create();
       try {
         const owner = await store.openOwner({ ownerId: "config-owner", leaseMs: 10_000 });
-        const provider = store.defaultConfigProvider!();
-        const signal = new AbortController().signal;
+        const cfgV1 = makeConfig("contract:v1");
+        const cfgV2 = makeConfig("contract:v2");
 
         const created = await owner.createAgentWithConfiguration({
           idempotencyKey: "agent-key-1",
           metadata: { role: "assistant" },
-          configuration: makeConfig("contract:v1"),
-          configOperationId: "cfg-op-1",
+          configuration: cfgV1,
         });
-        expect(created.currentConfigToken).toBeDefined();
-        expect(created.currentConfigIdentity).toBe("contract:v1");
+        expect(created.currentConfig).toEqual(cfgV1);
 
         const replay = await owner.createAgentWithConfiguration({
           idempotencyKey: "agent-key-1",
           metadata: { role: "assistant" },
-          configuration: makeConfig("contract:v1"),
-          configOperationId: "cfg-op-1",
+          configuration: cfgV1,
         });
         expect(replay.id).toBe(created.id);
-        expect(replay.currentConfigToken).toBe(created.currentConfigToken);
+        expect(replay.currentConfig).toEqual(cfgV1);
 
         await expect(
           owner.createAgentWithConfiguration({
             idempotencyKey: "agent-key-1",
             metadata: { role: "other" },
-            configuration: makeConfig("contract:v1"),
-            configOperationId: "cfg-op-1",
+            configuration: cfgV1,
           }),
         ).rejects.toMatchObject({ code: "idempotency_conflict" });
 
-        const token = created.currentConfigToken!;
-        await expect(provider.resolve({ agentId: created.id, token, signal })).resolves.toMatchObject({
-          kind: "available",
-          config: { identity: "contract:v1" },
+        const updated = await owner.updateAgentConfig({
+          agentId: created.id,
+          configuration: cfgV2,
+          idempotencyKey: "upd-1",
         });
+        expect(updated.currentConfig).toEqual(cfgV2);
+        const replayUpdate = await owner.updateAgentConfig({
+          agentId: created.id,
+          configuration: cfgV2,
+          idempotencyKey: "upd-1",
+        });
+        expect(replayUpdate.currentConfig).toEqual(cfgV2);
+        await expect(
+          owner.updateAgentConfig({
+            agentId: created.id,
+            configuration: cfgV1,
+            idempotencyKey: "upd-1",
+          }),
+        ).rejects.toMatchObject({ code: "idempotency_conflict" });
+
         expect((await owner.listAgents()).map((a) => a.id)).toEqual([created.id]);
 
         await owner.deleteAgent({
@@ -189,9 +211,6 @@ for (const { name, create } of stores) {
           confirmation: "agent-delete-v1",
         });
         expect(await owner.listAgents()).toEqual([]);
-        await expect(provider.resolve({ agentId: created.id, token, signal })).resolves.toMatchObject({
-          kind: "unavailable",
-        });
 
         await owner.sealAndReleaseOwner();
       } finally {
@@ -203,23 +222,23 @@ for (const { name, create } of stores) {
       const { store, cleanup } = await create();
       try {
         const owner = await store.openOwner({ ownerId: "lifecycle-owner", leaseMs: 10_000 });
+        const cfg = makeConfig("lifecycle:v1");
         const agent = await owner.createAgentWithConfiguration({
           idempotencyKey: "agent-lifecycle",
-          configuration: makeConfig("lifecycle:v1"),
-          configOperationId: "lifecycle-cfg-op",
+          configuration: cfg,
         });
-        const token = agent.currentConfigToken!;
 
         // Run 1: queued -> running -> input_required -> queued -> running -> completed
         const run1 = await owner.createRun({
           agentId: agent.id,
           input: "first question",
           idempotencyKey: "run-1",
-          pinnedConfigToken: token,
+          turn: makeTurn(cfg),
         });
         expect(run1.state).toBe("queued");
+        expect(run1.pinnedConfigToken).toBeDefined();
 
-        const claim1 = await owner.claimRun({ runId: run1.id, expectedRevision: run1.revision, configToken: token });
+        const claim1 = await owner.claimRun({ runId: run1.id, expectedRevision: run1.revision });
         expect(claim1.run.state).toBe("running");
 
         const waiting = await owner.commitInputRequired({
@@ -246,11 +265,10 @@ for (const { name, create } of stores) {
           interactionId: "ix-1",
           expectedRevision: waiting.revision,
           input: "bullet points",
-          pinnedConfigToken: token,
         });
         expect(requeued.state).toBe("queued");
 
-        const claim1b = await owner.claimRun({ runId: run1.id, expectedRevision: requeued.revision, configToken: token });
+        const claim1b = await owner.claimRun({ runId: run1.id, expectedRevision: requeued.revision });
         const withOutput = await owner.commitPhaseOutput({
           runId: run1.id,
           execution: claim1b.execution,
@@ -286,9 +304,8 @@ for (const { name, create } of stores) {
           agentId: agent.id,
           input: "second question",
           idempotencyKey: "run-2",
-          pinnedConfigToken: token,
         });
-        const claim2 = await owner.claimRun({ runId: run2.id, expectedRevision: run2.revision, configToken: token });
+        const claim2 = await owner.claimRun({ runId: run2.id, expectedRevision: run2.revision });
         const failed = await owner.commitOutcome({
           runId: run2.id,
           execution: claim2.execution,
@@ -302,7 +319,6 @@ for (const { name, create } of stores) {
           agentId: agent.id,
           input: "third question",
           idempotencyKey: "run-3",
-          pinnedConfigToken: token,
         });
         const cancelled = await owner.cancelRun({ runId: run3.id, expectedRevision: run3.revision, reason: "user_cancelled" });
         expect(cancelled.state).toBe("cancelled");
@@ -330,15 +346,14 @@ for (const { name, create } of stores) {
       const { store, cleanup } = await create();
       try {
         const owner = await store.openOwner({ ownerId: "revise-compact-owner", leaseMs: 10_000 });
+        const cfg = makeConfig("revise:v1");
         const agent = await owner.createAgentWithConfiguration({
           idempotencyKey: "agent-revise",
-          configuration: makeConfig("revise:v1"),
-          configOperationId: "revise-cfg-op",
+          configuration: cfg,
         });
-        const token = agent.currentConfigToken!;
 
-        const first = await owner.createRun({ agentId: agent.id, input: "draft v1", idempotencyKey: "r-first", pinnedConfigToken: token });
-        const claim1 = await owner.claimRun({ runId: first.id, expectedRevision: first.revision, configToken: token });
+        const first = await owner.createRun({ agentId: agent.id, input: "draft v1", idempotencyKey: "r-first", turn: makeTurn(cfg) });
+        const claim1 = await owner.claimRun({ runId: first.id, expectedRevision: first.revision });
         const target = claim1.history[0]!;
         await owner.commitOutcome({
           runId: first.id,
@@ -360,7 +375,6 @@ for (const { name, create } of stores) {
         expect(revised.invalidatedRunIds).toEqual([first.id]);
         expect(revised.replacementRun.state).toBe("queued");
 
-        // Idempotent replay
         const replay = await owner.reviseMessage({
           agentId: agent.id,
           messageId: target.id,
@@ -373,7 +387,6 @@ for (const { name, create } of stores) {
         const claimReplacement = await owner.claimRun({
           runId: revised.replacementRun.id,
           expectedRevision: revised.replacementRun.revision,
-          configToken: token,
         });
         expect(claimReplacement.history).toHaveLength(1);
         expect(claimReplacement.history[0]).toMatchObject({ id: target.id, content: "draft v2", messageRevision: 1 });
@@ -409,12 +422,10 @@ for (const { name, create } of stores) {
         const agent = await owner.createAgentWithConfiguration({
           idempotencyKey: "agent-consumer",
           configuration: makeConfig("consumer:v1"),
-          configOperationId: "consumer-cfg-op",
         });
-        const token = agent.currentConfigToken!;
 
-        const run = await owner.createRun({ agentId: agent.id, input: "hello", idempotencyKey: "c-run", pinnedConfigToken: token });
-        const claim = await owner.claimRun({ runId: run.id, expectedRevision: run.revision, configToken: token });
+        const run = await owner.createRun({ agentId: agent.id, input: "hello", idempotencyKey: "c-run" });
+        const claim = await owner.claimRun({ runId: run.id, expectedRevision: run.revision });
         await owner.commitOutcome({
           runId: run.id,
           execution: claim.execution,

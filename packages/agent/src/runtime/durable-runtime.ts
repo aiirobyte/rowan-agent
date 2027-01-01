@@ -1,20 +1,30 @@
-import type { ScopeRef } from "@mori-ai/models";
-import type { AgentId, ConfigToken, ContextConfiguration, JsonObject, JsonValue, Message, MessageId, RunId, UserContent } from "../runtime-events";
+import type { ModelRef, ScopeRef, StreamFn } from "@mori-ai/models";
+import type {
+  AgentId,
+  ConfigToken,
+  ContextCandidate,
+  ContextConfiguration,
+  JsonObject,
+  JsonValue,
+  Message,
+  MessageId,
+  RunId,
+  UserContent,
+} from "../runtime-events";
 import { createId, deferred, type Deferred } from "../utils";
 import { preparePhasePayload } from "../harness/phases/input";
 import { RunInteractionCancelledError, type RunInteractionRequest } from "../harness/phases/interactions";
 import { InMemoryExtensionHost } from "../extensions/host";
 import type { ExtensionAgentsRuntimeDelegate } from "../extensions/api";
 import type { ExtensionHost } from "../extensions/types";
-import { ConfigCommandService } from "./config-commands";
 import type {
+  AgentConfig,
   AgentDeletionRequest,
   AgentRecord,
   AgentRun,
   AgentRuntime as AgentRuntimeContract,
   AgentRuntimeOptions,
   AgentSummary,
-  ConfigProvider,
   ContextStatus,
   ControlPhaseRunOptions,
   DurableConsumer,
@@ -28,6 +38,9 @@ import type {
   OwnedStore,
   Page,
   PortableWorkingSet,
+  PortableWorkingSetSnapshot,
+  PreparedTurn,
+  ResourceGrantEntry,
   RunBoundary,
   RunEvent,
   RunRecord,
@@ -37,14 +50,22 @@ import type {
   UserInput,
   WorkingSetAnchor,
 } from "./contracts";
-import { assertMetadata, assertStartOptions, validateAgentConfiguration } from "./contracts";
-import { InMemoryConfigProvider } from "./config-provider";
 import {
+  assertMetadata,
+  assertStartOptions,
+  normalizeContextCandidates,
+  normalizeModelRef,
+  normalizeScopeRef,
+} from "./contracts";
+import {
+  canonicalAgentConfigDigest,
   configurationSnapshotDigest,
-  portableAgentConfiguration,
+  expandResourceGrants,
+  isConfigurationSnapshot,
+  parseAgentConfig,
   resolveConfigurationSnapshot,
+  resolveTurnContexts,
   sha256Hex,
-  type AgentConfiguration,
   type ConfigurationSnapshot,
 } from "./configuration-snapshot";
 import { canonicalJson } from "./json";
@@ -52,11 +73,12 @@ import { DelegationCoordinator } from "./delegation";
 import { DurableToolExecutor } from "./durable-tool-executor";
 import { isControlMetadata, isControlRun } from "./durable-store";
 import { RuntimeError } from "./errors";
-import { assembleRegisteredExtensions } from "./extensions";
+import { projectSnapshotContext } from "./extensions";
 import { RuntimeBootstrapRegistry, RuntimeExtensionLifetime } from "./extension-lifetime";
 import { LiveInteractions } from "./live-interactions";
+import { resolveCatalogModelStream } from "./model-stream";
 import { pageAgents, pageRuns } from "./read-models";
-import type { LoadResult, ResourceLoadInput, ResourceUnloadInput } from "./resource-registry";
+import type { LoadResult, ResourceLoadInput, ResourceUnloadInput, ResourceView } from "./resource-registry";
 import {
   abortError,
   computeRunUsage,
@@ -65,19 +87,17 @@ import {
   isCompactControlRun,
   isYieldingControlPhaseRun,
   normalizePhaseRegistry,
-  resolveContextWindowForConfig,
+  resolveContextWindowForModel,
   startEphemeralRun,
   type ActiveExecution,
   type DurableRunExecutorHost,
   type EphemeralRunHost,
+  type ResolvedModelStream,
+  type TurnPreparationResult,
 } from "./run-executor";
 import { startSessionFilesConsumer } from "./session-files";
 import { TransientRunEventHub } from "./transient-run-events";
-import {
-  configurationView,
-  decideContextConfiguration,
-  type ConfigurationView,
-} from "./turn-configuration";
+import { configurationView, decideContextConfiguration } from "./turn-configuration";
 
 const DEFAULT_CONCURRENCY = 10;
 const DEFAULT_POLL_MS = 25;
@@ -85,6 +105,7 @@ const MAX_CONSUMER_IDLE_POLL_MS = 250;
 const RUN_STATE_CHECK_INTERVAL_MS = 1_000;
 const OWNER_LEASE_MS = 30_000;
 const OWNER_RENEWAL_MS = 10_000;
+const MAX_PREPARE_RETRIES = 4;
 
 type ConsumerSubscription = {
   consumerId: string;
@@ -108,6 +129,7 @@ type DurableRunDelegate = Readonly<{
     input?: JsonValue;
     cancel?: boolean;
     metadata?: JsonObject;
+    turnContexts?: readonly ContextCandidate[];
   }): Promise<void>;
   cancel(runId: RunId, reason?: string): Promise<RunBoundary>;
 }>;
@@ -115,8 +137,10 @@ type DurableRunDelegate = Readonly<{
 export class AgentRuntime implements AgentRuntimeContract {
   private readonly concurrency: number;
   private readonly owned: OwnedStore;
-  private readonly commands: ConfigCommandService;
   private readonly storeIncarnation: string;
+  private readonly defaultModel?: ModelRef;
+  private readonly resolveModelStream?: AgentRuntimeOptions["resolveModelStream"];
+  private readonly resourcePolicy?: AgentRuntimeOptions["resources"];
   private readonly activeAgents = new Set<AgentId>();
   private readonly executions = new Map<RunId, ActiveExecution>();
   private readonly executionDone = new Map<RunId, Promise<void>>();
@@ -142,19 +166,16 @@ export class AgentRuntime implements AgentRuntimeContract {
   private readonly retryDelayMs?: number;
 
   private constructor(
-    options: AgentRuntimeOptions & { configs: ConfigProvider; host: ExtensionHost; storeOwnsConfigRepository: boolean },
+    options: AgentRuntimeOptions & { host: ExtensionHost },
     owned: OwnedStore,
     resources: RuntimeBootstrapRegistry,
   ) {
     this.host = options.host;
     this.owned = owned;
-    this.commands = new ConfigCommandService(
-      owned,
-      options.configs,
-      String(owned.lease.token).split(":")[0]!,
-      options.storeOwnsConfigRepository,
-    );
     this.storeIncarnation = String(owned.lease.token).split(":")[0]!;
+    this.defaultModel = options.defaultModel === undefined ? undefined : normalizeModelRef(options.defaultModel, "defaultModel");
+    this.resolveModelStream = options.resolveModelStream;
+    this.resourcePolicy = options.resources;
     this.concurrency = options.concurrency ?? DEFAULT_CONCURRENCY;
     this.resources = resources;
     this.retryDelayMs = options.retryDelayMs;
@@ -164,9 +185,9 @@ export class AgentRuntime implements AgentRuntimeContract {
     });
     this.delegation = new DelegationCoordinator({
       owned,
-      commands: this.commands,
       assertOpen: () => this.assertOpen(),
       requireAgent: (agentId) => this.requireAgent(agentId),
+      createAgent: (config, createOptions) => this.createAgentInternal(config, createOptions),
       start: (agentId, input, startOptions) => this.startDurableRun(agentId, input, startOptions),
       hasConsumer: (consumerId) => this.consumers.has(consumerId),
       consume: (input) => this.consume(input),
@@ -180,26 +201,24 @@ export class AgentRuntime implements AgentRuntimeContract {
     });
     this.ephemeralHost = {
       resources: this.resources,
-      ...(options.resolveModelStream === undefined ? {} : { resolveModelStream: options.resolveModelStream }),
+      ...(this.defaultModel === undefined ? {} : { defaultModel: this.defaultModel }),
+      ...(this.resolveModelStream === undefined ? {} : { resolveModelStream: this.resolveModelStream }),
+      grantsFor: (input) => this.grantsFor(input),
+      resolveStreamsForSnapshot: (input) => this.resolveStreamsForSnapshot(input),
       assertOpen: () => this.assertOpen(),
       isClosed: () => this.closed,
       registerController: (controller) => {
         this.ephemeralControllers.add(controller);
-        return () => {
-          this.ephemeralControllers.delete(controller);
-        };
+        return () => { this.ephemeralControllers.delete(controller); };
       },
       registerTask: (task) => {
         this.ephemeralTasks.add(task);
-        return () => {
-          this.ephemeralTasks.delete(task);
-        };
+        return () => { this.ephemeralTasks.delete(task); };
       },
     };
     this.durableExecutorHost = {
       owned,
       resources: this.resources,
-      commands: this.commands,
       executions: this.executions,
       cancellationRequested: this.cancellationRequested,
       cancellationReasons: this.cancellationReasons,
@@ -209,8 +228,7 @@ export class AgentRuntime implements AgentRuntimeContract {
       ...(this.retryDelayMs === undefined ? {} : { retryDelayMs: this.retryDelayMs }),
       isClosed: () => this.closed,
       requireAgent: (agentId) => this.requireAgent(agentId),
-      resolveConfig: (config) => this.resolveConfiguration(config),
-      ...(options.resolveModelStream === undefined ? {} : { resolveModelStream: options.resolveModelStream }),
+      prepareTurnFor: (input) => this.prepareTurnFor(input),
       registerPreparationController: (runId, controller) => {
         this.preparationControllers.set(runId, controller);
         return () => {
@@ -219,7 +237,6 @@ export class AgentRuntime implements AgentRuntimeContract {
           }
         };
       },
-      configurationAssemblyFor: (agent, token, scope) => this.configurationAssemblyFor(agent, token, scope),
       archiveDirFor: (agentId) => this.archiveDirFor(agentId),
       cancelLiveInteractions: (runId, reason) => this.cancelLiveInteractions(runId, reason),
       handleRunEnd: (runId, agentId, outcome) => this.handleRunEnd(runId, agentId, outcome),
@@ -235,16 +252,13 @@ export class AgentRuntime implements AgentRuntimeContract {
 
   static async init(options: AgentRuntimeOptions): Promise<AgentRuntime> {
     if (!options.store) throw new TypeError("AgentRuntime requires a DurableStore");
-    const defaultConfigs = options.store.defaultConfigProvider?.();
-    const configs = options.configs ?? defaultConfigs ?? new InMemoryConfigProvider();
-    const storeOwnsConfigRepository = options.configs === undefined && defaultConfigs !== undefined;
     const host = options.host ?? new InMemoryExtensionHost();
     const concurrency = options.concurrency ?? DEFAULT_CONCURRENCY;
     if (!Number.isInteger(concurrency) || concurrency <= 0) throw new TypeError("concurrency must be a positive integer");
     const owned = await options.store.openOwner({ ownerId: createId("owner"), leaseMs: OWNER_LEASE_MS });
     const extensions = new RuntimeExtensionLifetime({ host });
     const runtime = new AgentRuntime(
-      { ...options, configs, concurrency, host, storeOwnsConfigRepository },
+      { ...options, concurrency, host },
       owned,
       new RuntimeBootstrapRegistry(extensions),
     );
@@ -266,7 +280,6 @@ export class AgentRuntime implements AgentRuntimeContract {
       if (options.sessionFiles) {
         await startSessionFilesConsumer(runtime, options.sessionFiles);
       }
-      // Children created before a restart still report to their parents.
       if ((await owned.listAgents()).some((agent) => agent.parentAgentId !== undefined)) runtime.delegation.reportChildRuns();
       return runtime;
     } catch (error) {
@@ -274,6 +287,296 @@ export class AgentRuntime implements AgentRuntimeContract {
       await owned.sealAndReleaseOwner().catch(() => undefined);
       throw error;
     }
+  }
+
+  private grantsFor(input: Readonly<{ agentId: AgentId; agentMetadata?: JsonObject; scope: ScopeRef }>): readonly ResourceGrantEntry[] {
+    return this.resourcePolicy ? this.resourcePolicy(input) : [];
+  }
+
+  private viewFor(input: Readonly<{ agentId: AgentId; agentMetadata?: JsonObject; scope: ScopeRef }>): ResourceView {
+    return expandResourceGrants(this.grantsFor(input), (kind, id) => this.resources.isImplicitSource(kind, id));
+  }
+
+  private assertSnapshotAuthorized(
+    snapshot: ConfigurationSnapshot,
+    input: Readonly<{ agentId: AgentId; agentMetadata?: JsonObject; scope: ScopeRef; requireLiveBindings?: boolean }>,
+  ): void {
+    const view = this.viewFor(input);
+    const checkSource = (kind: keyof ResourceView, sourceId: string): void => {
+      if (sourceId === "rowan.core" || sourceId === "inline") return;
+      if (!view[kind].includes(sourceId)) {
+        throw new RuntimeError("configuration_unavailable", {
+          agentId: input.agentId,
+          retryable: false,
+          reason: `Source "${sourceId}" for ${kind} is not authorised for this Agent.`,
+        });
+      }
+    };
+    if (snapshot.resources.agent) checkSource("agents", snapshot.resources.agent.sourceId);
+    for (const tool of snapshot.resources.tools) {
+      checkSource("tools", tool.origin.sourceId);
+      if (input.requireLiveBindings && tool.origin.sourceId !== "rowan.core") {
+        if (!this.resources.resolveToolBinding(tool.binding, tool.origin)) {
+          throw new RuntimeError("configuration_unavailable", {
+            agentId: input.agentId,
+            retryable: false,
+            reason: `Tool binding "${tool.definition.name}@${tool.binding.version}" is unavailable.`,
+          });
+        }
+      }
+    }
+    for (const origin of snapshot.resources.skillOrigins) {
+      if (origin === "inline") continue;
+      checkSource(origin.kind === "agent" ? "agents" : "skills", origin.sourceId);
+    }
+    for (const phase of snapshot.resources.phases.entries) {
+      if (phase.origin.kind === "source") {
+        checkSource("phases", phase.origin.ref.sourceId);
+      } else if (phase.origin.kind === "agent") {
+        checkSource("agents", phase.origin.owner.sourceId);
+      }
+      if (input.requireLiveBindings && phase.binding && phase.binding.kind !== "builtin") {
+        const sourceId = phase.origin.kind === "source"
+          ? phase.origin.ref.sourceId
+          : phase.origin.kind === "agent"
+            ? phase.origin.owner.sourceId
+            : undefined;
+        if (phase.binding.kind === "extension") {
+          if (!sourceId || !this.resources.resolvePhaseBinding(phase.binding, sourceId, phase.definition.name)) {
+            throw new RuntimeError("configuration_unavailable", {
+              agentId: input.agentId,
+              retryable: false,
+              reason: `Phase binding "${phase.definition.name}@${phase.binding.version}" is unavailable.`,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  private async resolveStreamsForSnapshot(input: Readonly<{
+    snapshot: ConfigurationSnapshot;
+    agentId: AgentId;
+    agentMetadata?: JsonObject;
+    runId: RunId;
+    scope: ScopeRef;
+    ephemeral: boolean;
+    pinned: boolean;
+    allowDeferred: boolean;
+    signal: AbortSignal;
+  }>): Promise<
+    | { kind: "available"; snapshot: ConfigurationSnapshot; model: ModelRef; stream: StreamFn; contextWindow?: number }
+    | { kind: "deferred"; retryAfterMs?: number }
+    | { kind: "unavailable"; reason: string }
+  > {
+    const resolveOne = async (requested: ModelRef): Promise<
+      | { kind: "available"; resolved: ResolvedModelStream }
+      | { kind: "deferred"; retryAfterMs?: number }
+      | { kind: "unavailable"; reason: string }
+    > => {
+      if (this.resolveModelStream) {
+        const res = await this.resolveModelStream({
+          agentId: input.agentId,
+          ...(input.agentMetadata === undefined ? {} : { agentMetadata: input.agentMetadata }),
+          runId: input.runId,
+          scope: input.scope,
+          model: requested,
+          ephemeral: input.ephemeral,
+          signal: input.signal,
+        });
+        if (res) {
+          if (res.kind === "unavailable") return res;
+          if (res.kind === "deferred") {
+            if (!input.allowDeferred) {
+              return {
+                kind: "unavailable",
+                reason: `Model stream resolution deferred${res.retryAfterMs === undefined ? "" : ` for ${res.retryAfterMs}ms`}.`,
+              };
+            }
+            return res;
+          }
+          const resolvedModel = normalizeModelRef(res.model, "resolveModelStream.model");
+          if (input.pinned && (resolvedModel.provider !== requested.provider || resolvedModel.id !== requested.id)) {
+            return {
+              kind: "unavailable",
+              reason: `Pinned model "${requested.provider}/${requested.id}" cannot be remapped to "${resolvedModel.provider}/${resolvedModel.id}" on recovery.`,
+            };
+          }
+          return {
+            kind: "available",
+            resolved: {
+              model: resolvedModel,
+              stream: res.stream,
+              ...(res.contextWindow === undefined ? {} : { contextWindow: res.contextWindow }),
+            },
+          };
+        }
+      }
+      const catalogResolved = await resolveCatalogModelStream(requested);
+      return { kind: "available", resolved: catalogResolved };
+    };
+
+    const baseRes = await resolveOne(input.snapshot.model);
+    if (baseRes.kind !== "available") return baseRes;
+
+    const streamsByModelKey = new Map<string, StreamFn>([
+      [modelKey(baseRes.resolved.model), baseRes.resolved.stream],
+    ]);
+
+    let phasesChanged = false;
+    const nextEntries = [];
+    for (const entry of input.snapshot.resources.phases.entries) {
+      if (!entry.definition.model) {
+        nextEntries.push(entry);
+        continue;
+      }
+      const phaseRes = await resolveOne(entry.definition.model);
+      if (phaseRes.kind !== "available") return phaseRes;
+      streamsByModelKey.set(modelKey(phaseRes.resolved.model), phaseRes.resolved.stream);
+      if (!sameModel(phaseRes.resolved.model, entry.definition.model)) {
+        phasesChanged = true;
+        nextEntries.push({ ...entry, definition: { ...entry.definition, model: phaseRes.resolved.model } });
+      } else {
+        nextEntries.push(entry);
+      }
+    }
+
+    const modelChanged = !sameModel(baseRes.resolved.model, input.snapshot.model);
+    const finalSnapshot: ConfigurationSnapshot = (modelChanged || phasesChanged)
+      ? Object.freeze({
+          ...input.snapshot,
+          model: baseRes.resolved.model,
+          resources: Object.freeze({
+            ...input.snapshot.resources,
+            phases: Object.freeze({
+              ...input.snapshot.resources.phases,
+              entries: phasesChanged ? Object.freeze(nextEntries) : input.snapshot.resources.phases.entries,
+            }),
+          }),
+        })
+      : input.snapshot;
+
+    const dispatchStream: StreamFn = streamsByModelKey.size === 1
+      ? baseRes.resolved.stream
+      : (request, callContext) => (streamsByModelKey.get(modelKey(request.model)) ?? baseRes.resolved.stream)(request, callContext);
+
+    return {
+      kind: "available",
+      snapshot: finalSnapshot,
+      model: baseRes.resolved.model,
+      stream: dispatchStream,
+      ...(baseRes.resolved.contextWindow === undefined ? {} : { contextWindow: baseRes.resolved.contextWindow }),
+    };
+  }
+
+  /** Single Turn preparation path shared by claim, pre-pin, reply, and boundary answer. */
+  private async prepareTurnFor(input: Readonly<{
+    agent: AgentRecord;
+    runId: RunId;
+    scope: ScopeRef;
+    pinnedConfigToken?: ConfigToken;
+    inputTurnContexts?: readonly ContextCandidate[];
+    needsContextConfig: boolean;
+    resolveModelStream: boolean;
+    allowDeferred: boolean;
+    signal: AbortSignal;
+  }>): Promise<TurnPreparationResult> {
+    const { agent, runId, scope } = input;
+    const history = await this.owned.history(agent.id);
+    const lastMessage = history.at(-1);
+    const expectedHistoryHead = lastMessage
+      ? { id: lastMessage.id, revision: lastMessage.messageRevision ?? 0 }
+      : null;
+    const messages = input.needsContextConfig ? await this.owned.contextMessages(agent.id) : [];
+    const expectedConfigDigest = canonicalAgentConfigDigest(agent.currentConfig);
+
+    let snapshot: ConfigurationSnapshot;
+    let sourceRevisions: PreparedTurn["expectedSourceRevisions"] = { agent: [], tool: [], skill: [], phase: [] };
+    if (input.pinnedConfigToken !== undefined) {
+      const stored = await this.owned.getSnapshot(agent.id, input.pinnedConfigToken);
+      if (!stored) {
+        return { kind: "unavailable", reason: "Pinned configuration snapshot is not retained." };
+      }
+      this.assertSnapshotAuthorized(stored, { agentId: agent.id, agentMetadata: agent.metadata, scope });
+      snapshot = stored;
+    } else {
+      const view = this.viewFor({ agentId: agent.id, agentMetadata: agent.metadata, scope });
+      const resolved = resolveConfigurationSnapshot(this.resources, agent.currentConfig, {
+        view,
+        defaultModel: this.defaultModel,
+      });
+      snapshot = resolved.snapshot;
+      sourceRevisions = resolved.sourceRevisions;
+    }
+
+    let resolvedStream: ResolvedModelStream | undefined;
+    if (input.resolveModelStream) {
+      const modelRes = await this.resolveStreamsForSnapshot({
+        snapshot,
+        agentId: agent.id,
+        ...(agent.metadata === undefined ? {} : { agentMetadata: agent.metadata }),
+        runId,
+        scope,
+        ephemeral: false,
+        pinned: input.pinnedConfigToken !== undefined,
+        allowDeferred: input.allowDeferred,
+        signal: input.signal,
+      });
+      if (modelRes.kind === "deferred") return modelRes;
+      if (modelRes.kind === "unavailable") return modelRes;
+      snapshot = modelRes.snapshot;
+      resolvedStream = {
+        model: modelRes.model,
+        stream: modelRes.stream,
+        ...(modelRes.contextWindow === undefined ? {} : { contextWindow: modelRes.contextWindow }),
+      };
+    }
+
+    const turnContexts = resolveTurnContexts(
+      snapshot.contexts,
+      agent.currentConfig.turnContexts,
+      input.inputTurnContexts,
+    );
+
+    let configuration: Omit<ContextConfiguration, "token"> | undefined;
+    if (input.needsContextConfig) {
+      const view = configurationView(snapshot);
+      const decided = await decideContextConfiguration({
+        messages,
+        token: "__pending__" as ConfigToken,
+        view,
+        resolveView: async (token) => {
+          const prev = await this.owned.getSnapshot(agent.id, token);
+          return prev ? configurationView(prev) : undefined;
+        },
+      });
+      if (decided !== undefined) {
+        const { token: _omitToken, ...rest } = decided;
+        configuration = rest;
+      }
+    }
+
+    // Recheck grants immediately before handing off to synchronous Store commit.
+    if (input.pinnedConfigToken === undefined) {
+      const recheckView = this.viewFor({ agentId: agent.id, agentMetadata: agent.metadata, scope });
+      const currentRevisions = this.resources.resolveView(recheckView).revisions;
+      if (canonicalJson(currentRevisions as never) !== canonicalJson(sourceRevisions as never)) {
+        return { kind: "stale" };
+      }
+    }
+
+    return {
+      kind: "ready",
+      turn: {
+        snapshot,
+        turnContexts,
+        ...(configuration === undefined ? {} : { configuration }),
+        expectedConfigDigest,
+        expectedHistoryHead,
+        expectedSourceRevisions: sourceRevisions,
+      },
+      ...(resolvedStream === undefined ? {} : { resolvedModelStream: resolvedStream }),
+    };
   }
 
   private cancelLiveInteractions(runId: RunId, reason: string): void {
@@ -284,11 +587,7 @@ export class AgentRuntime implements AgentRuntimeContract {
     this.cancelLiveInteractions(runId, "Run ended.");
     if (this.startedRuns.has(runId)) {
       this.startedRuns.delete(runId);
-      await this.resources.extensionRunner.emitRunEnd({
-        runId,
-        agentId,
-        outcome,
-      });
+      await this.resources.extensionRunner.emitRunEnd({ runId, agentId, outcome });
     }
     this.resources.extensionRunner.dropRunState(runId);
   }
@@ -303,19 +602,37 @@ export class AgentRuntime implements AgentRuntimeContract {
     return this.resources.unload(input);
   }
 
-  async createAgent(config: AgentConfiguration | ConfigurationSnapshot, options: { idempotencyKey?: string; metadata?: JsonObject; historySeed?: HistorySeed } = {}): Promise<AgentId> {
+  private async createAgentInternal(
+    config: AgentConfig,
+    options: { idempotencyKey?: string; metadata?: JsonObject; parentAgentId?: AgentId; historySeed?: HistorySeed } = {},
+  ): Promise<AgentId> {
     this.assertOpen();
-    return this.commands.createAgent({
-      config,
+    const parsed = parseAgentConfig(config);
+    const created = await this.owned.createAgentWithConfiguration({
+      configuration: parsed,
       ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
+      ...(options.parentAgentId === undefined ? {} : { parentAgentId: options.parentAgentId }),
       ...(options.historySeed === undefined ? {} : { historySeed: options.historySeed }),
       idempotencyKey: options.idempotencyKey ?? crypto.randomUUID(),
     });
+    return created.id;
   }
 
-  async updateAgentConfig(agentId: AgentId, config: AgentConfiguration | ConfigurationSnapshot, options: { idempotencyKey: string }): Promise<void> {
+  async createAgent(
+    config: AgentConfig,
+    options: { idempotencyKey?: string; metadata?: JsonObject; historySeed?: HistorySeed } = {},
+  ): Promise<AgentId> {
+    return this.createAgentInternal(config, options);
+  }
+
+  async updateAgentConfig(agentId: AgentId, config: AgentConfig, options: { idempotencyKey: string }): Promise<void> {
     this.assertOpen();
-    await this.commands.updateAgentConfig({ agentId, config, idempotencyKey: options.idempotencyKey });
+    const parsed = parseAgentConfig(config);
+    await this.owned.updateAgentConfig({
+      agentId,
+      configuration: parsed,
+      idempotencyKey: options.idempotencyKey,
+    });
   }
 
   async deleteAgent(input: AgentDeletionRequest): Promise<void> {
@@ -327,7 +644,6 @@ export class AgentRuntime implements AgentRuntimeContract {
       }
     }
     await this.owned.deleteAgent(input);
-    await this.commands.deleteAgentConfig({ agentId: input.agentId });
   }
 
   async revise(agentId: AgentId, input: {
@@ -361,19 +677,9 @@ export class AgentRuntime implements AgentRuntimeContract {
   ): Promise<PortableWorkingSet> {
     this.assertOpen();
     const agent = await this.requireAgent(agentId);
-    if (!agent.currentConfigToken) {
-      throw new RuntimeError("configuration_unavailable", { agentId, retryable: false, reason: "Agent has no active configuration token." });
-    }
-    const resolution = await this.commands.resolve({ agent, token: agent.currentConfigToken });
-    if (resolution.kind !== "available") {
-      throw new RuntimeError("configuration_unavailable", {
-        agentId,
-        retryable: resolution.kind === "deferred",
-        reason: resolution.kind === "unavailable" ? resolution.reason : "Configuration resolution deferred.",
-      });
-    }
-    const configuration = portableAgentConfiguration(resolution.config);
-    const configDigest = configurationSnapshotDigest(configuration);
+    const configuration = parseAgentConfig(agent.currentConfig);
+    const configDigest = canonicalAgentConfigDigest(configuration);
+    const scope = agent.scope ?? [];
     const window = this.owned.activeMessagesAfterCompaction
       ? await this.owned.activeMessagesAfterCompaction(agentId)
       : {
@@ -382,25 +688,43 @@ export class AgentRuntime implements AgentRuntimeContract {
         };
     const compaction = window.compaction;
     const activeMessages = window.messages;
+    const referencedTokens = new Set<ConfigToken>();
+    for (const message of activeMessages) {
+      if (message.configuration?.token) referencedTokens.add(message.configuration.token);
+    }
+    if (compaction?.configuration?.token) referencedTokens.add(compaction.configuration.token);
+
+    const snapshots: PortableWorkingSetSnapshot[] = [];
+    for (const token of [...referencedTokens].sort((a, b) => String(a).localeCompare(String(b)))) {
+      const snapshot = await this.owned.getSnapshot(agentId, token);
+      if (!snapshot) {
+        throw new RuntimeError("configuration_unavailable", {
+          agentId,
+          retryable: false,
+          reason: `Referenced configuration snapshot "${token}" is missing.`,
+        });
+      }
+      snapshots.push({
+        token: String(token),
+        digest: configurationSnapshotDigest(snapshot),
+        snapshot,
+      });
+    }
     const anchor = options.anchor;
-    const workingSetDigest = computeWorkingSetDigest({
-      version: 1,
+    const payload = {
+      version: 1 as const,
       agentId,
-      configDigest,
+      scope,
       configuration,
+      configDigest,
+      snapshots,
       ...(compaction === undefined ? {} : { compaction }),
       activeMessages,
       ...(anchor === undefined ? {} : { anchor }),
-    });
+    };
     return {
-      version: 1,
-      agentId,
-      configDigest,
-      configuration,
-      ...(compaction === undefined ? {} : { compaction }),
-      activeMessages,
-      ...(anchor === undefined ? {} : { anchor }),
-      workingSetDigest,
+      ...payload,
+      workingSetDigest: sha256Hex(canonicalJson(payload as never)),
       exportedAt: new Date().toISOString(),
     };
   }
@@ -410,7 +734,6 @@ export class AgentRuntime implements AgentRuntimeContract {
     options: {
       idempotencyKey?: string;
       metadata?: JsonObject;
-      cwd?: string;
       expectedAnchor?: WorkingSetAnchor;
       expectedConfigDigest?: string;
     } = {},
@@ -419,29 +742,62 @@ export class AgentRuntime implements AgentRuntimeContract {
     if (!workingSet || workingSet.version !== 1) {
       throw new RuntimeError("invalid_argument", { argument: "workingSet.version", reason: "Unsupported working set version; expected 1." });
     }
-    if ("stream" in workingSet.configuration && workingSet.configuration.stream !== undefined) {
-      throw new RuntimeError("invalid_argument", { argument: "workingSet.configuration.stream", reason: "Portable working set configuration must not contain a stream callback." });
-    }
-    if ("cwd" in workingSet.configuration && workingSet.configuration.cwd !== undefined) {
-      throw new RuntimeError("invalid_argument", { argument: "workingSet.configuration.cwd", reason: "Portable working set configuration must not contain a machine-local cwd." });
-    }
-    const validatedConfig = validateAgentConfiguration(workingSet.configuration);
-    const computedConfigDigest = configurationSnapshotDigest(validatedConfig);
+    const parsedConfig = parseAgentConfig(workingSet.configuration);
+    const scope = normalizeScopeRef(workingSet.scope, "workingSet.scope");
+    const computedConfigDigest = canonicalAgentConfigDigest(parsedConfig);
     if (computedConfigDigest !== workingSet.configDigest) {
       throw new RuntimeError("invalid_argument", {
         argument: "workingSet.configDigest",
         reason: `Config digest mismatch: expected ${workingSet.configDigest}, got ${computedConfigDigest}.`,
       });
     }
-    const computedWorkingSetDigest = computeWorkingSetDigest({
+    if (!Array.isArray(workingSet.snapshots)) {
+      throw new RuntimeError("invalid_argument", { argument: "workingSet.snapshots", reason: "Working set snapshots must be an array." });
+    }
+    const tokenSet = new Set<string>();
+    for (const item of workingSet.snapshots) {
+      if (!item || typeof item.token !== "string" || item.token.trim() === "" || !isConfigurationSnapshot(item.snapshot)) {
+        throw new RuntimeError("invalid_argument", { argument: "workingSet.snapshots", reason: "Invalid snapshot entry in working set." });
+      }
+      if (tokenSet.has(item.token)) {
+        throw new RuntimeError("invalid_argument", { argument: "workingSet.snapshots", reason: `Duplicate snapshot token "${item.token}".` });
+      }
+      const actualDigest = configurationSnapshotDigest(item.snapshot);
+      if (actualDigest !== item.digest) {
+        throw new RuntimeError("invalid_argument", {
+          argument: "workingSet.snapshots",
+          reason: `Snapshot "${item.token}" digest mismatch.`,
+        });
+      }
+      tokenSet.add(item.token);
+    }
+    for (const msg of workingSet.activeMessages) {
+      if (msg.configuration?.token && !tokenSet.has(String(msg.configuration.token))) {
+        throw new RuntimeError("invalid_argument", {
+          argument: "workingSet.activeMessages",
+          reason: `Dangling snapshot token "${msg.configuration.token}" in activeMessages.`,
+        });
+      }
+    }
+    if (workingSet.compaction?.configuration?.token && !tokenSet.has(String(workingSet.compaction.configuration.token))) {
+      throw new RuntimeError("invalid_argument", {
+        argument: "workingSet.compaction",
+        reason: `Dangling snapshot token "${workingSet.compaction.configuration.token}" in compaction.`,
+      });
+    }
+
+    const sortedSnapshots = [...workingSet.snapshots].sort((a, b) => a.token.localeCompare(b.token));
+    const computedWorkingSetDigest = sha256Hex(canonicalJson({
       version: workingSet.version,
       agentId: workingSet.agentId,
-      configDigest: workingSet.configDigest,
+      scope,
       configuration: workingSet.configuration,
+      configDigest: workingSet.configDigest,
+      snapshots: sortedSnapshots,
       ...(workingSet.compaction === undefined ? {} : { compaction: workingSet.compaction }),
       activeMessages: workingSet.activeMessages,
       ...(workingSet.anchor === undefined ? {} : { anchor: workingSet.anchor }),
-    });
+    } as never));
     if (computedWorkingSetDigest !== workingSet.workingSetDigest) {
       throw new RuntimeError("invalid_argument", {
         argument: "workingSet.workingSetDigest",
@@ -468,22 +824,46 @@ export class AgentRuntime implements AgentRuntimeContract {
         });
       }
     }
-    const runtimeConfig: AgentConfiguration = options.cwd === undefined
-      ? workingSet.configuration
-      : { ...workingSet.configuration, cwd: options.cwd };
-    const hydratedCompaction = workingSet.compaction === undefined
-      ? undefined
-      : (() => {
-          const { coveredThrough: _omitCoveredThrough, ...rest } = workingSet.compaction;
-          return rest;
-        })();
-    return this.commands.createAgent({
-      config: runtimeConfig,
+
+    // Verify current host scope, resource grants, bindings, and model authorization.
+    const probeRunId = createId("hydrate") as RunId;
+    const probeSignal = new AbortController().signal;
+    for (const item of sortedSnapshots) {
+      this.assertSnapshotAuthorized(item.snapshot, {
+        agentId: workingSet.agentId,
+        ...(options.metadata === undefined ? {} : { agentMetadata: options.metadata }),
+        scope,
+        requireLiveBindings: true,
+      });
+      if (this.resolveModelStream) {
+        const modelRes = await this.resolveStreamsForSnapshot({
+          snapshot: item.snapshot,
+          agentId: workingSet.agentId,
+          ...(options.metadata === undefined ? {} : { agentMetadata: options.metadata }),
+          runId: probeRunId,
+          scope,
+          ephemeral: false,
+          pinned: true,
+          allowDeferred: false,
+          signal: probeSignal,
+        });
+        if (modelRes.kind !== "available") {
+          throw new RuntimeError("configuration_unavailable", {
+            agentId: workingSet.agentId,
+            retryable: false,
+            reason: modelRes.kind === "unavailable" ? modelRes.reason : "Model unavailable during hydration.",
+          });
+        }
+      }
+    }
+
+    const created = await this.owned.createAgentWithConfiguration({
+      configuration: parsedConfig,
+      workingSet: { ...workingSet, scope, snapshots: sortedSnapshots },
       ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
-      ...(workingSet.activeMessages.length === 0 ? {} : { historySeed: workingSet.activeMessages }),
-      ...(hydratedCompaction === undefined ? {} : { compaction: hydratedCompaction }),
       idempotencyKey: options.idempotencyKey ?? crypto.randomUUID(),
     });
+    return created.id;
   }
 
   private async contextStatus(agentId: AgentId, options: { contextWindow?: number } = {}): Promise<ContextStatus> {
@@ -505,15 +885,11 @@ export class AgentRuntime implements AgentRuntimeContract {
       }
     }
     const agent = await this.requireAgent(agentId);
-    if (!agent.activatedAt || !agent.currentConfigToken) throw new RuntimeError("agent_not_found", { agentId });
+    if (!agent.activatedAt) throw new RuntimeError("agent_not_found", { agentId });
     const active = (await this.owned.listRuns({ agentId }))
       .filter((run) => ["queued", "running", "input_required"].includes(run.state));
     const existing = active.find((run) => controlRunPhase(run) === options.phase);
-    // Reuse preserves the original Run's metadata; a later request does not
-    // rewrite the identity or host correlation data of the active Control Run.
     if (existing) return this.createRunHandle(existing.id);
-    // A suspended input-required Run does not occupy the execution slot. A
-    // held input-required Run still does, because its execution is alive.
     const blocking = active.find((run) => !isControlRun(run)
       && (run.state === "queued" || run.state === "running" || (run.state === "input_required" && run.execution !== undefined)));
     if (blocking) throw new RuntimeError("context_busy", { agentId, runId: blocking.id, actual: blocking.state });
@@ -528,10 +904,11 @@ export class AgentRuntime implements AgentRuntimeContract {
     };
     const run = await this.owned.createRun({
       agentId,
-      // An empty input is a system-triggered Control Run. A non-empty input
-      // represents a user invocation and is committed by the Durable Store.
       input: options.input ?? "",
       metadata,
+      ...(options.scope === undefined ? {} : { scope: options.scope }),
+      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+      ...(options.turnContexts === undefined ? {} : { turnContexts: options.turnContexts }),
       idempotencyKey: options.idempotencyKey ?? createId(`phase-${options.phase}`),
     });
     void this.pump();
@@ -545,8 +922,9 @@ export class AgentRuntime implements AgentRuntimeContract {
   ): Promise<AgentRun> {
     this.assertOpen();
     assertStartOptions(options);
-    const agent = await this.requireAgent(agentId);
-    if (!agent.activatedAt || !agent.currentConfigToken) throw new RuntimeError("agent_not_found", { agentId });
+    const normalizedTurnContexts = normalizeContextCandidates(options.turnContexts, "options.turnContexts");
+    const agent0 = await this.requireAgent(agentId);
+    if (!agent0.activatedAt) throw new RuntimeError("agent_not_found", { agentId });
 
     if (!isControlMetadata(options.metadata)) {
       const activeRuns = (await this.owned.listRuns({ agentId }))
@@ -558,92 +936,87 @@ export class AgentRuntime implements AgentRuntimeContract {
       }
     }
 
-    let phasePayload: JsonValue | undefined;
-    let pinnedConfigToken = agent.currentConfigToken;
-    let latestSnapshot: ConfigurationSnapshot | undefined;
-    let configuration: ContextConfiguration | undefined;
-    if (options.phasePayload !== undefined) {
-      const resolution = await this.commands.resolve({ agent, token: agent.currentConfigToken });
-      if (resolution.kind !== "available") {
-        throw new RuntimeError("configuration_unavailable", {
-          agentId,
-          retryable: resolution.kind === "deferred",
-          reason: resolution.kind === "deferred" ? "Configuration is deferred." : resolution.reason,
+    for (let attempt = 0; attempt < MAX_PREPARE_RETRIES; attempt += 1) {
+      const agent = await this.requireAgent(agentId);
+      const effectiveScope = options.scope !== undefined
+        ? normalizeScopeRef(options.scope, "options.scope")
+        : (agent.scope ?? []);
+      const waitingBoundary = !isControlMetadata(options.metadata)
+        ? (await this.owned.listRuns({ agentId })).find((candidate) =>
+            candidate.state === "input_required"
+            && candidate.execution === undefined
+            && (candidate.openInteractions ?? []).some((interaction) =>
+              interaction.kind === "user_input" && interaction.turnBoundary === true))
+        : undefined;
+
+      const needsPrePin = options.phasePayload !== undefined || options.entryPhases !== undefined;
+      let preparedTurn: PreparedTurn | undefined;
+      let phasePayload: JsonValue | undefined;
+
+      if (waitingBoundary || needsPrePin) {
+        const prepared = await this.prepareTurnFor({
+          agent,
+          runId: waitingBoundary?.id ?? (createId("prep") as RunId),
+          scope: effectiveScope,
+          ...(normalizedTurnContexts === undefined ? {} : { inputTurnContexts: normalizedTurnContexts }),
+          needsContextConfig: Boolean(waitingBoundary),
+          resolveModelStream: Boolean(waitingBoundary),
+          allowDeferred: false,
+          signal: new AbortController().signal,
         });
-      }
-      const config = this.resolveConfiguration(resolution.config);
-      latestSnapshot = config;
-      const assembly = assembleRegisteredExtensions(config, this.resources.extensionRunner, {
-        toolArchiveDir: this.archiveDirFor(agentId),
-        scope: options.scope,
-      });
-      const entryPhaseId = normalizePhaseRegistry(assembly.context.phases).entryPhaseId;
-      const phase = entryPhaseId ? assembly.context.phases?.phases.get(entryPhaseId) : undefined;
-      phasePayload = preparePhasePayload(phase?.input, options.phasePayload);
-      pinnedConfigToken = await this.commands.ensureSnapshotForDigest({
-        agent,
-        config,
-        operationId: `start-run-snapshot:${agentId}:${options.idempotencyKey}`,
-      });
-    }
-    if (!isControlMetadata(options.metadata)) {
-      const boundaryRun = (await this.owned.listRuns({ agentId })).find((candidate) =>
-        candidate.state === "input_required"
-        && candidate.execution === undefined
-        && (candidate.openInteractions ?? []).some((interaction) =>
-          interaction.kind === "user_input" && interaction.turnBoundary === true));
-      if (boundaryRun) {
-        if (latestSnapshot === undefined) {
-          try {
-            const resolution = await this.commands.resolve({ agent, token: agent.currentConfigToken });
-            if (resolution.kind === "available") latestSnapshot = this.resolveConfiguration(resolution.config);
-          } catch {
-            latestSnapshot = undefined;
-          }
-        }
-        if (latestSnapshot !== undefined) {
-          pinnedConfigToken = await this.commands.ensureSnapshotForDigest({
-            agent,
-            config: latestSnapshot,
-            operationId: `start-run-snapshot:${agentId}:${options.idempotencyKey}`,
-          });
-          const assembly = assembleRegisteredExtensions(latestSnapshot, this.resources.extensionRunner, {
-            toolArchiveDir: this.archiveDirFor(agentId),
-            scope: options.scope,
-          });
-          configuration = await decideContextConfiguration({
-            messages: await this.owned.contextMessages(agentId),
-            token: pinnedConfigToken,
-            view: configurationView(assembly.context),
-            resolveView: async (configToken) =>
-              (await this.configurationAssemblyFor(agent, configToken, options.scope))?.view,
+        if (prepared.kind === "stale") continue;
+        if (prepared.kind !== "ready") {
+          throw new RuntimeError("configuration_unavailable", {
+            agentId,
+            retryable: prepared.kind === "deferred",
+            reason: prepared.kind === "unavailable" ? prepared.reason : "Configuration is deferred.",
           });
         }
+        preparedTurn = prepared.turn;
+        if (options.phasePayload !== undefined) {
+          const context = projectSnapshotContext(prepared.turn.snapshot);
+          const entryPhaseId = normalizePhaseRegistry(context.phases).entryPhaseId;
+          const phase = entryPhaseId ? context.phases?.phases.get(entryPhaseId) : undefined;
+          phasePayload = preparePhasePayload(phase?.input, options.phasePayload);
+        }
+      }
+
+      try {
+        const run = await this.owned.createRun({
+          agentId,
+          input,
+          ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
+          ...(options.scope === undefined ? {} : { scope: effectiveScope }),
+          ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+          ...(normalizedTurnContexts === undefined ? {} : { turnContexts: normalizedTurnContexts }),
+          ...(phasePayload === undefined ? {} : { phasePayload }),
+          ...(options.entryPhases === undefined ? {} : { entryPhases: options.entryPhases }),
+          ...(preparedTurn === undefined ? {} : { turn: preparedTurn }),
+          idempotencyKey: options.idempotencyKey,
+        });
+        this.executions.get(run.id)?.onRevision(run.revision);
+        this.liveInteractions.resolveReplied(run);
+        void this.pump();
+        return this.createRunHandle(run.id);
+      } catch (error) {
+        if (error instanceof RuntimeError && error.code === "run_state_conflict" && preparedTurn !== undefined && attempt + 1 < MAX_PREPARE_RETRIES) {
+          continue;
+        }
+        throw error;
       }
     }
-    const run = await this.owned.createRun({
+    throw new RuntimeError("configuration_unavailable", {
       agentId,
-      input,
-      ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
-      ...(options.scope === undefined ? {} : { scope: options.scope }),
-      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-      ...(phasePayload === undefined ? {} : { phasePayload }),
-      ...(options.entryPhases === undefined ? {} : { entryPhases: options.entryPhases }),
-      ...(pinnedConfigToken === agent.currentConfigToken ? {} : { pinnedConfigToken }),
-      ...(configuration === undefined ? {} : { configuration }),
-      idempotencyKey: options.idempotencyKey,
+      retryable: true,
+      reason: "Turn preparation repeatedly raced with concurrent state changes.",
     });
-    this.executions.get(run.id)?.onRevision(run.revision);
-    this.liveInteractions.resolveReplied(run);
-    void this.pump();
-    return this.createRunHandle(run.id);
   }
 
   run(agentId: AgentId, input: UserInput, options: DurableRunOptions): Promise<AgentRun>;
   run(agentId: AgentId, options: ControlPhaseRunOptions): Promise<AgentRun>;
-  run(config: AgentConfiguration | ConfigurationSnapshot, input: UserInput, options?: EphemeralRunOptions): Promise<AgentRun>;
+  run(config: AgentConfig, input: UserInput, options?: EphemeralRunOptions): Promise<AgentRun>;
   run(
-    first: AgentId | AgentConfiguration | ConfigurationSnapshot,
+    first: AgentId | AgentConfig,
     second: UserInput | ControlPhaseRunOptions,
     third?: DurableRunOptions | EphemeralRunOptions,
   ): Promise<AgentRun> {
@@ -765,9 +1138,19 @@ export class AgentRuntime implements AgentRuntimeContract {
     return this.owned.history(agentId);
   }
 
-  private async respondInteraction(runId: RunId, input: { interactionId: string; input?: JsonValue; cancel?: boolean; metadata?: JsonObject }): Promise<void> {
+  private async respondInteraction(
+    runId: RunId,
+    input: {
+      interactionId: string;
+      input?: JsonValue;
+      cancel?: boolean;
+      metadata?: JsonObject;
+      turnContexts?: readonly ContextCandidate[];
+    },
+  ): Promise<void> {
     this.assertOpen();
     if (input.metadata !== undefined) assertMetadata(input.metadata, "input.metadata");
+    const normalizedTurnContexts = normalizeContextCandidates(input.turnContexts, "input.turnContexts");
     const live = this.liveInteractions.get(runId, input.interactionId);
     if (live) await live.ready;
     if (!input.cancel && input.input === undefined) {
@@ -775,62 +1158,76 @@ export class AgentRuntime implements AgentRuntimeContract {
       live?.reject(error);
       throw error;
     }
-    const snapshot = await this.owned.snapshotRun(runId);
-    if (snapshot.state !== "input_required" || !snapshot.interactions.some((interaction) => interaction.id === input.interactionId)) {
-      throw new RuntimeError("input_request_conflict", { runId, interactionId: input.interactionId, reason: "not_found" });
-    }
-    const target = snapshot.interactions.find((interaction) => interaction.id === input.interactionId);
-    let pinnedConfigToken: ConfigToken | undefined;
-    let configuration: ContextConfiguration | undefined;
-    if (!input.cancel && target?.kind === "user_input" && target.turnBoundary === true) {
-      const run = (await this.owned.listRuns({ agentId: snapshot.agentId })).find(({ id }) => id === runId);
-      if (run !== undefined && run.execution === undefined) {
-        const agent = await this.requireAgent(snapshot.agentId);
-        if (agent.currentConfigToken) {
-          try {
-            const resolution = await this.commands.resolve({ agent, token: agent.currentConfigToken });
-            if (resolution.kind === "available") {
-              const latest = this.resolveConfiguration(resolution.config);
-              pinnedConfigToken = await this.commands.ensureSnapshotForDigest({
-                agent,
-                config: latest,
-                operationId: `interaction-snapshot:${runId}:${input.interactionId}`,
-              });
-              const assembly = assembleRegisteredExtensions(latest, this.resources.extensionRunner, {
-                toolArchiveDir: this.archiveDirFor(snapshot.agentId),
-                scope: run.scope,
-              });
-              configuration = await decideContextConfiguration({
-                messages: await this.owned.contextMessages(snapshot.agentId),
-                token: pinnedConfigToken,
-                view: configurationView(assembly.context),
-                resolveView: async (configToken) =>
-                  (await this.configurationAssemblyFor(agent, configToken, run.scope))?.view,
-              });
-            }
-          } catch {
-            pinnedConfigToken = undefined;
-            configuration = undefined;
+
+    for (let attempt = 0; attempt < MAX_PREPARE_RETRIES; attempt += 1) {
+      const snapshot = await this.owned.snapshotRun(runId);
+      if (snapshot.state !== "input_required" || !snapshot.interactions.some((interaction) => interaction.id === input.interactionId)) {
+        throw new RuntimeError("input_request_conflict", { runId, interactionId: input.interactionId, reason: "not_found" });
+      }
+      const target = snapshot.interactions.find((interaction) => interaction.id === input.interactionId)!;
+      const isTurnBoundary = target.kind === "user_input" && target.turnBoundary === true;
+      if (normalizedTurnContexts !== undefined && (input.cancel === true || !isTurnBoundary)) {
+        throw new TypeError("turnContexts is only supported on non-cancelled turn-boundary user_input answers.");
+      }
+
+      let preparedTurn: PreparedTurn | undefined;
+      if (!input.cancel && isTurnBoundary) {
+        const run = (await this.owned.listRuns({ agentId: snapshot.agentId })).find(({ id }) => id === runId);
+        if (run !== undefined && run.execution === undefined) {
+          const agent = await this.requireAgent(snapshot.agentId);
+          const prepared = await this.prepareTurnFor({
+            agent,
+            runId,
+            scope: run.scope,
+            ...(normalizedTurnContexts === undefined ? {} : { inputTurnContexts: normalizedTurnContexts }),
+            needsContextConfig: true,
+            resolveModelStream: true,
+            allowDeferred: false,
+            signal: new AbortController().signal,
+          });
+          if (prepared.kind === "stale") continue;
+          if (prepared.kind !== "ready") {
+            throw new RuntimeError("configuration_unavailable", {
+              agentId: agent.id,
+              runId,
+              retryable: prepared.kind === "deferred",
+              reason: prepared.kind === "unavailable" ? prepared.reason : "Configuration is deferred.",
+            });
           }
+          preparedTurn = prepared.turn;
         }
       }
+
+      try {
+        const answered = await this.owned.answerInteraction({
+          runId,
+          interactionId: input.interactionId,
+          expectedRevision: snapshot.revision,
+          input: input.input,
+          cancel: input.cancel,
+          metadata: input.metadata,
+          ...(preparedTurn === undefined ? {} : { turn: preparedTurn }),
+        });
+        this.executions.get(runId)?.onRevision(answered.revision);
+        if (live) {
+          if (input.cancel) live.reject(new RunInteractionCancelledError("Run interaction cancelled."));
+          else live.resolve(input.input!);
+        }
+        if (answered.state === "queued") void this.pump();
+        return;
+      } catch (error) {
+        if (error instanceof RuntimeError && error.code === "run_state_conflict" && preparedTurn !== undefined && attempt + 1 < MAX_PREPARE_RETRIES) {
+          continue;
+        }
+        throw error;
+      }
     }
-    const answered = await this.owned.answerInteraction({
+    throw new RuntimeError("configuration_unavailable", {
+      agentId: (await this.owned.snapshotRun(runId)).agentId,
       runId,
-      interactionId: input.interactionId,
-      expectedRevision: snapshot.revision,
-      input: input.input,
-      cancel: input.cancel,
-      metadata: input.metadata,
-      ...(pinnedConfigToken === undefined ? {} : { pinnedConfigToken }),
-      ...(configuration === undefined ? {} : { configuration }),
+      retryable: true,
+      reason: "Boundary interaction preparation repeatedly raced with concurrent state changes.",
     });
-    this.executions.get(runId)?.onRevision(answered.revision);
-    if (live) {
-      if (input.cancel) live.reject(new RunInteractionCancelledError("Run interaction cancelled."));
-      else live.resolve(input.input!);
-    }
-    if (answered.state === "queued") void this.pump();
   }
 
   private async cancel(runId: RunId, reason?: string): Promise<RunBoundary> {
@@ -941,9 +1338,6 @@ export class AgentRuntime implements AgentRuntimeContract {
     let nextRunStateCheckAtMs = 0;
     try {
       while (true) {
-        // A live delta is already in memory: publish it before reading the
-        // durable log, so a streaming Run neither waits on a store read to
-        // reach the observer nor costs one read per chunk.
         const published = subscription.shift();
         if (published) {
           yield published;
@@ -951,10 +1345,6 @@ export class AgentRuntime implements AgentRuntimeContract {
         }
         const observationVersion = subscription.checkpoint();
         const aborted = options.signal?.aborted === true;
-        // A Run snapshot is the expensive read of this loop and it only covers
-        // a terminal state whose durable event was missed, while the durable
-        // event log below is read every turn. A streaming Run therefore costs
-        // one snapshot per interval instead of one per delta and poll turn.
         if (aborted || Date.now() >= nextRunStateCheckAtMs) {
           nextRunStateCheckAtMs = Date.now() + RUN_STATE_CHECK_INTERVAL_MS;
           const snapshot = await this.owned.snapshotRun(runId);
@@ -985,11 +1375,6 @@ export class AgentRuntime implements AgentRuntimeContract {
             subscription.clearTool(event.toolCall.toolCallId);
           }
           if (event.kind === "run_state_changed" && ["completed", "failed", "cancelled"].includes(event.to)) {
-            // Phase.Status and other live progress facts are transient, so
-            // they are not present in the durable event list above. Drain
-            // the queue before closing on the terminal durable event; this
-            // preserves a final status published immediately before Run
-            // completion for observers and host status bars.
             while (true) {
               const transient = subscription.shift();
               if (!transient) break;
@@ -1040,17 +1425,12 @@ export class AgentRuntime implements AgentRuntimeContract {
     if (this.closed) throw new RuntimeError("runtime_closed", null);
   }
 
-  /** Resolve one stored configuration to the snapshot this execution uses. A
-   * stored snapshot is already source-qualified and is used as it stands. */
-  resolveConfiguration(config: AgentConfiguration | ConfigurationSnapshot): ConfigurationSnapshot {
-    return resolveConfigurationSnapshot(this.resources, config);
-  }
-
   private async resolveContextWindow(agent: AgentRecord): Promise<number> {
-    if (!agent.currentConfigToken) return 128_000;
-    const resolution = await this.commands.resolve({ agent, token: agent.currentConfigToken });
-    if (resolution.kind !== "available") return 128_000;
-    return resolveContextWindowForConfig(this.resolveConfiguration(resolution.config));
+    const model = agent.currentConfig.model
+      ? normalizeModelRef(agent.currentConfig.model, "config.model")
+      : this.defaultModel;
+    if (!model) return 128_000;
+    return resolveContextWindowForModel(model);
   }
 
   private async requireAgent(agentId: AgentId): Promise<AgentRecord> {
@@ -1061,36 +1441,13 @@ export class AgentRuntime implements AgentRuntimeContract {
 
   private archiveDirFor(agentId: AgentId): string | undefined {
     const store = this.owned as unknown as { contextArchiveDir?: (id: AgentId) => string };
-    const archiveDir = store.contextArchiveDir?.(agentId);
-    return archiveDir === undefined ? undefined : archiveDir;
+    return store.contextArchiveDir?.(agentId);
   }
 
   private async failQueued(run: RunRecord, message: string): Promise<void> {
     await this.owned.failQueuedRun({ runId: run.id, expectedRevision: run.revision, failure: { code: "configuration_unavailable", message } }).catch((error) => {
       if (!(error instanceof RuntimeError) || !["run_state_conflict", "runtime_ownership_lost", "run_not_found"].includes(error.code)) throw error;
     });
-  }
-
-  private async configurationAssemblyFor(
-    agent: AgentRecord,
-    token: ConfigToken,
-    scope: ScopeRef | undefined,
-  ): Promise<Readonly<{
-    assembly: ReturnType<typeof assembleRegisteredExtensions>;
-    view: ConfigurationView;
-  }> | undefined> {
-    try {
-      const resolution = await this.commands.resolve({ agent, token });
-      if (resolution.kind !== "available") return undefined;
-      const snapshot = this.resolveConfiguration(resolution.config);
-      const assembly = assembleRegisteredExtensions(snapshot, this.resources.extensionRunner, {
-        toolArchiveDir: this.archiveDirFor(agent.id),
-        ...(scope === undefined ? {} : { scope }),
-      });
-      return { assembly, view: configurationView(assembly.context) };
-    } catch {
-      return undefined;
-    }
   }
 
   private startHeartbeat(): void {
@@ -1109,7 +1466,9 @@ class DurableRun implements AgentRun {
   messages(): Promise<readonly Message[]> { return this.runtime.messages(this.id); }
   observe(options?: { after?: EventCursor; signal?: AbortSignal }): AsyncIterable<RunEvent> { return this.runtime.observe(this.id, options); }
   wait(options?: { signal?: AbortSignal }): Promise<RunBoundary> { return this.runtime.wait(this.id, options); }
-  respondInteraction(input: { interactionId: string; input?: JsonValue; cancel?: boolean; metadata?: JsonObject }): Promise<void> { return this.runtime.respondInteraction(this.id, input); }
+  respondInteraction(input: { interactionId: string; input?: JsonValue; cancel?: boolean; metadata?: JsonObject; turnContexts?: readonly ContextCandidate[] }): Promise<void> {
+    return this.runtime.respondInteraction(this.id, input);
+  }
   cancel(reason?: string): Promise<RunBoundary> { return this.runtime.cancel(this.id, reason); }
 }
 
@@ -1131,14 +1490,6 @@ function delay(ms: number): Promise<void> { return new Promise((resolve) => setT
 
 function cursorSequence(cursor: EventCursor): number { return Number(String(cursor).split(":").at(-1) ?? 0); }
 
-function computeWorkingSetDigest(payload: {
-  version: 1;
-  agentId: AgentId;
-  configDigest: string;
-  configuration: AgentConfiguration;
-  compaction?: import("./contracts").ContextCompactionRecord;
-  activeMessages: readonly Message[];
-  anchor?: WorkingSetAnchor;
-}): string {
-  return sha256Hex(canonicalJson(payload as never));
-}
+function modelKey(model: ModelRef): string { return `${model.provider}\u0000${model.id}`; }
+
+function sameModel(a: ModelRef, b: ModelRef): boolean { return a.provider === b.provider && a.id === b.id; }

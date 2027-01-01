@@ -6,7 +6,7 @@ import {
   ResourceRegistry,
   type ResourceView,
 } from "../../src/runtime/resource-registry";
-import type { Phase } from "../../src/harness/phases/types";
+import type { TestPhase as Phase } from "../fixtures/configuration";
 import { assertAgentDefinition } from "../../src/harness/definitions";
 
 const emptyView = (tools: readonly string[] = []): ResourceView => ({
@@ -19,6 +19,7 @@ const emptyView = (tools: readonly string[] = []): ResourceView => ({
 const tool = (name: string) => ({
   name,
   description: `${name} tool`,
+  version: "1",
   parameters: { type: "object", properties: {} },
   execute: async () => ({ ok: true as const, content: null }),
 });
@@ -34,7 +35,7 @@ test("source transaction rejects duplicates without changing the previous revisi
   })).rejects.toMatchObject({ code: "resource_collision" });
 
   const resolved = registry.resolveView(emptyView(["project-a"]));
-  expect(resolved.tools.map(({ name }) => name)).toEqual(["keep"]);
+  expect(resolved.tools.map(({ definition }) => definition.name)).toEqual(["keep"]);
 });
 
 test("Phase resource name previous is reserved for routing", async () => {
@@ -90,7 +91,7 @@ test("replacing one source atomically removes stale resources", async () => {
   const result = await registry.load({ kind: "tool", sourceId: "project-a", values: [tool("new")] });
 
   expect(result.registered.map(({ name }) => name)).toEqual(["new"]);
-  expect(registry.resolveView(emptyView(["project-a"])).tools.map(({ name }) => name)).toEqual(["new"]);
+  expect(registry.resolveView(emptyView(["project-a"])).tools.map(({ definition }) => definition.name)).toEqual(["new"]);
 });
 
 test("same-kind names may coexist in separate sources and resolve first-source-wins", async () => {
@@ -98,10 +99,10 @@ test("same-kind names may coexist in separate sources and resolve first-source-w
   await registry.load({ kind: "tool", sourceId: "project-a", values: [tool("review")] });
   await registry.load({ kind: "tool", sourceId: "project-b", values: [tool("review")] });
 
-  expect(registry.resolveView(emptyView(["project-a"])).tools.map(({ name }) => name)).toEqual(["review"]);
-  expect(registry.resolveView(emptyView(["project-b"])).tools.map(({ name }) => name)).toEqual(["review"]);
+  expect(registry.resolveView(emptyView(["project-a"])).tools.map(({ definition }) => definition.name)).toEqual(["review"]);
+  expect(registry.resolveView(emptyView(["project-b"])).tools.map(({ definition }) => definition.name)).toEqual(["review"]);
   const resolved = registry.resolveView(emptyView(["project-a", "project-b"]));
-  expect(resolved.tools.map(({ name }) => name)).toEqual(["review"]);
+  expect(resolved.tools.map(({ definition }) => definition.name)).toEqual(["review"]);
   expect(resolved.refs.tool).toEqual([{ kind: "tool", sourceId: "project-a", name: "review" }]);
 });
 
@@ -112,8 +113,8 @@ test("unload removes one complete source and leaves unrelated sources intact", a
 
   await registry.unload({ kind: "tool", sourceId: "project-a" });
 
-  expect(registry.resolveView(emptyView(["project-a"])).tools.map(({ name }) => name)).toEqual([]);
-  expect(registry.resolveView(emptyView(["project-b"])).tools.map(({ name }) => name)).toEqual(["b"]);
+  expect(registry.resolveView(emptyView(["project-a"])).tools.map(({ definition }) => definition.name)).toEqual([]);
+  expect(registry.resolveView(emptyView(["project-b"])).tools.map(({ definition }) => definition.name)).toEqual(["b"]);
 });
 
 test("directory and inline values commit as one source and skip only invalid siblings", async () => {
@@ -141,7 +142,13 @@ test("directory and inline values commit as one source and skip only invalid sib
 
     expect(result.registered.map(({ name }) => name)).toEqual(["good", "inline"]);
     expect(result.skipped).toHaveLength(1);
-    expect(result.skipped[0]?.kind).toBe("invalid");
+    expect(result.skipped[0]).toMatchObject({
+      kind: "invalid",
+      code: "invalid_metadata",
+      sourceId: "project-a",
+      path: "bad/SKILL.md",
+    });
+    expect(result.warnings).toEqual([]);
     expect(registry.resolveView(emptyView()).skills.map(({ name }) => name)).toEqual([]);
     expect(registry.resolveView({ agents: [], tools: [], skills: ["project-a"], phases: [] }).skills.map(({ name }) => name))
       .toEqual(["good", "inline"]);
@@ -166,9 +173,13 @@ test("agent source directory auto-loads sibling skills sorted into bundledSkills
     );
     for (const sibling of ["page", "phases", "assets"]) {
       await mkdir(join(root, sibling));
-      await writeFile(join(root, sibling, "SKILL.md"), "not frontmatter\n");
-      await writeFile(join(root, sibling, "AGENT.md"), "not frontmatter\n");
+      await writeFile(join(root, sibling, "notes.txt"), "opaque host file\n");
     }
+    await mkdir(join(root, "phases", "hidden"), { recursive: true });
+    await writeFile(
+      join(root, "phases", "hidden", "PHASE.md"),
+      "---\nname: hidden\ndescription: Reserved for S2.\n---\nHidden.\n",
+    );
 
     const registry = new ResourceRegistry();
     const result = await registry.load({ kind: "agent", sourceId: "bundle-source", directory: root });
@@ -208,7 +219,7 @@ test("agent source directory leaves bundledSkills unset when skills/ is missing 
   }
 });
 
-test("agent source directory skips a regular-file skills/ and malformed or duplicate bundled skills with diagnostics", async () => {
+test("agent source directory keeps the Agent when skills/ is a file or a bundled Skill is malformed or duplicate", async () => {
   const root = await mkdtemp(join(tmpdir(), "rowan-agent-skill-diag-"));
   try {
     const fileSkills = join(root, "file-skills");
@@ -237,20 +248,27 @@ test("agent source directory skips a regular-file skills/ and malformed or dupli
     expect(fileResult.skipped).toHaveLength(1);
     expect(fileResult.skipped[0]).toMatchObject({
       kind: "invalid",
+      code: "expected_directory",
       sourceId: "file-skills",
-      path: join(fileSkills, "AGENT.md"),
+      path: "skills",
     });
     expect(fileResult.skipped[0]!.message).toContain("must be a directory");
+    const fileAgent = registry.resolveView({ agents: ["file-skills"], tools: [], skills: [], phases: [] }).agents[0];
+    expect(fileAgent?.name).toBe("file-skills");
+    expect(fileAgent?.bundledSkills).toBeUndefined();
 
     const dupResult = await registry.load({ kind: "agent", sourceId: "dup-skills", directory: dupSkills });
     expect(dupResult.skipped).toHaveLength(1);
     expect(dupResult.skipped[0]).toMatchObject({
-      kind: "invalid",
+      kind: "collision",
+      code: "duplicate_name",
       sourceId: "dup-skills",
-      path: join(dupSkills, "AGENT.md"),
+      path: "skills/b-dir/SKILL.md",
+      relatedPath: "skills/a-dir/SKILL.md",
     });
-    expect(dupResult.skipped[0]!.message).toContain('Duplicate bundled Skill "dup"');
-    expect(registry.resolveView({ agents: ["dup-skills"], tools: [], skills: [], phases: [] }).agents).toEqual([]);
+    const dupAgent = registry.resolveView({ agents: ["dup-skills"], tools: [], skills: [], phases: [] }).agents[0];
+    expect(dupAgent?.bundledSkills?.map(({ name, description }) => [name, description]))
+      .toEqual([["dup", "First dup."]]);
 
     // A malformed child SKILL.md fails bundled loading for the Agent with an invalid diagnostic.
     const malformedSkills = join(root, "malformed-skills");
@@ -271,11 +289,14 @@ test("agent source directory skips a regular-file skills/ and malformed or dupli
     expect(malformedResult.skipped).toHaveLength(1);
     expect(malformedResult.skipped[0]).toMatchObject({
       kind: "invalid",
+      code: "invalid_metadata",
       sourceId: "malformed-skills",
-      path: join(malformedSkills, "AGENT.md"),
+      path: "skills/no-desc/SKILL.md",
     });
     expect(malformedResult.skipped[0]!.message).toContain("description is required");
-    expect(registry.resolveView({ agents: ["malformed-skills"], tools: [], skills: [], phases: [] }).agents).toEqual([]);
+    const malformedAgent = registry.resolveView({ agents: ["malformed-skills"], tools: [], skills: [], phases: [] }).agents[0];
+    expect(malformedAgent?.name).toBe("malformed-skills");
+    expect(malformedAgent?.bundledSkills).toBeUndefined();
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -380,7 +401,7 @@ test("phase directory loads through the discriminated ResourceRegistry API", asy
       tools: [],
       skills: [],
       phases: ["project-phases"],
-    }).phases.map(({ name }) => name)).toEqual(["review"]);
+    }).phases.map(({ definition }) => definition.name)).toEqual(["review"]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -434,6 +455,97 @@ test("a duplicate between directory and inline values rejects the entire replace
 
     expect(registry.resolveView({ agents: [], tools: [], skills: ["project-a"], phases: [] }).skills.map(({ name }) => name))
       .toEqual(["keep"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("phase names map without a directory is rejected", async () => {
+  const registry = new ResourceRegistry();
+  const phase: Phase = {
+    name: "default",
+    description: "Default phase",
+    filePath: "<inline>",
+    baseDir: "<inline>",
+    content: "Default body",
+  };
+  await expect(registry.load({
+    kind: "phase",
+    sourceId: "cli-phases",
+    values: [phase],
+    names: { default: "workspace-default" },
+  })).rejects.toMatchObject({ code: "resource_input_missing" });
+});
+
+test("renamed default phase keeps its executable handler and rejects conflicting workspace-default", async () => {
+  const root = await mkdtemp(join(tmpdir(), "rowan-registry-rename-"));
+  try {
+    await mkdir(join(root, "default"));
+    await writeFile(
+      join(root, "default", "PHASE.md"),
+      "---\nname: default\ndescription: Custom default\n---\nDefault instructions.\n",
+    );
+    await writeFile(
+      join(root, "default", "index.ts"),
+      "export async function run() { return { outcome: { kind: \"completed\" } }; }\n",
+    );
+    const registry = new ResourceRegistry();
+    const renamed = await registry.load({
+      kind: "phase",
+      sourceId: "workspace",
+      directory: root,
+      names: { default: "workspace-default" },
+      allowExecutablePhases: true,
+    });
+    expect(renamed.registered.map(({ name }) => name)).toEqual(["workspace-default"]);
+    const [phase] = registry.phaseSnapshotsInSource("workspace");
+    expect(phase?.definition.name).toBe("workspace-default");
+    expect(phase?.binding?.kind).toBe("module");
+
+    // Add a conflicting workspace-default sibling; the failed reload must not publish a partial source.
+    await mkdir(join(root, "workspace-default"));
+    await writeFile(
+      join(root, "workspace-default", "PHASE.md"),
+      "---\nname: workspace-default\ndescription: Conflicting\n---\nConflict.\n",
+    );
+    await expect(registry.load({
+      kind: "phase",
+      sourceId: "workspace",
+      directory: root,
+      names: { default: "workspace-default" },
+      allowExecutablePhases: true,
+    })).rejects.toMatchObject({ code: "resource_collision" });
+    expect(registry.phaseSnapshotsInSource("workspace").map(({ definition }) => definition.name)).toEqual(["workspace-default"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("phase directory load skips malformed siblings and records missing directory once", async () => {
+  const registry = new ResourceRegistry();
+  const missing = await registry.load({
+    kind: "phase",
+    sourceId: "absent-phases",
+    directory: join(tmpdir(), "rowan-phases-absent"),
+    names: { default: "workspace-default" },
+  });
+  expect(missing.registered).toEqual([]);
+  expect(missing.skipped).toMatchObject([{ kind: "missing", code: "path_missing", sourceId: "absent-phases" }]);
+
+  const root = await mkdtemp(join(tmpdir(), "rowan-registry-malformed-"));
+  try {
+    await mkdir(join(root, "good"));
+    await writeFile(join(root, "good", "PHASE.md"), "---\nname: good\ndescription: Valid\n---\nGood body.\n");
+    await mkdir(join(root, "broken"));
+    await writeFile(join(root, "broken", "PHASE.md"), "---\nname: [\n---\nBroken.\n");
+    const result = await registry.load({
+      kind: "phase",
+      sourceId: "mixed-phases",
+      directory: root,
+    });
+    expect(result.registered.map(({ name }) => name)).toEqual(["good"]);
+    expect(result.skipped).toHaveLength(1);
+    expect(result.skipped[0]).toMatchObject({ code: "invalid_frontmatter", sourceId: "mixed-phases" });
   } finally {
     await rm(root, { recursive: true, force: true });
   }

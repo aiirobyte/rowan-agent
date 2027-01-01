@@ -1,6 +1,11 @@
 import type { JsonObject, JsonValue } from "../runtime-events";
-import { assertJsonValue } from "../runtime/json";
+import { assertJsonValue, canonicalJson } from "../runtime/json";
 import type { ExtensionHost, HostApiExtension, HostApiKind, ScopeRef } from "./types";
+
+/** Collision-free hook namespace key for a resource Scope. */
+export function scopeKey(scope: ScopeRef): string {
+  return canonicalJson(scope.map(({ kind, id }) => [kind, id]));
+}
 
 export class InMemoryExtensionHost implements ExtensionHost {
   private readonly configs = new Map<string, Map<string, JsonObject>>();
@@ -63,11 +68,11 @@ export class InMemoryExtensionHost implements ExtensionHost {
   }
 
   setConfig(extensionId: string, config: JsonObject | null, scope: ScopeRef = []): void {
-    const scopeKey = scopeToKey(scope);
-    if (!this.configs.has(scopeKey)) {
-      this.configs.set(scopeKey, new Map());
+    const key = scopeKey(scope);
+    if (!this.configs.has(key)) {
+      this.configs.set(key, new Map());
     }
-    const scopeConfigs = this.configs.get(scopeKey)!;
+    const scopeConfigs = this.configs.get(key)!;
     if (config === null) {
       scopeConfigs.delete(extensionId);
     } else {
@@ -79,13 +84,13 @@ export class InMemoryExtensionHost implements ExtensionHost {
 
   getConfig(extensionId: string, scope: ScopeRef = []): JsonObject | null {
     let merged: Record<string, JsonValue> | null = null;
-    const globalConfig = this.configs.get("global")?.get(extensionId);
+    const globalConfig = this.configs.get(scopeKey([]))?.get(extensionId);
     if (globalConfig) {
       merged = { ...globalConfig };
     }
     for (let i = 1; i <= scope.length; i++) {
       const subScope = scope.slice(0, i);
-      const key = scopeToKey(subScope);
+      const key = scopeKey(subScope);
       const layerConfig = this.configs.get(key)?.get(extensionId);
       if (layerConfig) {
         merged = { ...(merged ?? {}), ...layerConfig };
@@ -151,9 +156,4 @@ export class InMemoryExtensionHost implements ExtensionHost {
   deleteGlobalState(extensionId: string, key: string): void {
     this.globalState.get(extensionId)?.delete(key);
   }
-}
-
-export function scopeToKey(scope: ScopeRef): string {
-  if (scope.length === 0) return "global";
-  return scope.map((layer) => `${layer.kind}:${layer.id}`).join("/");
 }

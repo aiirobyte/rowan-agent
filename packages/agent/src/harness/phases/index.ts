@@ -1,12 +1,13 @@
 export type {
   PhaseFrontmatter,
-  Phase,
+  PhaseDefinition,
+  PhaseExecutor,
   PhaseContext,
   PhaseInput,
   PhaseInvocation,
+  PhaseRunHandler,
   PhaseStatusState,
   PhaseStatus,
-  PhaseRegistry,
   SettingsBadge,
   SettingsControl,
   SettingsDefinition,
@@ -25,7 +26,7 @@ export type {
 } from "./interactions";
 export { RunInteractionBoundary, RunInteractionCancelledError } from "./interactions";
 
-export { loadPhase, loadPhases, reloadPhases, readPhaseContent } from "./loader";
+export { loadPhase, loadPhases, readPhaseContent } from "./loader";
 export {
   COMPACT_PHASE_ID,
   DEFAULT_PHASE_ID,

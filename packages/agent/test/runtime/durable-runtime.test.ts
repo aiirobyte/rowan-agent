@@ -3,10 +3,10 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  AgentRuntime,
+  type AgentRuntime,
   InMemoryStore,
   SqliteStore,
-  type AgentConfiguration,
+  type AgentConfig,
   type DurableStore,
 } from "@mori-ai/rowan-agent/runtime";
 import type {
@@ -17,15 +17,15 @@ import type {
 import Type from "typebox";
 import type { StreamFn } from "@mori-ai/models";
 import type { AssistantMessage, ModelRetry, RunId, ToolCallDelta } from "../../src/runtime-events";
-import type { Phase } from "../../src/harness/phases/types";
+import type { TestPhase as Phase } from "../fixtures/configuration";
 import { loadExtensionFromFactory } from "../../src/extensions/loader";
-import { configuration, createAgentWith, createPhaseAgent, seedResources, testDefinition } from "../fixtures/configuration";
+import { configuration, createAgentWith, createPhaseAgent, initTestRuntime, registerTestStream, seedResources, testDefinition } from "../fixtures/configuration";
 import { initRuntimeWithContextApi } from "../fixtures/runtime-context-api";
 import { stopResponse } from "./route-test-utils";
 
 type SimpleAgentOverrides = Readonly<Pick<
   NonNullable<Parameters<typeof createAgentWith>[1]>,
-  "definition" | "model" | "tools" | "skills" | "phases" | "contexts" | "additionalContexts"
+  "definition" | "model" | "tools" | "skills" | "phases" | "contexts" | "turnContexts"
 >>;
 
 /** The Agent every test in this file creates unless it says otherwise. */
@@ -39,7 +39,7 @@ function simpleAgent(
 }
 
 test("AgentRuntime contains expired ownership at the background pump boundary", async () => {
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore() });
+  const runtime = await initTestRuntime({ store: new InMemoryStore() });
   const inspectable = runtime as unknown as {
     heartbeat?: ReturnType<typeof setInterval>;
     pumping: boolean;
@@ -61,7 +61,7 @@ test("AgentRuntime contains expired ownership at the background pump boundary", 
 
 test("AgentRuntime generates a unique idempotency key for ordinary Agent creation", async () => {
   const stream: StreamFn = async function* () { yield { type: "done" }; };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore() });
+  const runtime = await initTestRuntime({ store: new InMemoryStore() });
   try {
     const first = await simpleAgent(runtime, stream);
     const second = await simpleAgent(runtime, stream, { metadata: { source: "test" } });
@@ -77,7 +77,7 @@ test("AgentRuntime generates a unique idempotency key for ordinary Agent creatio
 
 test("AgentRuntime replays Agent creation when the caller supplies a stable idempotency key", async () => {
   const stream: StreamFn = async function* () { yield { type: "done" }; };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore() });
+  const runtime = await initTestRuntime({ store: new InMemoryStore() });
   try {
     const definition = testDefinition();
     const view = await seedResources(runtime, { agents: [definition] });
@@ -106,7 +106,7 @@ test("AgentRuntime runs a queued Run through claim and completion", async () => 
     yield { type: "done", response: stopResponse(text) };
   };
   const store = new InMemoryStore();
-  const runtime = await AgentRuntime.init({ store, concurrency: 1 });
+  const runtime = await initTestRuntime({ store, concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "agent-1" });
     const run = await runtime.run(agentId, "hello", { idempotencyKey: "run-1" });
@@ -124,10 +124,10 @@ test("AgentRuntime puts additional Contexts on the turn's user message, not the 
     yield { type: "text_delta", text: "done", partial: { role: "assistant", contentBlocks: [{ type: "text", text: "done" }] } };
     yield { type: "done", response: stopResponse("done") };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "host-context-agent" }, {
-      additionalContexts: [{ name: "explicit", value: { instruction: "Review carefully." } }],
+      turnContexts: [{ name: "explicit", value: { instruction: "Review carefully." } }],
     });
     const run = await runtime.run(agentId, "hello", { idempotencyKey: "host-context-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
@@ -271,7 +271,7 @@ test("input_required preserves the current assistant thinking parts", async () =
     };
     yield { type: "done", response: { content: text, thinking, stopReason: "stop" } };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, {
       idempotencyKey: "input-thinking-agent",
@@ -297,7 +297,7 @@ test("AgentRuntime routes an over-threshold queued Run through automatic compact
     yield { type: "text_delta", text, partial: { role: "assistant", contentBlocks: [{ type: "text", text }] } };
     yield { type: "done", response: stopResponse(text) };
   };
-  const { runtime, extensionApi } = await initRuntimeWithContextApi({ store: new InMemoryStore(), concurrency: 1 });
+  const { runtime, extensionApi } = await initRuntimeWithContextApi({ store: new InMemoryStore(), concurrency: 1, contextWindow: 20_000 });
   try {
     const agentId = await simpleAgent(runtime, stream, {
       idempotencyKey: "auto-compact-agent",
@@ -310,7 +310,7 @@ test("AgentRuntime routes an over-threshold queued Run through automatic compact
         sequenceWithinRun: 0,
         createdAt: "2026-08-14T00:00:00.000Z",
       }],
-    }, { model: { provider: "test", id: "model", contextWindow: 20_000 } });
+    }, { model: { provider: "test", id: "model" } });
     const run = await runtime.run(agentId, "next", { idempotencyKey: "auto-compact-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(calls).toHaveLength(2);
@@ -352,7 +352,7 @@ test("Message revisions stop at the covered context boundary", async () => {
     yield { type: "text_delta", text, partial: { role: "assistant", contentBlocks: [{ type: "text", text }] } };
     yield { type: "done", response: stopResponse(text) };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "edit-boundary-agent" });
     const run = await runtime.run(agentId, "original", { idempotencyKey: "edit-boundary-run" });
@@ -380,7 +380,7 @@ test("AgentRuntime forwards the user ThinkingLevel on the LLM Request", async ()
     yield { type: "text_delta", text, partial: { role: "assistant", contentBlocks: [{ type: "text", text }] } };
     yield { type: "done", response: stopResponse(text) };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "thinking-level-agent" });
     const run = await runtime.run(agentId, {
@@ -409,7 +409,7 @@ test("AgentRuntime forwards providerOptions on the LLM Request", async () => {
     yield { type: "text_delta", text, partial: { role: "assistant", contentBlocks: [{ type: "text", text }] } };
     yield { type: "done", response: stopResponse(text) };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "provider-options-agent" });
     const run = await runtime.run(agentId, {
@@ -436,14 +436,11 @@ test("a failed Definition Snapshot fails the queued Run instead of leaving it st
   const stream: StreamFn = async function* () {
     yield { type: "done", response: { content: "unused", stopReason: "stop" } };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
-    const config: AgentConfiguration = {
-      identity: "missing-definition-v1",
-      definition: { name: "missing" },
-      resourceView: { agents: ["missing-source"], tools: [], skills: [], phases: [] },
+    const config: AgentConfig = {
+      definition: "missing",
       model: { provider: "test", id: "model" },
-      stream,
     };
     const agentId = await runtime.createAgent(config, { idempotencyKey: "agent-missing-definition" });
     const run = await runtime.run(agentId, "hello", { idempotencyKey: "run-missing-definition" });
@@ -474,7 +471,7 @@ test("AgentRun.observe streams message deltas before the durable boundary", asyn
     };
     yield { type: "done", response: stopResponse("Hello") };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "agent-live-observe" });
     const run = await runtime.run(agentId, "hello", { idempotencyKey: "run-live-observe" });
@@ -586,7 +583,7 @@ test("AgentRun.observe streams ThinkingBlock deltas before the durable boundary"
     await completion;
     yield { type: "done", response: stopResponse("Done") };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, {
       idempotencyKey: "agent-thinking-observe",
@@ -656,6 +653,7 @@ test("AgentRuntime routes Tool execution through durable lifecycle", async () =>
   const tool = {
     name: "lookup",
     description: "Look up a value.",
+    version: "1",
     parameters: Type.Object({ query: Type.String() }),
     async execute(_args: unknown, context: { runId: string; toolCallId: string; providerToolCallId?: string }) {
       toolContext = context;
@@ -680,7 +678,7 @@ test("AgentRuntime routes Tool execution through durable lifecycle", async () =>
     yield { type: "text_delta", text, partial: { role: "assistant", contentBlocks: [{ type: "text", text }] } };
     yield { type: "done", response: stopResponse("lookup complete") };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, {
       idempotencyKey: "agent-tool-lifecycle",
@@ -707,6 +705,7 @@ test("AgentRuntime streams tool_call_delta events with growing arguments and pas
   const tool = {
     name: "edit",
     description: "Edit a document.",
+    version: "1",
     parameters: Type.Object({ path: Type.String(), newText: Type.String() }),
     async execute(_args: unknown, context: ToolInvocationContext) {
       executedContext = context;
@@ -741,7 +740,7 @@ test("AgentRuntime streams tool_call_delta events with growing arguments and pas
     yield { type: "done", response: stopResponse("edit applied") };
   };
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, {
       idempotencyKey: "agent-tool-call-delta",
@@ -816,7 +815,7 @@ test("AgentRuntime streams model_retry events on retryable failure and succeeds 
     yield { type: "done", response: stopResponse(text) };
   };
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1, retryDelayMs: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1, retryDelayMs: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "agent-model-retry-success" });
     const run = await runtime.run(agentId, "retry please", { idempotencyKey: "run-model-retry-success" });
@@ -866,7 +865,7 @@ test("AgentRuntime streams model_retry events up to 10 times then fails when all
     throw new Error("500 internal server error");
   };
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1, retryDelayMs: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1, retryDelayMs: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "agent-model-retry-fail" });
     const run = await runtime.run(agentId, "fail please", { idempotencyKey: "run-model-retry-fail" });
@@ -902,6 +901,7 @@ test("AgentRuntime spills large custom Tool Results to the Agent archive", async
   const tool = {
     name: "large_lookup",
     description: "Return a large value.",
+    version: "1",
     parameters: Type.Object({}),
     async execute() {
       return { ok: true as const, content: payload };
@@ -926,7 +926,7 @@ test("AgentRuntime spills large custom Tool Results to the Agent archive", async
   };
   const directory = await mkdtemp(join(tmpdir(), "rowan-tool-archive-"));
   const store = new SqliteStore(join(directory, "runtime.sqlite"));
-  const runtime = await AgentRuntime.init({ store, concurrency: 1 });
+  const runtime = await initTestRuntime({ store, concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "runtime-test-v1",
@@ -959,6 +959,7 @@ test("AgentRuntime does not double-spill tool results that already have a spill 
   const tool = {
     name: "pre_spilled_lookup",
     description: "Return an already spilled result.",
+    version: "1",
     parameters: Type.Object({}),
     async execute() {
       return { ok: true as const, content: payload };
@@ -982,7 +983,7 @@ test("AgentRuntime does not double-spill tool results that already have a spill 
     yield { type: "done", response: stopResponse("done") };
   };
   const store = new SqliteStore(join(directory, "runtime.sqlite"));
-  const runtime = await AgentRuntime.init({ store, concurrency: 1 });
+  const runtime = await initTestRuntime({ store, concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "runtime-test-v1",
@@ -1009,6 +1010,7 @@ test("AgentRuntime atomically commits one assistant Tool-use Message for a multi
   const tools = ["first", "second"].map((name) => ({
     name,
     description: `${name} tool`,
+    version: "1",
     parameters: Type.Object({ value: Type.String() }),
     async execute(_args: unknown, context: ToolInvocationContext) {
       executions.push(`${name}:${context.toolCallId}`);
@@ -1072,7 +1074,7 @@ test("AgentRuntime atomically commits one assistant Tool-use Message for a multi
     yield { type: "done", response: stopResponse("both complete") };
   };
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "agent-multi-tool" }, { tools });
     const run = await runtime.run(agentId, "use both", { idempotencyKey: "run-multi-tool" });
@@ -1103,6 +1105,7 @@ test("AgentRun.observe streams best-effort Tool progress", async () => {
   const tool = {
     name: "progress_lookup",
     description: "Look up a value with progress.",
+    version: "1",
     parameters: Type.Object({}),
     present(call: any) {
       if (call.status === "in_progress" && call.progress) {
@@ -1140,7 +1143,7 @@ test("AgentRun.observe streams best-effort Tool progress", async () => {
     };
     yield { type: "done", response: stopResponse("done") };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "agent-tool-progress" }, { tools: [tool] });
     const run = await runtime.run(agentId, "use lookup", { idempotencyKey: "run-tool-progress" });
@@ -1189,6 +1192,7 @@ test("AgentRuntime assembles extension Tools and hooks into a Run", async () => 
     api.tools.register({
       name: "extension_lookup",
       description: "Look up a value from an extension.",
+      version: "1",
       parameters: { type: "object", properties: { query: { type: "string" } } },
       execute: async () => ({ content: [{ type: "text", text: "42" }] }),
     });
@@ -1222,7 +1226,7 @@ test("AgentRuntime assembles extension Tools and hooks into a Run", async () => 
     yield { type: "text_delta", text: "extension complete", partial: { role: "assistant", contentBlocks: [{ type: "text", text: "extension complete" }] } };
     yield { type: "done", response: stopResponse("extension complete") };
   };
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => { await registry.loadExtensions([extension]); },
@@ -1240,7 +1244,7 @@ test("AgentRuntime assembles extension Tools and hooks into a Run", async () => 
 });
 
 test("AgentRuntime handles are stateless and report missing Runs on first I/O", async () => {
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore() });
+  const runtime = await initTestRuntime({ store: new InMemoryStore() });
   try {
     const handle = runtime.getRun("missing-run" as RunId);
     expect(handle.id).toBe("missing-run" as RunId);
@@ -1278,7 +1282,7 @@ test("AgentRuntime resumes an input-required Run without replaying its original 
     yield { type: "done", response: { content: text, stopReason: "stop" } };
   };
   const store = new InMemoryStore();
-  const runtime = await AgentRuntime.init({ store, concurrency: 1 });
+  const runtime = await initTestRuntime({ store, concurrency: 1 });
   try {
     const agentId = await createPhaseAgent(runtime, {
       identity: "runtime-input-v1",
@@ -1332,7 +1336,7 @@ test("input-required Phase survives Runtime restart and remains visible at the p
   try {
     let runId!: RunId;
     const firstStore = new SqliteStore(filename);
-    const firstRuntime = await AgentRuntime.init({ store: firstStore, concurrency: 1 });
+    const firstRuntime = await initTestRuntime({ store: firstStore, concurrency: 1 });
     try {
       const agentId = await createPhaseAgent(firstRuntime, {
         identity: "phase-boundary-v1",
@@ -1353,7 +1357,7 @@ test("input-required Phase survives Runtime restart and remains visible at the p
     }
 
     const secondStore = new SqliteStore(filename);
-    const secondRuntime = await AgentRuntime.init({ store: secondStore, concurrency: 1 });
+    const secondRuntime = await initTestRuntime({ store: secondStore, concurrency: 1 });
     try {
       const recovered = secondRuntime.getRun(runId);
       const snapshot = await recovered.snapshot();
@@ -1388,7 +1392,7 @@ test("Phase callbacks receive the durable Run execution identity", async () => {
       return { message: "done", route: "stop" };
     },
   }]]);
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore() });
+  const runtime = await initTestRuntime({ store: new InMemoryStore() });
   try {
     const agentId = await createPhaseAgent(runtime, {
       identity: "phase-execution-identity",
@@ -1411,7 +1415,7 @@ test("AgentRuntime retries the same Event before advancing live delivery", async
     yield { type: "done", response: stopResponse("done") };
   };
   const controller = new AbortController();
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore() });
+  const runtime = await initTestRuntime({ store: new InMemoryStore() });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "consumer-agent" });
     const attempts: string[] = [];
@@ -1462,7 +1466,7 @@ test("AgentRuntime backs off an idle durable Consumer after catching up", async 
     },
   };
   const controller = new AbortController();
-  const runtime = await AgentRuntime.init({ store });
+  const runtime = await initTestRuntime({ store });
   try {
     const consumer = await runtime.consume({
       consumerId: "idle-consumer",
@@ -1497,7 +1501,7 @@ test("AgentRuntime cancels a Run when committing its failure also fails", async 
   const stream: StreamFn = async function* () {
     throw new Error("model failed");
   };
-  const runtime = await AgentRuntime.init({ store, concurrency: 1 });
+  const runtime = await initTestRuntime({ store, concurrency: 1 });
   try {
     const agentId = await simpleAgent(runtime, stream, { idempotencyKey: "failed-outcome-agent" });
     const run = await runtime.run(agentId, "hello", { idempotencyKey: "failed-outcome-run" });
@@ -1518,7 +1522,7 @@ test("AgentRuntime consumer receives Run metadata on terminal durable events", a
     yield { type: "done", response: stopResponse("done") };
   };
   const controller = new AbortController();
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore() });
+  const runtime = await initTestRuntime({ store: new InMemoryStore() });
   try {
     let resolveTerminal!: (event: unknown) => void;
     const terminal = new Promise<unknown>((resolve) => { resolveTerminal = resolve; });
@@ -1600,7 +1604,7 @@ for (const [storeName, createStore] of [
     };
 
     const { store, cleanup } = await createStore();
-    const runtime = await AgentRuntime.init({ store, concurrency: 1 });
+    const runtime = await initTestRuntime({ store, concurrency: 1 });
     try {
       const agentId = await simpleAgent(runtime, stream, { idempotencyKey: `cancel-stale-agent-${storeName}` });
       const run1 = await runtime.run(agentId, "first prompt", { idempotencyKey: `run-1-${storeName}` });
@@ -1695,7 +1699,7 @@ for (const [storeName, createStore] of [
     };
 
     const { store, cleanup } = await createStore();
-    const runtime = await AgentRuntime.init({ store, concurrency: 1 });
+    const runtime = await initTestRuntime({ store, concurrency: 1 });
     try {
       const agentId = await simpleAgent(runtime, stream, { idempotencyKey: `cancel-partial-agent-${storeName}` });
       const run1 = await runtime.run(agentId, "first prompt", { idempotencyKey: `run-1-${storeName}` });
@@ -1735,7 +1739,7 @@ for (const [storeName, createStore] of [
       throw new Error("non-retryable failure");
     };
     const { store, cleanup } = await createStore();
-    const runtime = await AgentRuntime.init({ store, concurrency: 1 });
+    const runtime = await initTestRuntime({ store, concurrency: 1 });
     try {
       const agentId = await simpleAgent(runtime, stream, { idempotencyKey: `failed-no-output-${storeName}` });
       const run = await runtime.run(agentId, "hello world", { idempotencyKey: `run-failed-${storeName}` });
@@ -1814,11 +1818,12 @@ for (const [storeName, createStore] of [
     const testTool: Tool = {
       name: "test_tool",
       description: "Test tool",
+      version: "1",
       parameters: Type.Object({}),
       execute: async () => ({ ok: true, content: "tool completed" }),
     };
     const { store, cleanup } = await createStore();
-    const runtime = await AgentRuntime.init({ store, concurrency: 1 });
+    const runtime = await initTestRuntime({ store, concurrency: 1 });
     try {
       const agentId = await simpleAgent(
         runtime,
@@ -1857,7 +1862,7 @@ for (const [storeName, createStore] of [
       }
     };
     const { store, cleanup } = await createStore();
-    const runtime = await AgentRuntime.init({ store, concurrency: 1 });
+    const runtime = await initTestRuntime({ store, concurrency: 1 });
     try {
       const agentId = await simpleAgent(runtime, stream, { idempotencyKey: `cancel-withdraw-agent-${storeName}` });
       const run = await runtime.run(agentId, "keep me on cancel", { idempotencyKey: `run-cancel-${storeName}` });

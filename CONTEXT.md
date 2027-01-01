@@ -26,28 +26,27 @@ Opaque immutable host data stored with an Agent and made available to configurat
 _Avoid_: Agent Configuration, business state
 
 **Agent Configuration**:
-A host request containing a stable identity, registered Agent Definition
-reference, Resource View, Context Candidates, and Rowan-native execution
-options. It contains no concrete executable resource or host business Scope.
-Hosts update it through the Runtime; Rowan resolves it into an immutable
-Configuration Snapshot for each new Turn.
-_Avoid_: Agent Options, Agent Binding, serialized Agent
+A host request (`AgentConfig`, 7 fields: `definition`, `model`, `generation`,
+`contexts`, `turnContexts`, `maxAttempts`, `overrides`) describing what one
+Agent should run. It contains no concrete executable resource, identity field,
+Resource View, or host business Scope. Hosts update it through the Runtime
+(`updateAgentConfig` with a fresh idempotency key per intended update); Rowan
+resolves it into an immutable Configuration Snapshot for each new Turn.
+_Avoid_: Agent Options, Agent Binding, serialized Agent, config identity
 
 **Agent Definition**:
-A reusable declarative description containing an Agent's identity, authored
-prompt, optional model, and named Tool, Skill, Phase, and Context Candidate
-selections. `description` defaults to `name` when omitted (an explicit empty
-`description` is still invalid). `phases` accepts a Resource Selection list
+A reusable declarative description containing an Agent's name, description,
+authored prompt, optional model, and named Tool, Skill, Phase, and Context
+Candidate selections. `description` defaults to `name` when omitted (an explicit
+empty `description` is still invalid). `phases` accepts a Resource Selection list
 (such as `["review", "-default"]`) or `{ entry, select }`; the normalized
-Definition holds `{ entry?, select? }`. Loading an `AGENT.md` directory also
-loads direct child `skills/<name>/SKILL.md` values (sorted by Skill name) into
-`bundledSkills` as private, parent-wide guidance; a missing, empty, or regular-file
-`skills/` leaves `bundledSkills` unset (a regular-file `skills/` records a skipped
-diagnostic), while sibling `page/`, `phases/`, and `assets/` are ignored. A host
-may also attach concrete `bundledSkills` directly; those values remain active
-after Scope Skill selection and replace same-name Scope values. It contains no
-host business scope, lifecycle operation, or executable resource closure.
-_Avoid_: Agent Context, Capability Allowlist, Agent Configuration
+Definition holds `{ entry?, select? }`. Agent Definitions live in their own
+directory (`<id>/AGENT.md`); direct child `skills/<name>/SKILL.md` values load
+into `bundledSkills` and direct child `phases/<name>/PHASE.md` values load into
+`bundledPhases` as private, parent-wide resources. A host may also attach
+concrete `bundledSkills` or `bundledPhases` directly. It contains no host
+business scope, lifecycle operation, or executable resource closure.
+_Avoid_: Agent Context, Capability Allowlist, Agent Configuration, flat layout
 
 **Definition Metadata**:
 Flat, JSON-safe host values from unrecognized Agent Definition or Phase
@@ -59,46 +58,47 @@ _Avoid_: Frontmatter Bag, unknown fields, Agent Configuration
 
 **Resource Source**:
 One host-registered, atomically replaceable set of same-kind Agent Definitions,
-Tools, Skills, or Phases identified by an opaque Source ID. Registration does
-not make the source visible to an Agent.
+Tools, Skills, or Phases identified by an opaque Source ID. Registration happens
+during Runtime bootstrap (`RuntimeBootstrapRegistry.load`) and does not make the
+source visible to an Agent until granted by `options.resources`.
 _Avoid_: Catalog, Project Source, Resource Scope
 
 **Resource View**:
-The explicit Source IDs from which Rowan may resolve non-Extension resources
-for one Agent Configuration. Sources resolve in Resource View order: when two
-Sources contribute the same name, the first Source wins for both values and
-refs (duplicates within one Source still fail with `resource_collision`), and
-`rowan.core` resolves last. Rowan interprets source visibility and this Source
-order; it does not know why the host selected those sources.
-_Avoid_: Host Scope, Candidate Bag, Global Catalog
+Internal resolved ordering derived from the host's `options.resources` grant
+list (ordered Source IDs, Scopes, or `{ sourceId, kinds }` entries). When two
+Sources contribute the same name, the first Source wins (duplicates within one
+Source fail with `resource_collision`), and `rowan.core` resolves last.
+_Avoid_: Host Scope, Candidate Bag, Global Catalog, public ResourceView
 
 **Resource Candidate**:
-A Tool, Skill, or Phase resolved from one Resource View before declarative
-Definition and Phase narrowing. Candidates are never supplied as concrete
-values in an Agent Configuration.
+A Tool, Skill, or Phase resolved from authorised Resource Sources before
+declarative Definition and `overrides` narrowing. Candidates are never supplied
+as concrete values in an Agent Configuration.
 _Avoid_: Allowed Resource, Resource Reference, Registered Capability
 
 **Resource Selection**:
 The shared list rule for every selectable Resource kind. Omission selects every
 candidate, an empty list selects Core values only, positive names select
 non-Core values while retaining Core values, and `-name` explicitly removes a
-value. Definition Layer and Phase narrowing use the surviving parent set, so a
-later selector can only remove or narrow, never restore.
+value. `overrides` and Phase narrowing use the surviving parent set, so a later
+selector can only remove or narrow, never restore.
 _Avoid_: Per-kind allowlist, separate denylist, frontmatter filter
 
 **Core Resource**:
 A Resource whose registrant sets `core: true`, or a Rowan built-in Core
 Resource. It is selected by default but may be removed by an explicit `-name`
-in a Definition, Definition Layer, or Phase selection. No assembly or runtime
-step adds it back; frontmatter cannot set `core`.
+in a Definition, `overrides`, or Phase selection. No assembly or runtime step
+adds it back; frontmatter cannot set `core`.
 _Avoid_: Frontmatter Core, Core Selection
 
 **Phase Bundle**:
-One file Phase plus its direct child Skill values, loaded and snapshotted as a
-single Phase contribution. Nested Skills have no independent Rowan Source ID or
-revision; entering the Phase merges them after the active Agent Context Skills
-and replaces same-name values, and Rowan does not interpret the host concept
-that owns the directory.
+One file Phase (`<id>/PHASE.md`) plus its direct child `skills/<name>/SKILL.md`
+values and optional executable entry (`index.ts` or `index.js`), loaded and
+snapshotted as a single Phase contribution. Executable Phase modules require an
+explicit `allowExecutablePhases: true` host grant and are bound by content hash
+in the Runtime's in-memory Phase Binding Registry. Nested Skills have no
+independent Rowan Source ID or revision; entering the Phase merges them after
+the active Agent Context Skills and replaces same-name values.
 A Phase may declare `prompt-guidelines` in frontmatter; while the Phase is in
 the current auto route catalog, its guidelines join the System Prompt
 Guidelines de-duplicated with Tool prompt guidelines.
@@ -106,15 +106,24 @@ Unrecognized Phase frontmatter follows Definition Metadata: values such as
 `phases` and `contexts` remain host metadata because they are not Phase fields.
 _Avoid_: Nested Resource Registry, Workflow Bundle, Phase Dependency Graph
 
-**Definition Layer**:
-An optional declarative layer supplied with a Definition reference that may
-replace the authored prompt or model and narrow Tool, Skill, and Phase selections
-through Resource Selection. Layer `phases` accepts a Resource Selection list or
-`{ entry, select }`; a list without `entry` keeps the parent's entry, while
-`{ entry: null }` clears it back to default entry resolution. It cannot add a
-Resource Source, Context Candidate, executable handler, or a value removed by
-its parent.
-_Avoid_: Workflow, Child Definition, Capability Grant
+**Phase Binding**:
+The in-memory mapping from a three-field binding reference (`{ kind: "module" | "extension" | "builtin", id, version }`)
+and origin to a live executable `run` Handler, Extension Factory, or builtin
+implementation. Bindings are never persisted in the Durable Store; hosts own
+re-registering executable history on Runtime restart.
+_Avoid_: Serialized callback, persisted Handler, closure snapshot
+
+**Scope**:
+An ordered tuple of strings (`ScopeRef`) identifying an Extension visibility
+boundary. Extension contributions registered under a Scope are committed to a
+per-Scope Source and become visible only when explicitly authorised by the
+host's `options.resources` callback.
+_Avoid_: Agent Extension, implicit global Extension
+
+**Working Set**:
+The portable conversation slice (`PortableWorkingSet`) captured from durable
+history and compaction anchors, independent of live executable bindings.
+_Avoid_: Session clone, in-memory transcript
 
 **Context Candidate**:
 One named JSON-safe value supplied by a host in an Agent Configuration. An
@@ -123,17 +132,18 @@ Rowan interpreting its business schema.
 _Avoid_: Agent Context, Prompt String, Memory Store
 
 **Configuration Snapshot**:
-An immutable, restart-resolvable result of resolving one Agent Configuration.
-It records source revisions, selected declarations, Context values, and
-source-qualified executable references. A Run stays attached to the snapshot of
+Internal immutable, restart-resolvable result of resolving one `AgentConfig`
+into declarations, Context values, Tool declarations, Skills, and Phase
+bindings (`{ kind, id, version }`). It is persisted inside the Durable Store
+and is never part of the public API. A Run stays attached to the snapshot of
 its current Turn; a reply or answer that opens a new Turn re-pins it.
-_Avoid_: Caller revision, ConfigRef, mutable current config
+_Avoid_: Caller revision, ConfigRef, mutable current config, public snapshot
 
 **Extension**:
 A Runtime-global executable module activated during bootstrap before the
-Scheduler becomes ready. Its registrations are stored in per-Scope sources
-(`extensionSourceId(scope)`: `rowan.extensions` for Global, `rowan.extensions:<scopeToKey>` for scoped) and
-resolved explicitly through Resource Views. Only `rowan.core` remains implicit.
+Scheduler becomes ready via `api.tools.register`, `api.phases.register`, and
+`api.hooks.on`. Its registrations are stored in per-Scope sources and resolved
+explicitly through `options.resources`. Only `rowan.core` remains implicit.
 _Avoid_: Resource Candidate, Agent Extension, Scoped Extension
 
 **Extension State**:
@@ -407,6 +417,8 @@ _Avoid_: Run-level abort for single tool failure, polling tool state
 A Tool Call whose external effect may have happened but whose determinate result was not durably committed. It terminates the Run and is never retried automatically.
 _Avoid_: Failed Tool Call, retryable error
 
-**Run Interaction**:
-A durable interaction requested by a Phase, Tool hook, or Tool execution. It uses the Run Interaction Driver and commits an Interaction Record when resolved.
-_Avoid_: Phase Interaction, Input Request, Tool Call Interaction, Interactive Tool
+**ADR-0020 Breaking Release Note**:
+Unified resource loading, Phase binding, and the simplified 7-field `AgentConfig`
+ship as a single breaking release. Existing Durable Stores are not migrated
+in-place — open a fresh Store for this schema. Hosts own re-registering any
+executable Tools, Phases, and Extensions on process restart.

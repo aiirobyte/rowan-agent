@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import Type from "typebox";
 import {
   RUN_STATES,
-  assertAgentConfiguration,
   assertJsonValue,
   assertToolExecutionResult,
   assertValidRunSnapshot,
@@ -13,14 +12,14 @@ import {
   isJsonValue,
   isRuntimeError,
   normalizeUserInput,
+  parseAgentConfig,
   projectToolDefinition,
   RuntimeError,
-  type AgentConfiguration,
+  type AgentConfig,
   type RuntimeErrorCode,
 } from "../../src/runtime/index";
 import type { RunSnapshot, UserInput } from "@mori-ai/rowan-agent";
 import type { AgentId, EventCursor, Message, RunId, ToolResult, ToolUseBlock } from "../../src/runtime-events";
-import { configuration } from "../fixtures/configuration";
 
 const agentId = "agent-1" as AgentId;
 const runId = "run-1" as RunId;
@@ -79,15 +78,26 @@ test("JSON values are strict, canonical, and bounded", () => {
   expect(() => assertJsonValue(undefined, "input")).toThrow("input");
 });
 
-test("agent configuration does not special-case Definition Layer content", () => {
-  const layer = { content: "Old body.", prompt: "Current body." };
-  const config: AgentConfiguration = {
-    identity: "legacy-looking-layer",
-    definition: { name: "definition", layer },
-    resourceView: { agents: [], tools: [], skills: [], phases: [] },
+test("parseAgentConfig accepts only the seven allowed keys and rejects legacy fields", () => {
+  const valid: AgentConfig = {
+    definition: "test",
     model: { provider: "test", id: "model" },
+    overrides: { prompt: "Current body." },
   };
-  expect(() => assertAgentConfiguration(config)).not.toThrow();
+  expect(parseAgentConfig(valid)).toEqual(valid);
+  expect(() => parseAgentConfig({ ...valid, identity: "legacy" })).toThrow();
+  expect(() => parseAgentConfig({ ...valid, resourceView: {} })).toThrow();
+  expect(() => parseAgentConfig({ ...valid, additionalContexts: [] })).toThrow();
+  expect(() => parseAgentConfig({ ...valid, stream: () => {} })).toThrow();
+  expect(() => parseAgentConfig({ ...valid, cwd: "/tmp" })).toThrow();
+  expect(() => parseAgentConfig({ definition: { name: "def", layer: { prompt: "old" } } })).toThrow();
+  expect(() => parseAgentConfig({ definition: { sourceId: "src", name: "def", prompt: "mixed" } })).toThrow();
+  expect(() => parseAgentConfig({ definition: "" })).toThrow();
+  expect(parseAgentConfig({ definition: { prompt: "only prompt" } }).definition).toEqual({
+    name: "inline",
+    description: "inline",
+    prompt: "only prompt",
+  });
 });
 
 test("RuntimeError narrows the code/details discriminant", () => {
@@ -161,6 +171,7 @@ test("Tool schemas retain TypeBox and project only JSON-safe provider data", () 
   const tool = {
     name: "lookup",
     description: "Look something up",
+    version: "1",
     parameters: Type.Object({ query: Type.String() }),
     execute: async () => ({ ok: true as const, content: { answer: "yes" } }),
   };
@@ -171,12 +182,7 @@ test("Tool schemas retain TypeBox and project only JSON-safe provider data", () 
   });
   expect(() => projectToolDefinition({ ...tool, parameters: { execute: () => undefined } as never })).toThrow();
   expect(() => assertToolExecutionResult({ ok: true, content: null, toolCallId: "provider-id" })).toThrow();
-  expect(() => assertAgentConfiguration(configuration({
-    identity: "",
-    definition: "test",
-    view: { agents: [], tools: [], skills: [], phases: [] },
-    model: { provider: "test", id: "model" },
-  }))).toThrow();
+  expect(() => parseAgentConfig({ definition: "test", model: "bad-model" })).toThrow();
   // @ts-expect-error Provider correlation IDs are not durable ToolCall IDs.
   const invalidToolUse: ToolUseBlock = { type: "tool_use", id: "provider-id", name: "lookup", input: null };
   // @ts-expect-error Tool results cannot choose a Runtime ToolCall ID.

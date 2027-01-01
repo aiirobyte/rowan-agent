@@ -1,4 +1,4 @@
-import type { Phase, PhaseContext } from "./types";
+import type { PhaseContext, PhaseDefinition, PhaseRunHandler } from "./types";
 import type { InternalModelLoopOptions, ModelInvokeOutput, PhaseExecution } from "../../loop/execution";
 import { PhaseRouteTool } from "../tools/route-tool";
 import type { LlmToolCall } from "@mori-ai/models";
@@ -12,13 +12,13 @@ export const CORE_PHASE_ORDER = [DEFAULT_PHASE_ID, STOP_PHASE_ID, COMPACT_PHASE_
 export const CORE_PHASE_NAMES = new Set<string>(CORE_PHASE_ORDER);
 
 export function isAutoInvocablePhase(
-  phase: Pick<Phase, "disableAutoInvocation">,
+  phase: Pick<PhaseDefinition, "disableAutoInvocation">,
 ): boolean {
   return phase.disableAutoInvocation !== true;
 }
 
 export function hasRouteCatalog(
-  phases: Iterable<Pick<Phase, "disableAutoInvocation">>,
+  phases: Iterable<Pick<PhaseDefinition, "disableAutoInvocation">>,
 ): boolean {
   let count = 0;
   for (const phase of phases) {
@@ -27,14 +27,14 @@ export function hasRouteCatalog(
   return false;
 }
 
-export function createDefaultPhase(): Phase {
+export function createDefaultPhase(): PhaseDefinition {
   return {
     name: DEFAULT_PHASE_ID,
     core: true,
     description: "Execute the current user request using the current context.",
     filePath: "",
     baseDir: "",
-    skills: [],
+    bundledSkills: [],
     content: [
       "Execute the current user request using the current context.",
       "Must not plan or evaluate unless requested; use available tools only when needed.",
@@ -45,14 +45,14 @@ export function createDefaultPhase(): Phase {
   };
 }
 
-export function createStopPhase(): Phase {
+export function createStopPhase(): PhaseDefinition {
   return {
     name: STOP_PHASE_ID,
     core: true,
     description: "Provide the final user-facing conclusion for the completed task.",
     filePath: "",
     baseDir: "",
-    skills: [],
+    bundledSkills: [],
     content: [
       "Return only a brief normal-exit explanation in the user's language (one or two sentences).",
       "Must use only facts from the conversation and completed work, and state that the current run ended normally.",
@@ -166,45 +166,47 @@ export async function runInternalModelLoop(
   return result;
 }
 
-export function createCompactPhase(): Phase {
+export function createCompactPhase(): PhaseDefinition {
   return {
     name: COMPACT_PHASE_ID,
     core: true,
     description: "Compact the complete conversation context into a durable summary.",
     filePath: "",
     baseDir: "",
-    skills: [],
+    bundledSkills: [],
     content: "Summarize all historical conversation roles and tool activity for future context. Preserve durable archive references and important decisions.",
     disableAutoInvocation: true,
     disableImplicitInvocation: false,
-    run: async (context, execution) => {
-      await execution.reportStatus({
-        state: "running",
-        kind: "compacting",
-        message: "Compacting conversation context.",
-      });
-      const instructions = compactInstructions(context);
-      const result = await execution.runInternalModelLoop(context, {
-        prompt: buildCompactionPrompt(instructions),
-        tools: ["read", "bash"],
-      });
-      return {
-        route: "stop",
-        phase: COMPACT_PHASE_ID,
-        payload: {
-          kind: "context_compaction",
-          summary: result.text,
-          ...(instructions ? { instructions } : {}),
-        },
-        status: {
-          state: "completed",
-          kind: "compacted",
-          message: "Conversation context compacted.",
-        },
-      };
-    },
   };
 }
+
+/** Builtin behaviour bound to the versioned `compact` Phase declaration. */
+export const runCompactPhase: PhaseRunHandler = async (context, execution) => {
+  await execution.reportStatus({
+    state: "running",
+    kind: "compacting",
+    message: "Compacting conversation context.",
+  });
+  const instructions = compactInstructions(context);
+  const result = await execution.runInternalModelLoop(context, {
+    prompt: buildCompactionPrompt(instructions),
+    tools: ["read", "bash"],
+  });
+  return {
+    route: "stop",
+    phase: COMPACT_PHASE_ID,
+    payload: {
+      kind: "context_compaction",
+      summary: result.text,
+      ...(instructions ? { instructions } : {}),
+    },
+    status: {
+      state: "completed",
+      kind: "compacted",
+      message: "Conversation context compacted.",
+    },
+  };
+};
 
 function buildCompactionPrompt(instructions?: string): string {
   const lines = [
@@ -243,6 +245,6 @@ function compactInstructions(context: PhaseContext): string | undefined {
   return match?.[1]?.trim() || undefined;
 }
 
-export function createCorePhases(): Phase[] {
+export function createCorePhases(): PhaseDefinition[] {
   return [createDefaultPhase(), createStopPhase(), createCompactPhase()];
 }

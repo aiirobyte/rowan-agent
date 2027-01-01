@@ -54,6 +54,28 @@ export function canonicalJson(value: JsonValue): string {
   return encode(value);
 }
 
+/**
+ * Validate, recursively copy and freeze one JSON value. Arrays preserve order;
+ * objects are copied with sorted keys. Rejects cycles, accessors, functions,
+ * non-finite numbers and non-JSON metadata before copying.
+ */
+export function copyJsonValue<T extends JsonValue>(value: T): T {
+  assertJsonValue(value);
+  const copy = (candidate: JsonValue): JsonValue => {
+    if (candidate === null || typeof candidate !== "object") return candidate;
+    if (Array.isArray(candidate)) {
+      return Object.freeze(candidate.map((item) => copy(item)));
+    }
+    const source = candidate as Readonly<Record<string, JsonValue>>;
+    const result: Record<string, JsonValue> = {};
+    for (const key of Object.keys(source).sort()) {
+      result[key] = copy(source[key]!);
+    }
+    return Object.freeze(result);
+  };
+  return copy(value) as T;
+}
+
 export function utf8ByteLength(value: string): number {
   return new TextEncoder().encode(value).byteLength;
 }

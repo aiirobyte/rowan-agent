@@ -8,7 +8,6 @@ import { existsSync, readFileSync, type Dirent } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, extname, join, resolve } from "node:path";
-import { createJiti } from "jiti";
 import type { ExtensionFactory } from "./api";
 import type { ExtensionManifest, LoadedExtension, ExtensionPackageManifest } from "./types";
 
@@ -56,11 +55,9 @@ function jitiAliases(): Record<string, string> {
   return { "@mori-ai/rowan-agent": agentSourcePath };
 }
 
-/** Shared jiti instance — created once, reused across all extension loads. */
-let sharedJiti: ReturnType<typeof createJiti> | undefined;
-
-function getJiti(): ReturnType<typeof createJiti> {
-  sharedJiti ??= createJiti(import.meta.url || process.cwd(), {
+async function loadExtensionModule(extensionPath: string): Promise<ExtensionFactory | undefined> {
+  const { createJiti } = await import("jiti");
+  const jiti = createJiti(import.meta.url || process.cwd(), {
     fsCache: false,
     moduleCache: false,
     // Extensions ship as authored, including TypeScript. Native loading lets a
@@ -69,11 +66,6 @@ function getJiti(): ReturnType<typeof createJiti> {
     tryNative: true,
     alias: jitiAliases(),
   });
-  return sharedJiti;
-}
-
-async function loadExtensionModule(extensionPath: string): Promise<ExtensionFactory | undefined> {
-  const jiti = getJiti();
   const module = await jiti.import(extensionPath, { default: true });
   return typeof module === "function" ? (module as ExtensionFactory) : undefined;
 }
@@ -142,7 +134,7 @@ export function loadExtensionFromFactory(
   factory: ExtensionFactory,
   cwd: string,
   extensionPath = "<inline>",
-  options: { id?: string; name?: string } = {},
+  options: { id?: string; name?: string; allowExecutablePhases?: boolean } = {},
 ): LoadedExtension {
   const resolvedCwd = resolve(cwd);
   const resolvedPath = isSyntheticPath(extensionPath)
@@ -165,6 +157,7 @@ export function loadExtensionFromFactory(
     name,
     factory,
     manifest,
+    ...(options.allowExecutablePhases ? { allowExecutablePhases: true } : {}),
   };
 }
 
@@ -174,6 +167,7 @@ export function loadExtensionFromFactory(
 export async function loadExtensions(
   paths: string[],
   cwd: string,
+  options: { allowExecutablePhases?: boolean } = {},
 ): Promise<{ extensions: LoadedExtension[]; errors: Array<{ path: string; error: string }> }> {
   const extensions: LoadedExtension[] = [];
   const errors: Array<{ path: string; error: string }> = [];
@@ -190,7 +184,7 @@ export async function loadExtensions(
         });
         continue;
       }
-      extensions.push(loadExtensionFromFactory(factory, resolvedCwd, resolvedPath));
+      extensions.push(loadExtensionFromFactory(factory, resolvedCwd, resolvedPath, options));
     } catch (error) {
       errors.push({
         path: resolvedPath,
@@ -210,14 +204,15 @@ export async function loadExtensions(
  */
 export async function loadExtensionsFromPath(
   path: string,
+  options: { allowExecutablePhases?: boolean } = {},
 ): Promise<{ extensions: LoadedExtension[]; errors: Array<{ path: string; error: string }> }> {
   const resolvedPath = resolve(path);
   const info = await stat(resolvedPath);
 
   if (!info.isDirectory()) {
-    return loadExtensions([resolvedPath], dirname(resolvedPath));
+    return loadExtensions([resolvedPath], dirname(resolvedPath), options);
   }
 
   const entries = await resolveExtensionEntries(resolvedPath) ?? await discoverExtensionsInDir(resolvedPath);
-  return loadExtensions(entries, resolvedPath);
+  return loadExtensions(entries, resolvedPath, options);
 }

@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import type { StreamFn } from "@mori-ai/models";
 import { AgentRuntime, InMemoryStore } from "../../src/runtime/index";
-import type { Phase } from "../../src/harness/phases/types";
-import { createPhaseAgent } from "../fixtures/configuration";
+import type { TestPhase as Phase } from "../fixtures/configuration";
+import { createPhaseAgent, initTestRuntime } from "../fixtures/configuration";
 import { stopResponse } from "./route-test-utils";
 
 test("runPhase enters a host Phase with a payload: receives payload, no user message added, outcome not displayed", async () => {
@@ -20,7 +20,7 @@ test("runPhase enters a host Phase with a payload: receives payload, no user mes
     },
   };
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createPhaseAgent(runtime, {
       identity: "control-phase-agent",
@@ -68,7 +68,7 @@ test("yieldToInput: true Control Phase Run is cancelled when start creates an or
     },
   };
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 2 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 2 });
   try {
     const agentId = await createPhaseAgent(runtime, {
       identity: "yield-test-agent",
@@ -115,7 +115,7 @@ test("yieldToInput: true Control Phase Run is cancelled when start creates an or
 });
 
 test("Unknown Phase fails the Run", async () => {
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createPhaseAgent(runtime, {
       identity: "unknown-phase-agent",
@@ -155,7 +155,7 @@ test("runPhase returns existing Control Phase Run for the same phase", async () 
     },
   };
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createPhaseAgent(runtime, {
       identity: "dedup-phase-agent",
@@ -190,7 +190,7 @@ test("runPhase throws context_busy when an ordinary run is running or queued", a
     },
   };
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createPhaseAgent(runtime, {
       identity: "busy-phase-agent",
@@ -214,7 +214,7 @@ test("runPhase throws context_busy when an ordinary run is running or queued", a
 
 test("compaction uses kind: 'phase' with phase: 'compact'", async () => {
   const store = new InMemoryStore();
-  const runtime = await AgentRuntime.init({ store, concurrency: 1 });
+  const runtime = await initTestRuntime({ store, concurrency: 1 });
   try {
     const agentId = await createPhaseAgent(runtime, {
       identity: "compact-kind-agent",

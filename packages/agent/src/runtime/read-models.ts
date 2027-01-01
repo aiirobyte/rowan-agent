@@ -34,7 +34,6 @@ export function pageAgents(
     id: record.id,
     ...(record.metadata === undefined ? {} : { metadata: record.metadata }),
     ...(record.parentAgentId === undefined ? {} : { parentAgentId: record.parentAgentId }),
-    ...(record.currentConfigIdentity === undefined ? {} : { currentConfigIdentity: record.currentConfigIdentity }),
     createdAt: record.createdAt,
     activatedAt: record.activatedAt,
     updatedAt: record.updatedAt,

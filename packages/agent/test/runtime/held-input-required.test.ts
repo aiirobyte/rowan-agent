@@ -13,7 +13,7 @@ import type { OwnedStore } from "../../src/runtime/contracts";
 import { RunInteractionCancelledError } from "../../src/index";
 import type { AgentId, RunId } from "../../src/runtime-events";
 import type { RunInteraction } from "../../src/harness/phases/interactions";
-import { createAgentWith } from "../fixtures/configuration";
+import { createAgentWith, initTestRuntime } from "../fixtures/configuration";
 import { stopResponse } from "./route-test-utils";
 
 type StoreCase = Readonly<{
@@ -83,7 +83,10 @@ async function running(
   name: string,
   options: { phase?: string; control?: boolean } = {},
 ): Promise<Readonly<{ agentId: AgentId; runId: RunId; execution: ExecutionToken; revision: number }>> {
-  const agent = await owner.createAgentWithConfiguration({ idempotencyKey: `${name}-agent` });
+  const agent = await owner.createAgentWithConfiguration({
+    idempotencyKey: `${name}-agent`,
+    configuration: { definition: "test", model: { provider: "test", id: "model" } },
+  });
   const run = await owner.createRun({
     agentId: agent.id,
     input: "hello",
@@ -428,7 +431,7 @@ async function eventually<T>(read: () => T | undefined, timeoutMs = 2_000): Prom
 
 test("answering a held Interaction returns the Run to running and resolves the waiting call", async () => {
   const answers: string[] = [];
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "held-answer-v1",
@@ -460,7 +463,7 @@ test("a new input replies to a held wait, returns the Run to running, and reject
     await gate;
     yield { type: "done", response: stopResponse("done") };
   };
-  const runtime = await AgentRuntime.init({ store, concurrency: 1 });
+  const runtime = await initTestRuntime({ store, concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "held-reply-v1",
@@ -494,7 +497,7 @@ test("a new input replies to a held wait, returns the Run to running, and reject
 
 test("cancelling a held Run aborts its execution, rejects the waiter, and clears the execution token", async () => {
   const store = new InMemoryStore();
-  const runtime = await AgentRuntime.init({ store, concurrency: 1 });
+  const runtime = await initTestRuntime({ store, concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "held-cancel-v1",

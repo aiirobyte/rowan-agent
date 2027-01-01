@@ -9,7 +9,15 @@ import type {
   StreamBlock,
   JsonObject,
 } from "@mori-ai/models";
-import type { PhaseContext, PhaseExecutionIdentity, PhaseInvocation, PhaseOutput, PhaseStatus, PhaseRegistry } from "../harness/phases/types";
+import type {
+  PhaseContext,
+  PhaseDefinition,
+  PhaseExecutionIdentity,
+  PhaseExecutor,
+  PhaseInvocation,
+  PhaseOutput,
+  PhaseStatus,
+} from "../harness/phases/types";
 import type { RunInteractionDriver, RunInteractionState } from "../harness/phases/interactions";
 import type { ModelTranscript } from "../protocol/turn";
 import type { BeforePhaseResult, AfterPhaseResult } from "../extensions/hooks";
@@ -17,6 +25,15 @@ import type { JsonValue, Message, Outcome, ToolResultRecord } from "../runtime-e
 import type { DelegateOptions, DelegateResult } from "./execution";
 
 export const DEFAULT_MAX_ATTEMPTS = 16;
+
+/** One selected Phase declaration paired with the executor bound for this Run. */
+export type ConfiguredPhase = PhaseDefinition & Readonly<{ executor: PhaseExecutor }>;
+
+/** Phase set handed to the Loop. Values are immutable declarations plus one executor. */
+export type PhaseRuntimeRegistry = Readonly<{
+  phases: Map<string, ConfiguredPhase>;
+  entryPhaseId: string | null;
+}>;
 
 export function validateMaxAttempts(value: number | undefined): number | undefined {
   if (value !== undefined && (!Number.isInteger(value) || value <= 0)) {
@@ -110,18 +127,18 @@ export type AgentContext = {
   /** Skills available for this run. */
   skills: Skill[];
   /** Custom phases for this run. Rowan normalizes this with the built-in default phase. */
-  phases?: PhaseRegistry;
+  phases?: PhaseRuntimeRegistry;
   /** The Prefix Configuration's prompt resources, when the Turn runs beside an older prefix. */
   prefix?: {
     systemPrompt: string;
     tools: Tool[];
     skills: Skill[];
-    phases?: PhaseRegistry;
+    phases?: PhaseRuntimeRegistry;
   };
   cwd?: string;
 };
 
-export type AgentConfig = {
+export type LoopConfig = {
   model: ModelRef;
   generation?: AgentGenerationOptions;
   stream: StreamFn;
@@ -165,7 +182,7 @@ export type AgentConfig = {
 
 
 export type ToolRunnerInput = {
-  config: AgentConfig;
+  config: LoopConfig;
   toolCall: LlmToolCall;
   /** The model response's blocks, so a managed Runtime can commit them with the Tool Call. */
   contentBlocks?: readonly StreamBlock[];
@@ -180,7 +197,7 @@ export type ToolRunnerInput = {
 
 export type ToolRunner = (input: ToolRunnerInput) => Promise<ToolResult>;
 export type ToolBatchRunner = (input: {
-  config: AgentConfig;
+  config: LoopConfig;
   toolCalls: readonly LlmToolCall[];
   contentBlocks?: readonly StreamBlock[];
   driver?: RunInteractionDriver;

@@ -374,6 +374,7 @@ function boundedPreview(text: string, maxBytes: number): { text: string; truncat
 export function createReadTool(context: NormalizedCoreToolContext): Tool {
   return {
     name: "read",
+    version: "1",
     description: "Read a file using the host process filesystem permissions.",
     parameters: ReadArgsSchema,
     promptSnippet: "Read file contents.",
@@ -480,6 +481,7 @@ export function createReadTool(context: NormalizedCoreToolContext): Tool {
 export function createWriteTool(context: NormalizedCoreToolContext): Tool {
   return {
     name: "write",
+    version: "1",
     description: "Create or overwrite a file using the host process filesystem permissions.",
     parameters: WriteArgsSchema,
     promptSnippet: "Create or overwrite files.",
@@ -541,6 +543,7 @@ function applyEditReplacements(
 export function createEditTool(context: NormalizedCoreToolContext): Tool {
   return {
     name: "edit",
+    version: "1",
     description: "Apply exact text replacements using the host process filesystem permissions.",
     parameters: EditArgsSchema,
     promptSnippet: "Apply exact text replacements.",
@@ -575,6 +578,7 @@ export function createEditTool(context: NormalizedCoreToolContext): Tool {
 export function createBashTool(context: NormalizedCoreToolContext): Tool {
   return {
     name: "bash",
+    version: "1",
     description: "Run a bash command with the host process filesystem permissions; root is the working directory.",
     parameters: BashArgsSchema,
     promptSnippet: "Run shell commands.",

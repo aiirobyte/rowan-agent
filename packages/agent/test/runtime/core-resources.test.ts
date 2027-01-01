@@ -10,12 +10,14 @@ import {
   loadPhase,
   loadPhases,
   loadSkill,
+  requireSingleResource,
 } from "@mori-ai/rowan-agent/runtime";
 import type { StreamFn } from "@mori-ai/models";
-import { AgentRuntime, InMemoryStore } from "@mori-ai/rowan-agent/runtime";
+import { InMemoryStore } from "@mori-ai/rowan-agent/runtime";
+import { resolveConfigurationSnapshot } from "../../src/runtime/configuration-snapshot";
 import type { AgentDefinition } from "../../src/harness/definitions";
-import { configuration, createAgentWith, seedResources } from "../fixtures/configuration";
-import type { Phase } from "../../src/harness/phases/types";
+import { configuration, createAgentWith, initTestRuntime, TEST_SOURCE } from "../fixtures/configuration";
+import type { TestPhase as Phase } from "../fixtures/configuration";
 import { RuntimeBootstrapRegistry } from "../../src/runtime/extension-lifetime";
 import { stopResponse } from "./route-test-utils";
 
@@ -41,7 +43,7 @@ test("Core Phase source is present even when a Resource View selects no authored
   const registry = new RuntimeBootstrapRegistry();
   await registry.ensureCoreResources();
   const view = registry.resolveView({ agents: [], tools: [], skills: [], phases: [] });
-  expect(view.phases.map(({ name }) => name)).toEqual([
+  expect(view.phases.map(({ definition }) => definition.name)).toEqual([
     DEFAULT_PHASE_ID,
     STOP_PHASE_ID,
     COMPACT_PHASE_ID,
@@ -71,8 +73,8 @@ disable-implicit-invocation: true
 Skill guidance.
 `);
 
-  const phase = await loadPhase(phaseDir);
-  const skill = await loadSkill(skillDir);
+  const phase = requireSingleResource(await loadPhase(phaseDir));
+  const skill = requireSingleResource(await loadSkill(skillDir));
   expect(phase.disableAutoInvocation).toBe(true);
   expect(phase.disableImplicitInvocation).toBe(false);
   expect(skill.disableAutoInvocation).toBe(true);
@@ -93,7 +95,7 @@ Host work.
 `);
 
     const phases = await loadPhases(root);
-    expect(phases.phases.get("host-phase")?.core).toBeUndefined();
+    expect(phases.values.find((phase) => phase.name === "host-phase")?.core).toBeUndefined();
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -118,7 +120,7 @@ test("host Core resources survive Phase-local filters and enter the automatic ro
   const stream: StreamFn = async function* () {
     yield { type: "done", response: stopResponse("Done.") };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "host-core-phase-local-filter-v1",
@@ -133,6 +135,7 @@ test("host Core resources survive Phase-local filters and enter the automatic ro
         name: "host_core_tool",
         core: true,
         description: "Host core tool",
+        version: "1",
         parameters: { type: "object", properties: {} },
         execute: async () => ({ ok: true as const, content: null }),
       }],
@@ -193,36 +196,33 @@ test("Resolved resources preserve authored and Core Phase invocation policies", 
     disableAutoInvocation: false,
     disableImplicitInvocation: true,
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const registry = new RuntimeBootstrapRegistry();
   try {
+    await registry.ensureCoreResources();
     const definition: AgentDefinition = {
       name: "test",
       description: "Test",
       prompt: "Test",
       phases: { entry: null, select: ["review"] },
     };
-    const view = await seedResources(runtime, {
-      agents: [definition],
-      skills: [skill],
-      phases: [authored],
-    });
+    await registry.load({ kind: "agent", sourceId: TEST_SOURCE, values: [definition] });
+    await registry.load({ kind: "skill", sourceId: TEST_SOURCE, values: [skill] });
+    await registry.load({ kind: "phase", sourceId: TEST_SOURCE, values: [authored] });
     const config = configuration({
-      identity: "core-invocation-catalog-v1",
       definition: definition.name,
-      view,
       model: { provider: "test", id: "model" },
-      stream,
     });
-    const snapshot = runtime.resolveConfiguration(config);
-    await runtime.createAgent(config, { idempotencyKey: "core-invocation-catalog-agent" });
-    const phases = snapshot.resources.phases!.phases;
+    const { snapshot } = resolveConfigurationSnapshot(registry, config, {
+      grants: [{ sourceId: TEST_SOURCE, kinds: ["agent", "skill", "phase"] }],
+    });
+    const phases = snapshot.resources.phases.entries;
     const skills = new Map(snapshot.resources.skills.map((value) => [value.name, value]));
-    expect([...phases.keys()]).toEqual(["default", "stop", "compact", "review"]);
-    expect(phases.get("review")).toMatchObject({
+    expect(phases.map(({ definition }) => definition.name)).toEqual(["default", "stop", "compact", "review"]);
+    expect(phases.find(({ definition }) => definition.name === "review")?.definition).toMatchObject({
       disableAutoInvocation: true,
       disableImplicitInvocation: false,
     });
-    expect(phases.get("compact")).toMatchObject({
+    expect(phases.find(({ definition }) => definition.name === "compact")?.definition).toMatchObject({
       disableAutoInvocation: true,
       disableImplicitInvocation: false,
     });
@@ -231,6 +231,6 @@ test("Resolved resources preserve authored and Core Phase invocation policies", 
       disableImplicitInvocation: true,
     });
   } finally {
-    await runtime.close();
+    await registry.closeExtensions();
   }
 });

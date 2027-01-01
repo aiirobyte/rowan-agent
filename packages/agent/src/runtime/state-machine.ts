@@ -23,14 +23,6 @@ export function canTransitionRun(from: "nonexistent" | RunState, to: RunState): 
   return transitions[from].includes(to);
 }
 
-export function allowedRunTransitions(from: "nonexistent" | RunState): readonly RunState[] {
-  return transitions[from];
-}
-
-export function assertRunTransition(from: "nonexistent" | RunState, to: RunState): void {
-  if (!canTransitionRun(from, to)) throw new RangeError(`Invalid Run transition: ${from} -> ${to}`);
-}
-
 export function isTerminalRunState(state: RunState): state is "completed" | "failed" | "cancelled" {
   return state === "completed" || state === "failed" || state === "cancelled";
 }

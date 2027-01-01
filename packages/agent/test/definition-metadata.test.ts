@@ -4,16 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { normalizeDefinitionMetadata } from "../src/index";
 import {
-  InMemoryConfigProvider,
-  ResourceRegistry,
-  brandConfigToken,
+  InMemoryStore,
   loadPhase,
   parseAgentDefinition,
   parseFrontmatter,
-  resolveConfigurationSnapshot,
+  requireSingleResource,
 } from "../src/runtime";
+import { ResourceRegistry } from "../src/runtime/resource-registry";
+import { resolveConfigurationSnapshot } from "../src/runtime/configuration-snapshot";
 import { assertAgentDefinition } from "../src/harness/definitions";
-import type { AgentId } from "../src/runtime-events";
 
 async function createPhase(source: string, dirName = "metadata-phase"): Promise<{ root: string; path: string }> {
   const root = await mkdtemp(join(tmpdir(), "rowan-definition-metadata-"));
@@ -44,8 +43,8 @@ metadata:
 Phase body.
 `);
   try {
-    const topLevelPhase = await loadPhase(topLevel.path);
-    const explicitPhase = await loadPhase(explicit.path);
+    const topLevelPhase = requireSingleResource(await loadPhase(topLevel.path));
+    const explicitPhase = requireSingleResource(await loadPhase(explicit.path));
     expect(topLevelPhase.metadata).toEqual({
       owner: "docs",
       settings: { enabled: true },
@@ -109,7 +108,9 @@ Phase body.
   for (const item of cases) {
     const phase = await createPhase(item.source);
     try {
-      await expect(loadPhase(phase.path)).rejects.toMatchObject({
+      const result = await loadPhase(phase.path);
+      expect(result.values).toEqual([]);
+      expect(result.skipped[0]).toMatchObject({
         code: "invalid_metadata",
         message: expect.stringMatching(item.message),
       });
@@ -131,7 +132,7 @@ contexts: [project]
 Phase body.
 `);
   try {
-    const loaded = await loadPhase(phase.path);
+    const loaded = requireSingleResource(await loadPhase(phase.path));
     expect(loaded.metadata).toEqual({
       phases: {
         entryPhaseId: "review",
@@ -203,9 +204,9 @@ skills: [legacy-selected]
 Current body.
 `, "legacy-looking-phase");
   try {
-    const loaded = await loadPhase(phase.path);
+    const loaded = requireSingleResource(await loadPhase(phase.path));
     expect(loaded.content).toBe("Current body.");
-    expect(loaded.skills).toEqual([]);
+    expect(loaded.bundledSkills).toBeUndefined();
     expect(loaded.metadata).toEqual({
       content: "Old body.",
       context: ["workspace"],
@@ -289,39 +290,35 @@ Definition body.
 
   const registry = new ResourceRegistry();
   await registry.load({ kind: "agent", sourceId: "definitions", values: [definition] });
-  const snapshot = resolveConfigurationSnapshot(registry, {
-    identity: "metadata-snapshot:v1",
-    definition: { name: definition.name },
-    resourceView: {
-      agents: ["definitions"],
-      tools: [],
-      skills: [],
-      phases: [],
-    },
+  const { snapshot } = resolveConfigurationSnapshot(registry, {
+    definition: definition.name,
     model: { provider: "test", id: "model" },
-  });
+  }, { grants: ["definitions"] });
   expect(snapshot.definition.metadata).toEqual(definition.metadata);
 
-  const provider = new InMemoryConfigProvider();
-  const agentId = "metadata-agent" as AgentId;
-  const stored = await provider.put({
-    agentId,
-    config: snapshot,
-    operationId: "metadata-snapshot",
-    signal: new AbortController().signal,
-  });
-  if (stored.kind !== "stored") throw new Error("Expected the Configuration Snapshot to be stored.");
-  const restored = await provider.resolve({
-    agentId,
-    token: brandConfigToken(stored.token),
-    signal: new AbortController().signal,
-  });
-  expect(restored.kind).toBe("available");
-  if (restored.kind === "available" && !("resources" in restored.config)) {
-    throw new Error("Expected a Configuration Snapshot.");
-  }
-  if (restored.kind === "available" && "resources" in restored.config) {
-    expect(restored.config.definition.metadata).toEqual(definition.metadata);
+  const store = new InMemoryStore();
+  const owner = await store.openOwner({ ownerId: "metadata-owner", leaseMs: 10_000 });
+  try {
+    const agent = await owner.createAgentWithConfiguration({
+      idempotencyKey: "metadata-agent",
+      configuration: { definition: definition.name, model: { provider: "test", id: "model" } },
+    });
+    const run = await owner.createRun({
+      agentId: agent.id,
+      input: "hi",
+      idempotencyKey: "metadata-run",
+      turn: {
+        snapshot,
+        turnContexts: [],
+        expectedConfigDigest: (await import("../src/runtime/configuration-snapshot")).canonicalAgentConfigDigest(agent.currentConfig),
+        expectedHistoryHead: null,
+        expectedSourceRevisions: { agent: [], tool: [], skill: [], phase: [] },
+      },
+    });
+    const restored = await owner.getSnapshot(agent.id, run.pinnedConfigToken!);
+    expect(restored?.definition.metadata).toEqual(definition.metadata);
+  } finally {
+    await owner.sealAndReleaseOwner();
   }
 });
 
@@ -351,7 +348,7 @@ settings:
 Body.
 `);
   try {
-    const loaded = await loadPhase(phase.path);
+    const loaded = requireSingleResource(await loadPhase(phase.path));
     const phaseRule = normalizeDefinitionMetadata("phase", parseFrontmatter(raw).frontmatter);
     expect(phaseRule.metadata).toEqual(loaded.metadata);
     expect(phaseRule.fields.tools).toEqual(["read"]);

@@ -23,6 +23,7 @@ function buildRequest(input: TestInput) {
 const echoTool: Tool = {
   name: "echo",
   description: "Returns the input message.",
+  version: "1",
   parameters: Type.Object({ message: Type.String() }),
   async execute(args) {
     return {

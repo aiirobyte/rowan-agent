@@ -7,8 +7,9 @@
 import type { ExtensionAPI } from "@mori-ai/rowan-agent";
 
 export default function databaseExtension(api: ExtensionAPI) {
-  api.tool.register({
+  api.tools.register({
     name: "query_db",
+    version: "1.0.0",
     description: "Execute a read-only SQL query against the project database",
     parameters: {
       type: "object",

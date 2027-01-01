@@ -7,6 +7,7 @@ import type {
   AgentId,
   AssistantMessage,
   ConfigToken,
+  ContextCandidate,
   EventCursor,
   EventId,
   ExecutionId,
@@ -22,9 +23,12 @@ import type {
 import {
   assertMetadata,
   assertStartOptions,
+  normalizeContextCandidates,
+  normalizeScopeRef,
   normalizeUserInput,
   providerOptionsFromUserInput,
   thinkingLevelFromUserInput,
+  type AgentConfig,
   type AgentRecord,
   type AgentRun,
   type AgentRuntimeOptions,
@@ -33,7 +37,9 @@ import {
   type EphemeralRunOptions,
   type ExecutionToken,
   type OwnedStore,
+  type PreparedTurn,
   type ResolvedAgentContext,
+  type ResourceGrantEntry,
   type RunBoundary,
   type RunClaim,
   type RunRecord,
@@ -42,27 +48,30 @@ import {
   type UserInput,
 } from "./contracts";
 import {
-  isConfigurationSnapshot,
+  parseAgentConfig,
   resolveConfigurationSnapshot,
-  type AgentConfiguration,
+  resolveTurnContexts,
   type AgentGenerationOptions,
   type ConfigurationSnapshot,
 } from "./configuration-snapshot";
 import {
   configurationDigest,
   configurationView,
-  decideContextConfiguration,
   prefixContextConfiguration,
-  type ConfigurationView,
 } from "./turn-configuration";
-import { assembleRegisteredExtensions, type ExtensionAssembly } from "./extensions";
+import {
+  assembleRegisteredExtensions,
+  projectSnapshotContext,
+  type ExtensionAssembly,
+} from "./extensions";
+import { PhaseBindingError } from "./phase-bindings";
 import type { RuntimeBootstrapRegistry } from "./extension-lifetime";
-import type { ConfigCommandService } from "./config-commands";
 import { executeOnce, resolveExecutionMode, type OneShotExecutionInput, type OneShotExecutionResult } from "./execution";
 import { interruptAssistantMessage, isParallelPhaseOutput, PARALLEL_PHASE_METADATA_KEY } from "./model-context";
 import { COMPACT_PHASE_ID } from "../harness/phases/core-phases";
 import { preparePhasePayload } from "../harness/phases/input";
-import type { PhaseRegistry, PhaseStatus } from "../harness/phases/types";
+import type { PhaseStatus } from "../harness/phases/types";
+import type { PhaseRuntimeRegistry } from "../loop/types";
 import { RunInteractionBoundary, RunInteractionCancelledError } from "../harness/phases/interactions";
 import type { RunInteractionRequest } from "../harness/phases/interactions";
 import type { DelegateOptions, DelegateResult } from "../loop/execution";
@@ -77,7 +86,7 @@ import type {
   ToolRunnerInput,
 } from "../loop/types";
 import { RuntimeError } from "./errors";
-import { resolveSnapshotStream } from "./model-stream";
+import { resolveCatalogModelStream } from "./model-stream";
 import { createMergedToolCall, DurableToolExecutor, toolCallArgs, type ExecutionToolConfig } from "./durable-tool-executor";
 import { hasUserInput } from "./durable-store";
 import type { TransientRunEvent, TransientRunEventHub } from "./transient-run-events";
@@ -86,6 +95,7 @@ import { createId, createTimestamp, deferred, withAbort } from "../utils";
 const DEFAULT_POLL_MS = 25;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const MAX_AGENT_ID_LENGTH = 128;
+const MAX_CLAIM_RETRIES = 4;
 const OWNERSHIP_OR_STATE_CONFLICT = new Set(["run_state_conflict", "runtime_ownership_lost", "run_not_found"]);
 
 export type ActiveExecution = Readonly<{
@@ -97,10 +107,17 @@ export type ActiveExecution = Readonly<{
   providerToolCalls: Map<string, ToolCallId>;
 }>;
 
+export type ResolvedModelStream = Readonly<{ model: ModelRef; stream: StreamFn; contextWindow?: number }>;
+
+export type TurnPreparationResult =
+  | Readonly<{ kind: "ready"; turn: PreparedTurn; resolvedModelStream?: ResolvedModelStream }>
+  | Readonly<{ kind: "deferred"; retryAfterMs?: number }>
+  | Readonly<{ kind: "unavailable"; reason: string }>
+  | Readonly<{ kind: "stale" }>;
+
 export type DurableRunExecutorHost = Readonly<{
   owned: OwnedStore;
   resources: RuntimeBootstrapRegistry;
-  commands: ConfigCommandService;
   executions: Map<RunId, ActiveExecution>;
   cancellationRequested: Set<RunId>;
   cancellationReasons: Map<RunId, string>;
@@ -110,14 +127,18 @@ export type DurableRunExecutorHost = Readonly<{
   retryDelayMs?: number;
   isClosed(): boolean;
   requireAgent(agentId: AgentId): Promise<AgentRecord>;
-  resolveConfig(config: AgentConfiguration | ConfigurationSnapshot): ConfigurationSnapshot;
-  resolveModelStream?: AgentRuntimeOptions["resolveModelStream"];
+  prepareTurnFor(input: Readonly<{
+    agent: AgentRecord;
+    runId: RunId;
+    scope: ScopeRef;
+    pinnedConfigToken?: ConfigToken;
+    inputTurnContexts?: readonly ContextCandidate[];
+    needsContextConfig: boolean;
+    resolveModelStream: boolean;
+    allowDeferred: boolean;
+    signal: AbortSignal;
+  }>): Promise<TurnPreparationResult>;
   registerPreparationController(runId: RunId, controller: AbortController): () => void;
-  configurationAssemblyFor(
-    agent: AgentRecord,
-    token: ConfigToken,
-    scope: ScopeRef | undefined,
-  ): Promise<Readonly<{ assembly: ExtensionAssembly; view: ConfigurationView }> | undefined>;
   archiveDirFor(agentId: AgentId): string | undefined;
   cancelLiveInteractions(runId: RunId, reason: string): void;
   handleRunEnd(runId: RunId, agentId: AgentId, outcome: unknown): Promise<void>;
@@ -142,7 +163,24 @@ export type DurableRunExecutorHost = Readonly<{
 
 export type EphemeralRunHost = Readonly<{
   resources: RuntimeBootstrapRegistry;
+  defaultModel?: ModelRef;
   resolveModelStream?: AgentRuntimeOptions["resolveModelStream"];
+  grantsFor(input: Readonly<{ agentId: AgentId; agentMetadata?: JsonObject; scope: ScopeRef }>): readonly ResourceGrantEntry[];
+  resolveStreamsForSnapshot(input: Readonly<{
+    snapshot: ConfigurationSnapshot;
+    agentId: AgentId;
+    agentMetadata?: JsonObject;
+    runId: RunId;
+    scope: ScopeRef;
+    ephemeral: boolean;
+    pinned: boolean;
+    allowDeferred: boolean;
+    signal: AbortSignal;
+  }>): Promise<
+    | { kind: "available"; snapshot: ConfigurationSnapshot; model: ModelRef; stream: StreamFn; contextWindow?: number }
+    | { kind: "deferred"; retryAfterMs?: number }
+    | { kind: "unavailable"; reason: string }
+  >;
   assertOpen(): void;
   isClosed(): boolean;
   registerController(controller: AbortController): () => void;
@@ -151,13 +189,11 @@ export type EphemeralRunHost = Readonly<{
 
 type ExecutionMode = "single" | "phase";
 
-type ResolvedModelStream = Readonly<{ model: ModelRef; stream: StreamFn; contextWindow?: number }>;
-
 type ResolvedTurnPlan = Readonly<{
   snapshot: ConfigurationSnapshot;
   mode: ExecutionMode;
   assembly: ExtensionAssembly;
-  phaseRegistry?: PhaseRegistry;
+  phaseRegistry?: PhaseRuntimeRegistry;
   model: ModelRef;
   stream: StreamFn;
   contextWindow?: number;
@@ -233,7 +269,7 @@ function failureOutcome(message: string, status: "failed" | "cancelled"): Readon
   return { id: createId("out"), status, message };
 }
 
-export function normalizePhaseRegistry(registry: PhaseRegistry | undefined): PhaseRegistry {
+export function normalizePhaseRegistry(registry: PhaseRuntimeRegistry | undefined): PhaseRuntimeRegistry {
   for (const [name] of registry?.phases ?? []) {
     if (name === "continue" || name === "previous") {
       throw new TypeError(`Configured Phase name "${name}" is reserved by Rowan routing controls.`);
@@ -284,7 +320,7 @@ function resolveTurnGeneration(
 function buildExecutionModelContext(input: {
   assembly: ExtensionAssembly;
   mode: ExecutionMode;
-  phaseRegistry?: PhaseRegistry;
+  phaseRegistry?: PhaseRuntimeRegistry;
   messages: readonly Message[];
   prefix?: ResolvedAgentContext;
   controlPhase?: string;
@@ -386,48 +422,17 @@ async function emitRunStartEvent(
   });
 }
 
-async function resolveRunModelStream(input: Readonly<{
-  resolveModelStream?: AgentRuntimeOptions["resolveModelStream"];
-  snapshot: ConfigurationSnapshot;
-  agentId: AgentId;
-  agentMetadata?: JsonObject;
-  runId: RunId;
-  ephemeral: boolean;
-  signal: AbortSignal;
-}>): Promise<
-  | { kind: "skip" }
-  | { kind: "available"; resolved: ResolvedModelStream }
-  | { kind: "unavailable"; reason: string }
-  | { kind: "deferred"; retryAfterMs?: number }
-> {
-  if (input.snapshot.stream || !input.resolveModelStream) return { kind: "skip" };
-  const resolution = await input.resolveModelStream({
-    agentId: input.agentId,
-    ...(input.agentMetadata === undefined ? {} : { agentMetadata: input.agentMetadata }),
-    runId: input.runId,
-    snapshot: input.snapshot,
-    ephemeral: input.ephemeral,
-    signal: input.signal,
-  });
-  if (!resolution) return { kind: "skip" };
-  if (resolution.kind === "unavailable") return { kind: "unavailable", reason: resolution.reason };
-  if (resolution.kind === "deferred") return { kind: "deferred", retryAfterMs: resolution.retryAfterMs };
-  return {
-    kind: "available",
-    resolved: {
-      model: resolution.model,
-      stream: resolution.stream,
-      ...(resolution.contextWindow === undefined ? {} : { contextWindow: resolution.contextWindow }),
-    },
-  };
-}
-
 async function prepareTurn(input: Readonly<{
   snapshot: ConfigurationSnapshot;
   extensionRunner: RuntimeBootstrapRegistry["extensionRunner"];
   userInput: UserInput;
+  cwd?: string;
   toolArchiveDir?: string;
   scope?: ScopeRef;
+  agentId?: AgentId;
+  phaseBindings?: import("./phase-bindings").PhaseBindingRegistry;
+  resolveTool?: import("./extensions").ExtensionAssemblyOptions["resolveTool"];
+  signal?: AbortSignal;
   assembly?: ExtensionAssembly;
   resolvedModelStream?: ResolvedModelStream;
   controlPhase?: string;
@@ -435,9 +440,14 @@ async function prepareTurn(input: Readonly<{
   initialPhasePayload?: JsonValue;
   entryPhases?: readonly EntryPhaseSpec[];
 }>): Promise<ResolvedTurnPlan> {
-  const assembly = input.assembly ?? assembleRegisteredExtensions(input.snapshot, input.extensionRunner, {
+  const assembly = input.assembly ?? await assembleRegisteredExtensions(input.snapshot, input.extensionRunner, {
+    ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
     ...(input.toolArchiveDir === undefined ? {} : { toolArchiveDir: input.toolArchiveDir }),
     ...(input.scope === undefined ? {} : { scope: input.scope }),
+    ...(input.agentId === undefined ? {} : { agentId: input.agentId }),
+    ...(input.phaseBindings === undefined ? {} : { phaseBindings: input.phaseBindings }),
+    ...(input.resolveTool === undefined ? {} : { resolveTool: input.resolveTool }),
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
   });
   const mode = resolveExecutionMode({
     phases: assembly.context.phases,
@@ -445,7 +455,6 @@ async function prepareTurn(input: Readonly<{
     phaseId: input.phaseId,
     entryPhases: input.entryPhases,
   });
-  // Direct single loop skips constructing or normalizing a PhaseRegistry.
   const phaseRegistry = mode === "phase" ? normalizePhaseRegistry(assembly.context.phases) : undefined;
   let initialPhasePayload = input.initialPhasePayload;
   if (initialPhasePayload !== undefined && phaseRegistry) {
@@ -453,7 +462,7 @@ async function prepareTurn(input: Readonly<{
     const phase = entryPhaseId ? assembly.context.phases?.phases.get(entryPhaseId) : undefined;
     initialPhasePayload = preparePhasePayload(phase?.input, initialPhasePayload);
   }
-  const resolved = input.resolvedModelStream ?? await resolveSnapshotStream(input.snapshot);
+  const resolved = input.resolvedModelStream ?? await resolveCatalogModelStream(input.snapshot.model);
   const generation = resolveTurnGeneration(input.snapshot.generation, input.userInput);
   return {
     snapshot: input.snapshot,
@@ -462,7 +471,7 @@ async function prepareTurn(input: Readonly<{
     ...(phaseRegistry === undefined ? {} : { phaseRegistry }),
     model: resolved.model,
     stream: resolved.stream,
-    ...(input.resolvedModelStream?.contextWindow === undefined ? {} : { contextWindow: input.resolvedModelStream.contextWindow }),
+    ...(resolved.contextWindow === undefined ? {} : { contextWindow: resolved.contextWindow }),
     ...(generation === undefined ? {} : { generation }),
     ...(initialPhasePayload === undefined ? {} : { initialPhasePayload }),
     ...(input.entryPhases === undefined ? {} : { entryPhases: input.entryPhases }),
@@ -573,11 +582,9 @@ export function isCompactControlRun(run: RunRecord): boolean {
   return controlRunPhase(run) === COMPACT_PHASE_ID;
 }
 
-export async function resolveContextWindowForConfig(config: ConfigurationSnapshot): Promise<number> {
-  if ("contextWindow" in config.model && typeof config.model.contextWindow === "number") {
-    return config.model.contextWindow;
-  }
-  return 128_000;
+export async function resolveContextWindowForModel(model: ModelRef): Promise<number> {
+  const resolved = await resolveCatalogModelStream(model).catch(() => undefined);
+  return resolved?.contextWindow ?? 128_000;
 }
 
 function estimateRunInputTokens(input: UserInput): number {
@@ -633,13 +640,14 @@ function hasVisibleAssistantText(message: AssistantMessage): boolean {
     : message.content.some((part) => part.type === "text" && part.text.length > 0);
 }
 
-async function prefixAssemblyFor(
+async function prefixContextFor(
   host: DurableRunExecutorHost,
-  input: Readonly<{ messages: readonly Message[]; agent: AgentRecord; turnToken: ConfigToken; scope: ScopeRef | undefined }>,
-): Promise<ExtensionAssembly | undefined> {
+  input: Readonly<{ messages: readonly Message[]; agentId: AgentId; turnToken: ConfigToken }>,
+): Promise<ResolvedAgentContext | undefined> {
   const prefix = prefixContextConfiguration(input.messages);
   if (prefix === undefined || prefix.token === input.turnToken) return undefined;
-  return (await host.configurationAssemblyFor(input.agent, prefix.token, input.scope))?.assembly;
+  const snapshot = await host.owned.getSnapshot(input.agentId, prefix.token);
+  return snapshot ? projectSnapshotContext(snapshot) : undefined;
 }
 
 async function cancelQueuedBeforeClaim(host: DurableRunExecutorHost, run: RunRecord): Promise<void> {
@@ -654,7 +662,7 @@ async function cancelQueuedBeforeClaim(host: DurableRunExecutorHost, run: RunRec
 
 export async function startEphemeralRun(
   host: EphemeralRunHost,
-  config: AgentConfiguration | ConfigurationSnapshot,
+  config: AgentConfig,
   input: UserInput,
   options: EphemeralRunOptions = {},
 ): Promise<AgentRun> {
@@ -673,11 +681,27 @@ export async function startEphemeralRun(
     throw new TypeError("options.signal must be an AbortSignal");
   }
 
+  const parsedConfig = parseAgentConfig(config);
   const normalizedInput = normalizeUserInput(input);
-  const snapshot = resolveConfigurationSnapshot(host.resources, config);
+  const scope: ScopeRef = options.scope === undefined ? [] : normalizeScopeRef(options.scope, "options.scope");
+  const inputTurnContexts = normalizeContextCandidates(options.turnContexts, "options.turnContexts");
   const agentId = options.agentId ?? (createId("agent") as AgentId);
   const runId = createId("run") as RunId;
   const executionId = createId("exec") as ExecutionId;
+  const grants = host.grantsFor({
+    agentId,
+    ...(options.metadata === undefined ? {} : { agentMetadata: options.metadata }),
+    scope,
+  });
+  const initialSnapshot = resolveConfigurationSnapshot(host.resources, parsedConfig, {
+    grants,
+    defaultModel: host.defaultModel,
+  }).snapshot;
+  const effectiveTurnContexts = resolveTurnContexts(
+    initialSnapshot.contexts,
+    parsedConfig.turnContexts,
+    inputTurnContexts,
+  );
   const createdAt = createTimestamp();
   let updatedAt = createdAt;
   let revision = 1;
@@ -738,8 +762,8 @@ export async function startEphemeralRun(
       agentSequence: 0,
       revision,
       input: normalizedInput,
+      scope,
       ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
-      ...(options.scope === undefined ? {} : { scope: options.scope }),
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
       ...(options.phasePayload === undefined ? {} : { phasePayload: options.phasePayload }),
       ...(options.entryPhases === undefined ? {} : { entryPhases: options.entryPhases }),
@@ -768,7 +792,7 @@ export async function startEphemeralRun(
       role: "user",
       content: inputObject.content,
       ...(inputObject.metadata ? { metadata: inputObject.metadata } : {}),
-      ...(snapshot.additionalContexts.length > 0 ? { contexts: snapshot.additionalContexts } : {}),
+      ...(effectiveTurnContexts.length > 0 ? { contexts: effectiveTurnContexts } : {}),
       sequenceWithinRun: 0,
       createdAt,
     });
@@ -783,6 +807,7 @@ export async function startEphemeralRun(
   let endOutcome: unknown;
   let archiveDir: string | undefined;
   let finalBoundary: RunBoundary | undefined;
+  let ephemeralAssembly: ExtensionAssembly | undefined;
 
   const setFailed = (failure: RunFailure): void => {
     endOutcome = failureOutcome(failure.message, "failed");
@@ -810,13 +835,13 @@ export async function startEphemeralRun(
   );
 
   const cleanupAndSettle = async (): Promise<void> => {
-    // Invariant: ALL cleanup MUST finish strictly BEFORE wait() resolves or observe() closes.
     if (timer !== undefined) clearTimeout(timer);
     if (callerAbortListenerAttached) options.signal?.removeEventListener?.("abort", onCallerAbort);
     cleanupController();
     if (started) {
       await host.resources.extensionRunner.emitRunEnd({ runId, agentId, outcome: endOutcome }).catch(() => undefined);
     }
+    await ephemeralAssembly?.dispose().catch(() => undefined);
     host.resources.extensionRunner.dropRunState(runId);
     if (archiveDir) await rm(archiveDir, { recursive: true, force: true }).catch(() => undefined);
 
@@ -851,7 +876,11 @@ export async function startEphemeralRun(
       const message = typeof error.details?.reason === "string" && error.details.reason.length > 0 ? error.details.reason : error.message;
       setFailed({ code: "configuration_unavailable", message });
     } else {
-      setFailed({ code: "execution_failed", message: msg });
+      setFailed({
+        code: "execution_failed",
+        message: msg,
+        ...(error instanceof PhaseBindingError ? { details: { code: error.code } } : {}),
+      });
     }
   };
 
@@ -860,13 +889,15 @@ export async function startEphemeralRun(
     try {
       if (host.isClosed()) throw new RuntimeError("runtime_closed", null);
       archiveDir = ephemeralArchiveDir(runId);
-      const modelRes = await resolveRunModelStream({
-        resolveModelStream: host.resolveModelStream,
-        snapshot,
+      const modelRes = await host.resolveStreamsForSnapshot({
+        snapshot: initialSnapshot,
         agentId,
         ...(options.metadata === undefined ? {} : { agentMetadata: options.metadata }),
         runId,
+        scope,
         ephemeral: true,
+        pinned: false,
+        allowDeferred: false,
         signal: controller.signal,
       });
       if (modelRes.kind === "unavailable") {
@@ -881,15 +912,25 @@ export async function startEphemeralRun(
         });
       }
       plan = await prepareTurn({
-        snapshot,
+        snapshot: modelRes.snapshot,
         extensionRunner: host.resources.extensionRunner,
         userInput: normalizedInput,
+        ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
         toolArchiveDir: archiveDir,
-        ...(options.scope === undefined ? {} : { scope: options.scope }),
-        ...(modelRes.kind === "available" ? { resolvedModelStream: modelRes.resolved } : {}),
+        agentId,
+        scope,
+        phaseBindings: host.resources.phaseBindings,
+        resolveTool: (ref, origin) => host.resources.resolveToolBinding(ref, origin),
+        signal: controller.signal,
+        resolvedModelStream: {
+          model: modelRes.model,
+          stream: modelRes.stream,
+          ...(modelRes.contextWindow === undefined ? {} : { contextWindow: modelRes.contextWindow }),
+        },
         ...(options.phasePayload === undefined ? {} : { initialPhasePayload: options.phasePayload }),
         ...(options.entryPhases === undefined ? {} : { entryPhases: options.entryPhases }),
       });
+      ephemeralAssembly = plan.assembly;
     } catch (error) {
       settleError(error);
       await cleanupAndSettle();
@@ -916,10 +957,10 @@ export async function startEphemeralRun(
           executionId,
           input: typeof normalizedInput === "string" ? normalizedInput : normalizedInput.content,
           ...(options.metadata === undefined ? {} : { runMetadata: options.metadata }),
-          ...(options.scope === undefined ? {} : { scope: options.scope }),
+          scope,
           ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
         },
-        ...(snapshot.maxAttempts === undefined ? {} : { maxAttempts: snapshot.maxAttempts }),
+        ...(plan.snapshot.maxAttempts === undefined ? {} : { maxAttempts: plan.snapshot.maxAttempts }),
         signal: controller.signal,
         onMessage: async (message) => { commitMessage(message); },
         ...transientHandlers,
@@ -940,7 +981,7 @@ export async function startEphemeralRun(
           ...(usage === undefined ? {} : { usage }),
         };
       },
-      settleFailed: (result) => setFailed({ code: "execution_failed", message: errorMessage(result.error) }),
+      settleFailed: (result) => settleError(result.error),
       settleError,
       cleanup: cleanupAndSettle,
     });
@@ -979,7 +1020,7 @@ export async function startEphemeralRun(
       if (waitOptions?.signal?.aborted) throw abortError();
       return structuredClone(waitOptions?.signal ? await withAbort(doneDeferred.promise, waitOptions.signal) : await doneDeferred.promise);
     },
-    async respondInteraction(interactionInput: { interactionId: string; input?: JsonValue; cancel?: boolean; metadata?: JsonObject }): Promise<void> {
+    async respondInteraction(interactionInput: { interactionId: string; input?: JsonValue; cancel?: boolean; metadata?: JsonObject; turnContexts?: readonly ContextCandidate[] }): Promise<void> {
       throw new RuntimeError("input_request_conflict", { runId, interactionId: interactionInput.interactionId, reason: "not_found" });
     },
     async cancel(reason?: string): Promise<RunBoundary> {
@@ -994,6 +1035,7 @@ export async function startEphemeralRun(
 
 export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRecord): Promise<void> {
   let claim: RunClaim | undefined;
+  let currentAssembly: ExtensionAssembly | undefined;
   let executionRevision = run.revision;
   let toolQueue = Promise.resolve();
   const bumpRevision = (revision: number): void => {
@@ -1006,7 +1048,17 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
   };
   const settleOuterError = async (error: unknown): Promise<void> => {
     if (!claim && error instanceof RuntimeError && OWNERSHIP_OR_STATE_CONFLICT.has(error.code)) return;
-    if (!claim) throw error;
+    if (!claim) {
+      if (!host.isClosed()) {
+        const message = error instanceof PhaseBindingError
+          ? `${error.code}: ${error.message}`
+          : error instanceof RuntimeError && error.code === "configuration_unavailable"
+            ? error.details.reason
+            : errorMessage(error);
+        await host.failQueued(run, message);
+      }
+      return;
+    }
     host.cancelLiveInteractions(run.id, errorMessage(error));
     await toolQueue;
     if (host.cancellationRequested.has(run.id)) {
@@ -1015,7 +1067,11 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
       await host.handleRunEnd(run.id, run.agentId, failureOutcome(reason, "cancelled"));
       return;
     }
-    const failure: RunFailure = { code: "execution_failed", message: errorMessage(error) };
+    const failure: RunFailure = {
+      code: "execution_failed",
+      message: errorMessage(error),
+      ...(error instanceof PhaseBindingError ? { details: { code: error.code } } : {}),
+    };
     const committed = await host.owned.commitOutcome({
       runId: run.id,
       execution: claim.execution,
@@ -1032,117 +1088,122 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
   };
 
   try {
-    const agent = await host.requireAgent(run.agentId);
-    let token = run.pinnedConfigToken ?? agent.currentConfigToken;
-    if (!token) { await host.failQueued(run, "Agent has no Config Token."); return; }
+    const controlPhase = controlRunPhase(run);
+    const controlPayload = controlRunPayload(run);
+    const needsContextConfig = (!controlPhase || hasUserInput(run.input)) && !run.checkpoint && !run.initialMessageId;
 
-    let resolution;
-    try {
-      resolution = await host.commands.resolve({ agent, token });
-    } catch (error) {
-      await host.failQueued(run, error instanceof Error ? error.message : "Config Provider failed.");
-      return;
-    }
-    if (resolution.kind === "deferred") {
-      setTimeout(() => void host.pump(), Math.min(1_000, Math.max(0, resolution.retryAfterMs ?? DEFAULT_POLL_MS)));
-      return;
-    }
-    if (resolution.kind === "unavailable") { await host.failQueued(run, resolution.reason); return; }
-
-    let resolvedConfig = resolution.config;
-    if (!isConfigurationSnapshot(resolvedConfig)) {
-      try {
-        const snapshot = host.resolveConfig(resolvedConfig);
-        token = await host.commands.ensureSnapshotForDigest({ agent, config: snapshot, operationId: `run-snapshot:${run.id}` });
-        resolvedConfig = snapshot;
-      } catch (error) {
-        await host.failQueued(run, error instanceof Error ? error.message : "Configuration Snapshot failed.");
-        return;
-      }
-    }
-    const config = host.resolveConfig(resolvedConfig);
-
+    let agent!: AgentRecord;
+    let config!: ConfigurationSnapshot;
     let resolvedModelStream: ResolvedModelStream | undefined;
-    if (!config.stream && host.resolveModelStream) {
+    let assembly!: ExtensionAssembly;
+    let executionId!: ExecutionId;
+
+    for (let attempt = 0; attempt < MAX_CLAIM_RETRIES; attempt += 1) {
+      agent = await host.requireAgent(run.agentId);
       const preparationController = new AbortController();
       const unregisterPreparation = host.registerPreparationController(run.id, preparationController);
       if (host.isClosed() || host.cancellationRequested.has(run.id)) preparationController.abort();
+
+      let prepared: TurnPreparationResult;
       try {
-        const modelRes = await resolveRunModelStream({
-          resolveModelStream: host.resolveModelStream,
-          snapshot: config,
-          agentId: agent.id,
-          ...(agent.metadata === undefined ? {} : { agentMetadata: agent.metadata }),
+        prepared = await host.prepareTurnFor({
+          agent,
           runId: run.id,
-          ephemeral: false,
+          scope: run.scope,
+          ...(run.pinnedConfigToken === undefined ? {} : { pinnedConfigToken: run.pinnedConfigToken }),
+          ...(run.turnContexts === undefined ? {} : { inputTurnContexts: run.turnContexts }),
+          needsContextConfig,
+          resolveModelStream: true,
+          allowDeferred: true,
           signal: preparationController.signal,
         });
-        if (host.isClosed() || host.cancellationRequested.has(run.id)) {
-          if (host.cancellationRequested.has(run.id) && !host.isClosed()) await cancelQueuedBeforeClaim(host, run);
-          return;
-        }
-        if (modelRes.kind === "unavailable") { await host.failQueued(run, modelRes.reason); return; }
-        if (modelRes.kind === "deferred") {
-          setTimeout(() => void host.pump(), Math.min(MAX_TIMEOUT_MS, Math.max(0, modelRes.retryAfterMs ?? DEFAULT_POLL_MS)));
-          return;
-        }
-        if (modelRes.kind === "available") resolvedModelStream = modelRes.resolved;
       } catch (error) {
         if (host.isClosed() || host.cancellationRequested.has(run.id)) {
           if (host.cancellationRequested.has(run.id) && !host.isClosed()) await cancelQueuedBeforeClaim(host, run);
           return;
         }
-        await host.failQueued(run, error instanceof Error ? error.message : "Model stream resolution failed.");
-        return;
+        throw error;
       } finally {
         unregisterPreparation();
       }
-    }
 
-    const controlPhase = controlRunPhase(run);
-    const controlPayload = controlRunPayload(run);
-    if (!controlPhase && config.resources.phases?.phases.has(COMPACT_PHASE_ID) && !host.autoCompactionRuns.has(run.id)) {
-      const contextWindow = resolvedModelStream?.contextWindow ?? await resolveContextWindowForConfig(config);
-      const status = await host.owned.contextStatus(run.agentId, contextWindow);
-      if (status.thresholdTokens > 0 && status.tokens + estimateRunInputTokens(run.input) >= status.thresholdTokens) {
-        host.autoCompactionRuns.add(run.id);
-        await host.owned.createRun({
-          agentId: run.agentId,
-          input: "",
-          metadata: { rowan: { kind: "phase", phase: "compact", payload: { trigger: "auto", sourceRunId: String(run.id) } } },
-          idempotencyKey: `auto-compact:${run.id}`,
-        });
+      if (host.isClosed() || host.cancellationRequested.has(run.id)) {
+        if (host.cancellationRequested.has(run.id) && !host.isClosed()) await cancelQueuedBeforeClaim(host, run);
         return;
+      }
+      if (prepared.kind === "stale") continue;
+      if (prepared.kind === "deferred") {
+        setTimeout(() => void host.pump(), Math.min(MAX_TIMEOUT_MS, Math.max(0, prepared.retryAfterMs ?? DEFAULT_POLL_MS)));
+        return;
+      }
+      if (prepared.kind === "unavailable") {
+        await host.failQueued(run, prepared.reason);
+        return;
+      }
+
+      config = prepared.turn.snapshot;
+      resolvedModelStream = prepared.resolvedModelStream;
+
+      if (!controlPhase && config.resources.phases.entries.some((snap) => snap.definition.name === COMPACT_PHASE_ID) && !host.autoCompactionRuns.has(run.id)) {
+        const contextWindow = resolvedModelStream?.contextWindow ?? await resolveContextWindowForModel(config.model);
+        const status = await host.owned.contextStatus(run.agentId, contextWindow);
+        if (status.thresholdTokens > 0 && status.tokens + estimateRunInputTokens(run.input) >= status.thresholdTokens) {
+          host.autoCompactionRuns.add(run.id);
+          await host.owned.createRun({
+            agentId: run.agentId,
+            input: "",
+            scope: run.scope,
+            ...(run.cwd === undefined ? {} : { cwd: run.cwd }),
+            metadata: { rowan: { kind: "phase", phase: "compact", payload: { trigger: "auto", sourceRunId: String(run.id) } } },
+            idempotencyKey: `auto-compact:${run.id}`,
+          });
+          return;
+        }
+      }
+
+      const archiveDir = host.archiveDirFor(run.agentId);
+      assembly = await assembleRegisteredExtensions(config, host.resources.extensionRunner, {
+        ...(run.cwd === undefined ? {} : { cwd: run.cwd }),
+        ...(archiveDir === undefined ? {} : { toolArchiveDir: archiveDir }),
+        scope: run.scope,
+        agentId: run.agentId,
+        phaseBindings: host.resources.phaseBindings,
+        resolveTool: (ref, origin) => host.resources.resolveToolBinding(ref, origin),
+      });
+      currentAssembly = assembly;
+      executionId = createId("exec") as ExecutionId;
+
+      try {
+        claim = await host.owned.claimRun({
+          runId: run.id,
+          expectedRevision: run.revision,
+          executionId,
+          turn: prepared.turn,
+        });
+        break;
+      } catch (error) {
+        await assembly.dispose().catch(() => undefined);
+        currentAssembly = undefined;
+        if (error instanceof RuntimeError && error.code === "run_state_conflict" && attempt + 1 < MAX_CLAIM_RETRIES) {
+          const latestRun = (await host.owned.listRuns({ agentId: run.agentId })).find(({ id }) => id === run.id);
+          if (latestRun && latestRun.state === "queued" && latestRun.revision === run.revision) {
+            continue;
+          }
+        }
+        throw error;
       }
     }
 
-    const archiveDir = host.archiveDirFor(run.agentId);
-    const assembly = assembleRegisteredExtensions(config, host.resources.extensionRunner, {
-      ...(archiveDir === undefined ? {} : { toolArchiveDir: archiveDir }),
-      ...(run.scope === undefined ? {} : { scope: run.scope }),
-    });
-    const turnView = configurationView(assembly.context);
-    let configuration: import("../runtime-events").ContextConfiguration | undefined;
-    if ((!controlPhase || hasUserInput(run.input)) && !run.checkpoint && !run.initialMessageId) {
-      configuration = await decideContextConfiguration({
-        messages: await host.owned.contextMessages(run.agentId),
-        token,
-        view: turnView,
-        resolveView: async (configToken) => (await host.configurationAssemblyFor(agent, configToken, run.scope))?.view,
-      });
+    if (!claim) {
+      await host.failQueued(run, "Turn preparation repeatedly raced with concurrent state changes.");
+      return;
     }
 
-    const executionId = createId("exec") as ExecutionId;
-    claim = await host.owned.claimRun({
-      runId: run.id,
-      expectedRevision: run.revision,
-      executionId,
-      configToken: token,
-      ...(configuration === undefined ? {} : { configuration }),
-      ...(config.additionalContexts && config.additionalContexts.length > 0 ? { additionalContexts: config.additionalContexts } : {}),
-    });
+    const disposeAssembly = () => assembly.dispose().catch(() => undefined);
     executionRevision = claim.run.revision;
     const activeClaim = claim;
+    const turnToken = activeClaim.run.pinnedConfigToken!;
+    const turnView = configurationView(config);
     const controller = new AbortController();
     host.executions.set(run.id, {
       controller,
@@ -1162,6 +1223,7 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
       snapshot: config,
       extensionRunner: host.resources.extensionRunner,
       userInput: run.input,
+      ...(run.cwd === undefined ? {} : { cwd: run.cwd }),
       assembly,
       ...(resolvedModelStream === undefined ? {} : { resolvedModelStream }),
       ...(controlPhase === undefined ? {} : { controlPhase }),
@@ -1172,6 +1234,7 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
     });
     const { model, phaseRegistry } = plan;
     if (controlPhase && !phaseRegistry?.phases.has(controlPhase)) {
+      await disposeAssembly();
       const failure: RunFailure = { code: "execution_failed", message: `Phase "${controlPhase}" not found in Configuration Snapshot.` };
       const committed = await host.owned.commitOutcome({ runId: run.id, execution: activeClaim.execution, expectedRevision: executionRevision, failure });
       host.transientEvents.clear(run.id, activeClaim.execution.executionId);
@@ -1188,18 +1251,17 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
       afterToolCall: assembly.afterToolCall,
     };
     const buildExecutionContext = async (messages: readonly Message[], phaseId?: string): Promise<AgentContext> => {
-      const prefix = await prefixAssemblyFor(host, {
+      const prefix = await prefixContextFor(host, {
         messages,
-        agent,
-        turnToken: activeClaim.run.pinnedConfigToken ?? token,
-        scope: run.scope,
+        agentId: run.agentId,
+        turnToken,
       });
       const built = buildExecutionModelContext({
         assembly,
         mode: plan.mode,
         ...(phaseRegistry === undefined ? {} : { phaseRegistry }),
         messages,
-        ...(prefix?.context === undefined ? {} : { prefix: prefix.context }),
+        ...(prefix === undefined ? {} : { prefix }),
         ...(controlPhase === undefined ? {} : { controlPhase }),
         ...(phaseId === undefined ? {} : { phaseId }),
       });
@@ -1369,7 +1431,7 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
           input: typeof run.input === "string" ? run.input : run.input.content,
           ...(agent.metadata === undefined ? {} : { agentMetadata: agent.metadata }),
           ...(run.metadata === undefined ? {} : { runMetadata: run.metadata }),
-          ...(run.scope === undefined ? {} : { scope: run.scope }),
+          scope: run.scope,
           ...(run.cwd === undefined ? {} : { cwd: run.cwd }),
         },
         maxAttempts: config.maxAttempts,
@@ -1394,9 +1456,7 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
                 summary,
                 ...(covered ? { coveredThrough: { messageId: covered.id, sequence: covered.sequenceWithinRun } } : {}),
                 ...(instructions ? { instructions } : {}),
-                ...(activeClaim.run.pinnedConfigToken === undefined
-                  ? {}
-                  : { configuration: { token: activeClaim.run.pinnedConfigToken, digest: turnDigest } }),
+                configuration: { token: turnToken, digest: turnDigest },
                 createdAt: new Date().toISOString(),
               };
               await host.owned.commitContextCompaction(record);
@@ -1439,7 +1499,7 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
         ...transientHandlers,
       }),
       recoverFromFailure: async (result, context, rerun) => {
-        if (controlPhase || !config.resources.phases?.phases.has(COMPACT_PHASE_ID) || !isContextOverflowError(result.error)) {
+        if (controlPhase || !config.resources.phases.entries.some((snap) => snap.definition.name === COMPACT_PHASE_ID) || !isContextOverflowError(result.error)) {
           return { result, context };
         }
         const compactContext = await buildExecutionContext(await host.owned.contextMessages(run.agentId), COMPACT_PHASE_ID);
@@ -1455,6 +1515,7 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
           host.cancelLiveInteractions(run.id, result.type === "failed" ? errorMessage(result.error, "Model execution failed.") : "Run ended.");
         }
         await toolQueue;
+        await disposeAssembly();
       },
       isCancelled: () => host.cancellationRequested.has(run.id) || controller.signal.aborted,
       settleCancelled: async (result, context) => {
@@ -1498,13 +1559,18 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
         commitOutcomeAndEnd(undefined, result.outcome, latestAssistant(result.messages, context.messages.length), true),
       settleFailed: (result, context) =>
         commitOutcomeAndEnd(
-          { code: "execution_failed", message: result.error instanceof Error ? result.error.message : "Execution failed." },
+          {
+            code: "execution_failed",
+            message: errorMessage(result.error, "Execution failed."),
+            ...(result.error instanceof PhaseBindingError ? { details: { code: result.error.code } } : {}),
+          },
           undefined,
           latestAssistant(result.messages, context.messages.length),
         ),
       settleError: settleOuterError,
     });
   } catch (error) {
+    await currentAssembly?.dispose().catch(() => undefined);
     await settleOuterError(error);
   }
 }

@@ -24,7 +24,7 @@ import type { Skill } from "../protocol/agent";
 import type { AgentContext } from "./types";
 import { createMessage } from "./messages";
 import { createId, createTimestamp, combineSignals } from "../utils";
-import type { ExecutionState, AgentConfig, InputRequestPrompt, MessageDeltaNotification } from "./types";
+import type { ConfiguredPhase, ExecutionState, LoopConfig, InputRequestPrompt, MessageDeltaNotification, PhaseRuntimeRegistry } from "./types";
 import { DEFAULT_MAX_ATTEMPTS, validateMaxAttempts } from "./types";
 
 // Execution types (loop-level)
@@ -36,13 +36,10 @@ import type {
   PhaseExecution,
 } from "./execution";
 import { invokeModel, type ModelInvokerInput } from "./stream-collector";
-import type { PhaseOutput, PhaseContext, PhaseStatus } from "../harness/phases/types";
+import type { PhaseOutput, PhaseContext, PhaseRunHandler, PhaseStatus } from "../harness/phases/types";
 
 // Phase system types
-import type {
-  Phase,
-  PhaseRegistry,
-} from "../harness/phases";
+import type { PhaseDefinition } from "../harness/phases";
 import { createRunInteractionDriver, type RunInteractionDriver } from "../harness/phases/interactions";
 import { readPhaseContent } from "../harness/phases";
 import { preparePhasePayload } from "../harness/phases";
@@ -131,7 +128,7 @@ type ResolvedRouteDecision = RouteToolArgs & {
 /** Normalize model route targets without ever turning malformed input into stop. */
 function resolveRouteDecision(
   route: RouteToolArgs | undefined,
-  registry: PhaseRegistry,
+  registry: PhaseRuntimeRegistry,
   state: ExecutionState,
 ): ResolvedRouteDecision | undefined {
   if (!route || route.decision.length === 0) return undefined;
@@ -171,7 +168,7 @@ function resolveRouteDecision(
 
 function resolveModelRouteDecision(
   toolCalls: PhaseOutput["toolCalls"],
-  registry: PhaseRegistry,
+  registry: PhaseRuntimeRegistry,
   state: ExecutionState,
 ): ResolvedRouteDecision | undefined {
   return resolveRouteDecision(toolCalls ? extractRouteCall(toolCalls) : undefined, registry, state);
@@ -179,7 +176,7 @@ function resolveModelRouteDecision(
 
 function resolveHookRouteDecision(
   output: PhaseOutput,
-  registry: PhaseRegistry,
+  registry: PhaseRuntimeRegistry,
   state: ExecutionState,
 ): ResolvedRouteDecision | undefined {
   if (output.route === undefined || output.route === "continue") return undefined;
@@ -205,7 +202,7 @@ function resolvePhaseTarget(target: string, state: ExecutionState): string {
  * mirror receives the same message object for phase-local request snapshots.
  */
 function injectPhaseContent(
-  phase: Phase,
+  phase: ConfiguredPhase,
   output: { instruction?: string; payload?: unknown; results: Array<{ name: string; output?: unknown }> },
   messages: Message[],
   mirror?: Message[],
@@ -262,7 +259,7 @@ type LoopResult = {
 };
 
 function createRunResult(
-  config: AgentConfig,
+  config: LoopConfig,
   state: ExecutionState,
   outcome: Outcome,
 ): LoopResult {
@@ -278,7 +275,7 @@ function createRunResult(
 // ============================================================================
 
 async function completeRun(
-  config: AgentConfig,
+  config: LoopConfig,
   state: ExecutionState,
   outcome: LoopOutcome,
 ): Promise<LoopResult> {
@@ -305,12 +302,12 @@ function isControlPhaseRun(metadata?: Readonly<Record<string, unknown>>): boolea
 }
 
 function createTerminalOutcome(
-  config: AgentConfig,
-  phase: Phase,
+  config: LoopConfig,
+  phase: ConfiguredPhase,
   output: PhaseOutput,
   transcript: readonly Message[],
 ): LoopOutcome {
-  const outcome = phase.run
+  const outcome = phaseHandler(phase)
     ? createOutcome.phase(output, transcript)
     : createOutcome.default(output, transcript);
   const hiddenEntryOutcome = isEntryLoopPhase(phase) && outcome.message === `${phase.name} phase completed.`
@@ -321,9 +318,15 @@ function createTerminalOutcome(
     : hiddenEntryOutcome;
 }
 
-function shouldRunStopPhase(phase: Phase, output: PhaseOutput): boolean {
-  if (phase.run) return false;
+function shouldRunStopPhase(phase: ConfiguredPhase, output: PhaseOutput): boolean {
+  if (phaseHandler(phase)) return false;
   return typeof output.message !== "string" || output.message.trim().length === 0;
+}
+
+/** Programmatic handler bound to a Phase, or undefined for a model-driven Phase. */
+function phaseHandler(phase: PhaseDefinition): PhaseRunHandler | undefined {
+  const executor = (phase as Partial<ConfiguredPhase>).executor;
+  return executor?.kind === "handler" ? executor.run : undefined;
 }
 
 // ============================================================================
@@ -332,7 +335,7 @@ function shouldRunStopPhase(phase: Phase, output: PhaseOutput): boolean {
 
 function buildToolsWithRouting(
   selectedTools: readonly Tool[],
-  availablePhases: Pick<Phase, 'name' | 'description' | 'tools' | 'skills' | 'input' | 'isolated' | 'disableAutoInvocation' | 'promptGuidelines'>[],
+  availablePhases: Pick<PhaseDefinition, 'name' | 'description' | 'tools' | 'bundledSkills' | 'input' | 'isolated' | 'disableAutoInvocation' | 'promptGuidelines'>[],
 ) {
   // The Runtime Resource Registry keeps Rowan's reserved route Tool in the
   // implicit core source. Routing, however, is phase-registry-specific: build
@@ -603,7 +606,7 @@ async function runTurn<T>(
 // ============================================================================
 
 export async function startPhaseLoop(
-  config: AgentConfig,
+  config: LoopConfig,
   state: ExecutionState,
 ): Promise<LoopResult> {
   const selected = config.context.phases ?? { phases: new Map(), entryPhaseId: null };
@@ -630,27 +633,28 @@ export async function startPhaseLoop(
   });
 }
 
-function createEntryLoopPhase(): Phase {
+function createEntryLoopPhase(): ConfiguredPhase {
   return {
     name: ENTRY_LOOP_PHASE_ID,
+    executor: { kind: "model" },
     description: "Internal entry Loop with no Phase configuration.",
     filePath: "",
     baseDir: "",
     content: "",
-    skills: [],
+    bundledSkills: [],
     disableAutoInvocation: true,
     disableImplicitInvocation: true,
   };
 }
 
-type PhaseCatalog = Pick<Phase, 'name' | 'description' | 'tools' | 'skills' | 'input' | 'isolated' | 'disableAutoInvocation' | 'promptGuidelines'>[];
+type PhaseCatalog = Pick<PhaseDefinition, 'name' | 'description' | 'tools' | 'bundledSkills' | 'input' | 'isolated' | 'disableAutoInvocation' | 'promptGuidelines'>[];
 
-function phaseCatalog(registry: PhaseRegistry): PhaseCatalog {
+function phaseCatalog(registry: PhaseRuntimeRegistry): PhaseCatalog {
   return [...registry.phases.values()].map((phase) => ({
     name: phase.name,
     description: phase.description,
     tools: phase.tools,
-    skills: phase.skills,
+    bundledSkills: phase.bundledSkills,
     input: phase.input,
     isolated: phase.isolated,
     disableAutoInvocation: phase.disableAutoInvocation,
@@ -659,9 +663,9 @@ function phaseCatalog(registry: PhaseRegistry): PhaseCatalog {
 }
 
 function promptResources(
-  config: AgentConfig,
-  phase: Phase,
-): Readonly<{ tools: Tool[]; skills: Skill[]; promptGuidelines?: string[] }> | undefined {
+  config: LoopConfig,
+  phase: ConfiguredPhase,
+): Readonly<{ tools: Tool[]; skills: Skill[]; promptGuidelines?: readonly string[] }> | undefined {
   const prefix = config.context.prefix;
   if (!prefix) return undefined;
   const prefixRegistry = prefix.phases ?? { phases: new Map(), entryPhaseId: null };
@@ -669,14 +673,14 @@ function promptResources(
   const promptTools = buildToolsWithRouting(prefix.tools, phaseCatalog(prefixRegistry));
   return {
     tools: selectPhaseTools(promptTools, prefixPhase?.tools ?? phase.tools),
-    skills: mergeSkills(prefix.skills, prefixPhase?.skills ?? phase.skills),
+    skills: mergeSkills(prefix.skills, prefixPhase?.bundledSkills ?? phase.bundledSkills),
     ...(prefixPhase?.promptGuidelines ?? phase.promptGuidelines
       ? { promptGuidelines: prefixPhase?.promptGuidelines ?? phase.promptGuidelines }
       : {}),
   };
 }
 
-function isEntryLoopPhase(phase: Pick<Phase, "name">): boolean {
+function isEntryLoopPhase(phase: Pick<PhaseDefinition, "name">): boolean {
   return phase.name === ENTRY_LOOP_PHASE_ID;
 }
 
@@ -685,9 +689,9 @@ function isEntryLoopPhase(phase: Pick<Phase, "name">): boolean {
 // ============================================================================
 
 async function runPhaseLoop(
-  config: AgentConfig,
+  config: LoopConfig,
   state: ExecutionState,
-  registry: PhaseRegistry,
+  registry: PhaseRuntimeRegistry,
 ): Promise<LoopResult> {
   const maxAttempts = validateMaxAttempts(config.maxAttempts) ?? DEFAULT_MAX_ATTEMPTS;
   const resumingSuspendedRun = state.status === "suspended" && Boolean(state.currentPhase);
@@ -906,7 +910,7 @@ async function runPhaseLoop(
     // Build PhaseContext for this phase
     // phase-filtered tools/skills; route tool always included
     const phaseTools = selectPhaseTools(allTools, phase.tools);
-    const phaseSkills = mergeSkills(config.context.skills, phase.skills);
+    const phaseSkills = mergeSkills(config.context.skills, phase.bundledSkills);
     const prompt = promptResources(config, phase);
 
     let phaseContext: PhaseContext = {
@@ -1044,7 +1048,7 @@ async function runPhaseLoop(
         previousPhaseInputMsgId = undefined;
         return completeRun(config, state, extAfter.abort);
       }
-      if (extAfter.retry && phase.run) {
+      if (extAfter.retry && phaseHandler(phase)) {
         output = await executePhase(runtime);
         modelRouteDecision = resolveModelRouteDecision(output.toolCalls, registry, state);
         routeDecision = modelRouteDecision;
@@ -1058,7 +1062,7 @@ async function runPhaseLoop(
           // special programmatic continue sentinel remains handled below.
           routeDecision = resolveHookRouteDecision(output, registry, state);
           if (routeDecision) applyFirstDecision(routeDecision, output);
-        } else if (phase.run) {
+        } else if (phaseHandler(phase)) {
           // Programmatic Phase output omission retains its historical stop
           // fallback, including when an after hook replaces the output.
           output = { ...output, route: "stop" };
@@ -1098,7 +1102,7 @@ async function runPhaseLoop(
       return completeRun(config, state, createTerminalOutcome(config, phase, output, config.context.messages));
     }
 
-    if (phase.run) {
+    if (phaseHandler(phase)) {
       // Programmatic phases retain their existing implicit stop behavior.
       if (output.route === undefined && !routeDecision) output = { ...output, route: "stop" };
     } else if (!phase.target && output.route === undefined && !routeDecision) {
@@ -1297,12 +1301,12 @@ async function withRetry<T>(
 
 /** Runtime state for phase execution. */
 interface PhaseRuntime {
-  phase: Phase;
-  config: AgentConfig;
+  phase: ConfiguredPhase;
+  config: LoopConfig;
   state: ExecutionState;
   execution: PhaseExecution;
   messageManager: PhaseMessageManager;
-  registry: PhaseRegistry;
+  registry: PhaseRuntimeRegistry;
   context: PhaseContext;
   /** Phases that have completed execution in this Run, used for route tool context. */
   completedPhases?: readonly string[];
@@ -1316,8 +1320,9 @@ interface PhaseRuntime {
 async function executePhase(ctx: PhaseRuntime): Promise<PhaseOutput> {
   const { phase, config, execution, registry, context } = ctx;
 
-  if (phase.run) {
-    const output = resolvePhaseOutput(await phase.run(context, execution));
+  const run = phaseHandler(phase);
+  if (run) {
+    const output = resolvePhaseOutput(await run(context, execution));
     output.phase = phase.name;
     if (output.message === "Phase completed.") {
       output.message = `${phase.name} phase completed.`;
@@ -1346,7 +1351,7 @@ function inertRunInteraction(signal?: AbortSignal): RunInteractionDriver {
 }
 
 async function executeToolCall(input: {
-  config: AgentConfig;
+  config: LoopConfig;
   tools: Tool[];
   toolCall: LlmToolCall;
   contentBlocks?: readonly StreamBlock[];
@@ -1396,7 +1401,7 @@ async function executeToolCall(input: {
 }
 
 async function executeToolCalls(input: {
-  config: AgentConfig;
+  config: LoopConfig;
   tools: Tool[];
   toolCalls: readonly LlmToolCall[];
   contentBlocks?: readonly StreamBlock[];
@@ -1434,12 +1439,12 @@ async function executeToolCalls(input: {
 // ============================================================================
 
 function createPhaseExecution(
-  config: AgentConfig,
+  config: LoopConfig,
   state: ExecutionState,
-  phase: Phase,
+  phase: ConfiguredPhase,
   messageManager: PhaseMessageManager,
   toolExecutionManager: PhaseToolExecutionManager,
-  registry: PhaseRegistry,
+  registry: PhaseRuntimeRegistry,
 ): PhaseExecution {
   const phaseInfo: ToolCallPhase = Object.freeze({
     name: phase.name,
@@ -1672,14 +1677,14 @@ type ParallelResult = {
 };
 
 async function executeParallelPhase(
-  config: AgentConfig,
+  config: LoopConfig,
   state: ExecutionState,
-  registry: PhaseRegistry,
-  phase: Phase,
+  registry: PhaseRuntimeRegistry,
+  phase: ConfiguredPhase,
   payload: unknown,
   instruction: string | undefined,
   context: Message[],
-  availablePhases: Pick<Phase, 'name' | 'description' | 'tools' | 'skills' | 'input' | 'isolated' | 'disableAutoInvocation' | 'promptGuidelines'>[],
+  availablePhases: Pick<PhaseDefinition, 'name' | 'description' | 'tools' | 'bundledSkills' | 'input' | 'isolated' | 'disableAutoInvocation' | 'promptGuidelines'>[],
   instanceId: string,
   groupId: string,
   index: number,
@@ -1693,7 +1698,7 @@ async function executeParallelPhase(
   // Parallel workers are one-shot executions; they return a result to the
   // serial coordinator instead of routing or waiting for user input.
   const phaseTools = selectPhaseTools(allTools, phase.tools, false);
-  const phaseSkills = mergeSkills(config.context.skills, phase.skills);
+  const phaseSkills = mergeSkills(config.context.skills, phase.bundledSkills);
   const prompt = promptResources(config, phase);
 
   // Both isolated and forked phases use the host system prompt. Phase content
@@ -1819,7 +1824,7 @@ async function waitForBackgroundTasks(
 }
 
 export async function startSingleLoop(
-  config: AgentConfig,
+  config: LoopConfig,
   state: ExecutionState,
 ): Promise<LoopResult> {
   const abortResult = LoopGuard.checkAbort(config.signal);
@@ -1833,7 +1838,7 @@ export async function startSingleLoop(
   const tools = config.context.tools.filter((tool) => tool.name !== PhaseRouteTool);
   const messageManager = createMessageManager(config.context, config.execution, config.onMessage, config.onMessageDelta);
   const toolExecutionManager = createToolExecutionManager();
-  const emptyRegistry: PhaseRegistry = { phases: new Map(), entryPhaseId: null };
+  const emptyRegistry: PhaseRuntimeRegistry = { phases: new Map(), entryPhaseId: null };
   const execution = createPhaseExecution(config, state, entryLoop, messageManager, toolExecutionManager, emptyRegistry);
   const phaseContext: PhaseContext = {
     systemPrompt: config.context.systemPrompt,

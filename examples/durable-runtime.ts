@@ -6,22 +6,23 @@ import { createModelStream } from "@mori-ai/models";
 
 const runtime = await AgentRuntime.init({
   store: new InMemoryStore(),
-  resolveModelStream: ({ snapshot }) => ({
+  resolveModelStream: ({ model }) => ({
     kind: "available",
-    model: snapshot.model,
+    model,
     stream: createModelStream(),
   }),
 });
 
 try {
   const agentId = await runtime.createAgent({
-    identity: "example:concise-assistant",
     model: { provider: "openai", id: "gpt-4.1-mini" },
-    name: "concise-assistant",
-    description: "Draft concise responses.",
-    prompt: "You are a concise assistant.",
-    tools: [],
-    skills: [],
+    definition: {
+      name: "concise-assistant",
+      description: "Draft concise responses.",
+      prompt: "You are a concise assistant.",
+      tools: [],
+      skills: [],
+    },
   });
 
   const run = await runtime.run(agentId, "Draft a release summary.", {

@@ -1,6 +1,6 @@
 import Type from "typebox";
 import type { Tool } from "../../runtime/contracts";
-import type { Phase } from "../../harness/phases/types";
+import type { PhaseDefinition } from "../../harness/phases/types";
 import { phaseInputSchema } from "../../harness/phases/input";
 import { buildStructuredSection } from "../context/resource-formatter";
 
@@ -11,7 +11,7 @@ export type RouteToolArgs = {
   instruction?: string;
 };
 
-function buildPhaseEntry(p: Pick<Phase, 'name' | 'description' | 'tools' | 'skills' | 'input' | 'isolated'>): Record<string, string> {
+function buildPhaseEntry(p: Pick<PhaseDefinition, 'name' | 'description' | 'tools' | 'bundledSkills' | 'input' | 'isolated'>): Record<string, string> {
   const entry: Record<string, string> = { name: p.name, description: p.description };
   if (p.tools && p.tools.length > 0) {
     entry.available_tools = p.tools.join(", ");
@@ -25,7 +25,7 @@ function buildPhaseEntry(p: Pick<Phase, 'name' | 'description' | 'tools' | 'skil
 }
 
 function buildRouteDescription(
-  availablePhases: Pick<Phase, 'name' | 'description' | 'tools' | 'skills' | 'input' | 'isolated'>[],
+  availablePhases: Pick<PhaseDefinition, 'name' | 'description' | 'tools' | 'bundledSkills' | 'input' | 'isolated'>[],
   hasStopPhase: boolean,
 ): string {
   const routablePhases = availablePhases.filter(({ name }) => name !== "stop");
@@ -72,7 +72,7 @@ function buildRouteDescription(
  * intercepting route tool calls in each phase's run function.
  */
 export function createRouteTool(
-  availablePhases: Pick<Phase, 'name' | 'description' | 'tools' | 'skills' | 'input' | 'isolated' | 'disableAutoInvocation' | 'promptGuidelines'>[],
+  availablePhases: Pick<PhaseDefinition, 'name' | 'description' | 'tools' | 'bundledSkills' | 'input' | 'isolated' | 'disableAutoInvocation' | 'promptGuidelines'>[],
   options: Readonly<{ hasStopPhase?: boolean }> = {},
 ): Tool {
   const hasStopPhase = options.hasStopPhase ?? availablePhases.some(({ name }) => name === "stop");
@@ -104,6 +104,7 @@ export function createRouteTool(
 
   return {
     name: PhaseRouteTool,
+    version: "1",
     description: buildRouteDescription(availablePhases, hasStopPhase),
     promptSnippet: hasStopPhase
       ? "Route is optional: omit it to remain in the current phase and wait for user input; use it for immediate phase execution, or use stop to complete the task and obtain a final user-facing conclusion when needed."

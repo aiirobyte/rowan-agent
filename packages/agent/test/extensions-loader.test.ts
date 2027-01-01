@@ -37,9 +37,9 @@ test("ExtensionRunner loads extensions and registers phases", async () => {
   await runner.loadExtensions([ext]);
   runner.bind();
 
-  const phases = runner.getPhases();
+  const phases = runner.getRegisteredPhases();
   expect(phases.length).toBeGreaterThan(0);
-  expect(phases.some(p => p.name === "test-phase")).toBe(true);
+  expect(phases.some((p) => p.definition.name === "test-phase")).toBe(true);
 });
 
 test("ExtensionAPI utils provide helper functions", async () => {
@@ -141,6 +141,7 @@ test("before_tool_call hook can block tool execution", async () => {
   const tool = {
     name: "blocked",
     description: "Test tool",
+    version: "1",
     parameters: Type.Object({}),
     execute: async () => ({ ok: true as const, content: "ok" }),
   };
@@ -160,6 +161,7 @@ test("ExtensionAPI tools.register registers LLM-callable tools", async () => {
       ctx.tools.register({
         name: "search_docs",
         description: "Search documentation",
+        version: "1",
         parameters: { type: "object", properties: { query: { type: "string" } } },
         execute: async () => {
           return { content: [{ type: "text", text: "result" }] };
@@ -304,6 +306,7 @@ test("ExtensionAPI tool namespace registers and unregisters LLM-callable tools",
       api.tools.register({
         name: "test_dynamic_tool",
         description: "Dynamic test tool",
+        version: "1",
         parameters: Type.Object({ text: Type.String() }) as unknown as Record<string, unknown>,
         execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
       });
@@ -336,11 +339,11 @@ test("ExtensionAPI phase namespace registers and unregisters programmatic Phase 
   };
 
   await runner.loadExtensions([ext]);
-  expect(runner.getPhase("custom-programmatic-phase")).toBeDefined();
-  expect(runner.getPhase("custom-programmatic-phase")?.name).toBe("custom-programmatic-phase");
+  expect(runner.getRegisteredPhases().find((p) => p.definition.name === "custom-programmatic-phase")).toBeDefined();
+  expect(runner.getRegisteredPhases().find((p) => p.definition.name === "custom-programmatic-phase")?.definition.name).toBe("custom-programmatic-phase");
 
   capturedApi!.phases.unregister("custom-programmatic-phase");
-  expect(runner.getPhase("custom-programmatic-phase")).toBeUndefined();
+  expect(runner.getRegisteredPhases().find((p) => p.definition.name === "custom-programmatic-phase")).toBeUndefined();
 });
 
 test("ExtensionAPI skills namespace registers and unregisters Skill objects and replaces existing names", async () => {

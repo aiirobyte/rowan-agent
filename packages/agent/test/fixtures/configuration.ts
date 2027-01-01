@@ -1,34 +1,113 @@
-import type { StreamFn } from "@mori-ai/models";
+import type { ModelRef, StreamFn } from "@mori-ai/models";
 import type { AgentDefinition } from "../../src/harness/definitions";
-import type { Phase } from "../../src/harness/phases/types";
-import type { ResourceView } from "../../src/runtime/resource-registry";
-import type { AgentConfiguration } from "../../src/runtime/configuration-snapshot";
-import type { AgentRuntime, ResourceLoadInput } from "../../src/runtime/index";
+import type { PhaseDefinition, PhaseRunHandler } from "../../src/harness/phases/types";
+import type { ExtensionFactory } from "../../src/extensions/api";
+import type { PhaseRegistrationValue, ResourceView } from "../../src/runtime/resource-registry";
+import type {
+  AgentConfig,
+  AgentRuntime,
+  AgentRuntimeOptions,
+  ModelStreamResolver,
+  ResourceGrantEntry,
+  ResourceLoadInput,
+} from "../../src/runtime/index";
+import { AgentRuntime as AgentRuntimeClass } from "../../src/runtime/index";
+
+/** Test-only Phase literal: a pure declaration plus optional executable fields. */
+export type TestPhase = PhaseDefinition & {
+  run?: PhaseRunHandler;
+  extensionFactory?: ExtensionFactory;
+};
+
+/** Convert a TestPhase into the explicit registration the Runtime accepts. */
+export function toPhaseRegistration(phase: TestPhase): PhaseRegistrationValue {
+  const { run, extensionFactory, ...definition } = phase;
+  if (run !== undefined) {
+    return {
+      definition: definition as PhaseDefinition,
+      behavior: { kind: "handler", id: definition.name, version: "1", run },
+    };
+  }
+  if (extensionFactory !== undefined) {
+    return {
+      definition: definition as PhaseDefinition,
+      behavior: { kind: "factory", id: definition.name, version: "1", factory: extensionFactory },
+    };
+  }
+  return definition as PhaseDefinition;
+}
 
 /** A view that reads no source. */
 export const EMPTY_VIEW: ResourceView = { agents: [], tools: [], skills: [], phases: [] };
 
 /** The source a test's own resources are registered under. */
 export const TEST_SOURCE = "test.source";
+export const DEFAULT_TEST_MODEL: ModelRef = { provider: "test", id: "model" };
 
 type ResourceValues<Kind extends ResourceLoadInput["kind"]> =
   NonNullable<Extract<ResourceLoadInput, { kind: Kind }>["values"]>[number];
 type SeededResources = Readonly<{
   agents?: readonly AgentDefinition[];
   skills?: readonly ResourceValues<"skill">[];
-  phases?: readonly Phase[];
+  phases?: readonly TestPhase[];
   tools?: readonly ResourceValues<"tool">[];
 }>;
 
-/**
- * Register a test's resources on the Runtime — the way a Host registers them —
- * and return the view that reads exactly those sources.
- *
- * @example
- * const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
- * const view = await seedResources(runtime, { agents: [definition], phases: [phase] });
- * await runtime.createAgent(configuration({ stream, view, definition: definition.name }));
- */
+const runtimeStreams = new WeakMap<AgentRuntime, { fallback?: StreamFn; byAgent: Map<string, StreamFn> }>();
+
+export function streamResolver(stream: StreamFn): ModelStreamResolver {
+  return ({ model }) => ({ kind: "available", model, stream });
+}
+
+export function defaultTestGrants(): readonly ResourceGrantEntry[] {
+  return [TEST_SOURCE, []];
+}
+
+/** Initialize a real AgentRuntime wired with test grants and a dynamic per-agent stream resolver. */
+export async function initTestRuntime(
+  options: Omit<AgentRuntimeOptions, "resources" | "defaultModel"> & {
+    defaultModel?: ModelRef;
+    resources?: AgentRuntimeOptions["resources"];
+    stream?: StreamFn;
+    contextWindow?: number;
+  },
+): Promise<AgentRuntime> {
+  const slot: { fallback?: StreamFn; byAgent: Map<string, StreamFn> } = {
+    ...(options.stream === undefined ? {} : { fallback: options.stream }),
+    byAgent: new Map(),
+  };
+  const userResolver = options.resolveModelStream;
+  const runtime = await AgentRuntimeClass.init({
+    ...options,
+    defaultModel: options.defaultModel ?? DEFAULT_TEST_MODEL,
+    resources: options.resources ?? (() => defaultTestGrants()),
+    resolveModelStream: async (input) => {
+      if (userResolver) {
+        const res = await userResolver(input);
+        if (res !== undefined) return res;
+      }
+      const stream = slot.byAgent.get(String(input.agentId)) ?? slot.fallback;
+      if (!stream) return undefined;
+      return {
+        kind: "available",
+        model: input.model,
+        stream,
+        ...(options.contextWindow === undefined ? {} : { contextWindow: options.contextWindow }),
+      };
+    },
+  });
+  runtimeStreams.set(runtime, slot);
+  return runtime;
+}
+
+export function registerTestStream(runtime: AgentRuntime, stream: StreamFn, agentId?: string): void {
+  const slot = runtimeStreams.get(runtime);
+  if (!slot) return;
+  if (agentId) slot.byAgent.set(agentId, stream);
+  else slot.fallback = stream;
+}
+
+/** Register a test's resources on the Runtime under TEST_SOURCE. */
 export async function seedResources(
   runtime: AgentRuntime,
   input: SeededResources = {},
@@ -43,48 +122,43 @@ export async function seedResources(
     seeded.push("skills");
   }
   if (input.phases?.length) {
-    await runtime.load({ kind: "phase", sourceId: TEST_SOURCE, values: input.phases });
+    await runtime.load({ kind: "phase", sourceId: TEST_SOURCE, values: input.phases.map(toPhaseRegistration) });
     seeded.push("phases");
   }
   if (input.tools?.length) {
     await runtime.load({ kind: "tool", sourceId: TEST_SOURCE, values: input.tools });
     seeded.push("tools");
   }
-  // Include "rowan.extensions" in tools/skills/phases so test extension contributions are visible.
-  // Unregistered extension sources are treated as empty per R3.
   const ids = (kind: keyof SeededResources): readonly string[] =>
     seeded.includes(kind) ? [TEST_SOURCE, "rowan.extensions"] : ["rowan.extensions"];
   return { agents: seeded.includes("agents") ? [TEST_SOURCE] : [], tools: ids("tools"), skills: ids("skills"), phases: ids("phases") };
 }
 
 type ConfigurationInput = Readonly<{
-  identity: string;
-  /** The Definition name the view resolves; its source must be in the view. */
-  definition: string;
-  view: ResourceView;
-  model: NonNullable<AgentConfiguration["model"]>;
-  stream?: StreamFn;
-  cwd?: string;
+  definition: AgentConfig["definition"];
+  model?: AgentConfig["model"];
+  generation?: AgentConfig["generation"];
   maxAttempts?: number;
-  contexts?: AgentConfiguration["contexts"];
-  additionalContexts?: AgentConfiguration["additionalContexts"];
+  contexts?: AgentConfig["contexts"];
+  turnContexts?: AgentConfig["turnContexts"];
+  overrides?: AgentConfig["overrides"];
+  // Optional ignored legacy test call props kept only to ease call-site migration during S3
+  identity?: string;
+  view?: ResourceView;
+  stream?: StreamFn;
 }>;
 
-export type TestAgentConfiguration = Extract<AgentConfiguration, { definition: unknown }> & Readonly<{
-  identity: string;
-  definition: string;
-  resourceView: ResourceView;
-}>;
-
-/** Build the configuration request shape the public Runtime seam takes. */
-export function configuration(input: ConfigurationInput): TestAgentConfiguration {
-  const { identity, definition, view, ...rest } = input;
+/** Build one valid 7-field AgentConfig for tests. */
+export function configuration(input: ConfigurationInput): AgentConfig {
   return {
-    identity,
-    definition,
-    resourceView: view,
-    ...rest,
-  } as TestAgentConfiguration;
+    definition: input.definition,
+    ...(input.model === undefined ? {} : { model: input.model }),
+    ...(input.generation === undefined ? {} : { generation: input.generation }),
+    ...(input.maxAttempts === undefined ? {} : { maxAttempts: input.maxAttempts }),
+    ...(input.contexts === undefined ? {} : { contexts: input.contexts }),
+    ...(input.turnContexts === undefined ? {} : { turnContexts: input.turnContexts }),
+    ...(input.overrides === undefined ? {} : { overrides: input.overrides }),
+  };
 }
 
 /** The Definition a test Agent runs as, unless it says otherwise. */
@@ -101,37 +175,36 @@ export function testDefinition(overrides: Partial<AgentDefinition> = {}): AgentD
 export async function createAgentWith(
   runtime: AgentRuntime,
   input: Readonly<{
-    identity: string;
-    stream: StreamFn;
+    identity?: string;
+    stream?: StreamFn;
     definition?: Partial<AgentDefinition>;
     skills?: readonly ResourceValues<"skill">[];
-    phases?: readonly Phase[];
+    phases?: readonly TestPhase[];
     tools?: readonly ResourceValues<"tool">[];
     maxAttempts?: number;
-    contexts?: AgentConfiguration["contexts"];
-    additionalContexts?: AgentConfiguration["additionalContexts"];
-    model?: NonNullable<AgentConfiguration["model"]>;
+    contexts?: AgentConfig["contexts"];
+    turnContexts?: AgentConfig["turnContexts"];
+    model?: AgentConfig["model"];
     options?: NonNullable<Parameters<AgentRuntime["createAgent"]>[1]>;
   }>,
 ): ReturnType<AgentRuntime["createAgent"]> {
   const definition = testDefinition(input.definition);
-  const view = await seedResources(runtime, {
+  await seedResources(runtime, {
     agents: [definition],
     ...(input.skills ? { skills: input.skills } : {}),
     ...(input.phases ? { phases: input.phases } : {}),
     ...(input.tools ? { tools: input.tools } : {}),
   });
-  return runtime.createAgent(configuration({
-    identity: input.identity,
+  if (input.stream) registerTestStream(runtime, input.stream);
+  const agentId = await runtime.createAgent(configuration({
     definition: definition.name,
-    view,
-    model: { provider: "test", id: "model" },
-    stream: input.stream,
+    model: input.model ?? DEFAULT_TEST_MODEL,
     ...(input.maxAttempts === undefined ? {} : { maxAttempts: input.maxAttempts }),
     ...(input.contexts === undefined ? {} : { contexts: input.contexts }),
-    ...(input.additionalContexts === undefined ? {} : { additionalContexts: input.additionalContexts }),
-    ...(input.model === undefined ? {} : { model: input.model }),
+    ...(input.turnContexts === undefined ? {} : { turnContexts: input.turnContexts }),
   }), input.options ?? {});
+  if (input.stream) registerTestStream(runtime, input.stream, String(agentId));
+  return agentId;
 }
 
 /**
@@ -141,17 +214,16 @@ export async function createAgentWith(
 export function createPhaseAgent(
   runtime: AgentRuntime,
   input: Readonly<{
-    identity: string;
-    stream: StreamFn;
-    phases: Readonly<{ phases: Map<string, Phase>; entryPhaseId: string | null }>;
+    identity?: string;
+    stream?: StreamFn;
+    phases: Readonly<{ phases: Map<string, TestPhase>; entryPhaseId: string | null }>;
     maxAttempts?: number;
     options?: Readonly<{ idempotencyKey?: string }>;
   }>,
 ): ReturnType<AgentRuntime["createAgent"]> {
   const values = [...input.phases.phases.values()];
   return createAgentWith(runtime, {
-    identity: input.identity,
-    stream: input.stream,
+    ...(input.stream === undefined ? {} : { stream: input.stream }),
     phases: values,
     definition: { phases: { entry: input.phases.entryPhaseId, select: values.map(({ name }) => name) } },
     ...(input.maxAttempts === undefined ? {} : { maxAttempts: input.maxAttempts }),

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { scopeKey } from "../../src/extensions/host";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,19 +9,19 @@ import {
   InMemoryExtensionHost,
   InMemoryStore,
   loadPhase,
+  requireSingleResource,
   type ExtensionHost,
   type LoadedExtension,
 } from "@mori-ai/rowan-agent/runtime";
 import type {
   ExtensionAPI,
   ExtensionFactory,
-  Phase,
   RunEndEvent,
   RunStartEvent,
   ScopeRef,
 } from "@mori-ai/rowan-agent";
 import { createExtensionRunner } from "../../src/extensions";
-import { createAgentWith } from "../fixtures/configuration";
+import { createAgentWith, initTestRuntime, type TestPhase as Phase } from "../fixtures/configuration";
 import { stopResponse } from "./route-test-utils";
 
 function simpleAgent(
@@ -62,16 +63,18 @@ function createToolStream(toolName: string, toolArgs: Record<string, unknown> = 
 }
 
 test("config get scoped to own id and changed fires on scope change", async () => {
+  const team = { kind: "team", id: "team-1" };
+  const project = { kind: "project", id: "proj-1" };
   const host = new InMemoryExtensionHost({
     configs: {
-      global: {
+      [scopeKey([])]: {
         "alpha-ext": { setting: "alpha-global", common: 1 },
         "beta-ext": { setting: "beta-global" },
       },
-      "team:team-1": {
+      [scopeKey([team])]: {
         "alpha-ext": { teamSetting: "alpha-team", common: 2 },
       },
-      "team:team-1/project:proj-1": {
+      [scopeKey([team, project])]: {
         "alpha-ext": { projectSetting: "alpha-proj", common: 3 },
       },
     },
@@ -117,7 +120,7 @@ test("config get scoped to own id and changed fires on scope change", async () =
     },
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     host,
     store: new InMemoryStore(),
     concurrency: 1,
@@ -196,7 +199,7 @@ test("run state is isolated per extension and dropped after run end", async () =
     },
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => {
@@ -256,7 +259,7 @@ test("agent state persists through the host and is private per extension", async
   };
 
   const host = new InMemoryExtensionHost();
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     host,
     store: new InMemoryStore(),
     concurrency: 1,
@@ -306,7 +309,7 @@ test("api.state.global() values are read back through a new extension instance o
   const host = new InMemoryExtensionHost();
 
   // Instance 1: boot runtime with ext1 and ext2, writing their global state
-  const runtime1 = await AgentRuntime.init({
+  const runtime1 = await initTestRuntime({
     host,
     store: new InMemoryStore(),
     concurrency: 1,
@@ -337,7 +340,7 @@ test("api.state.global() values are read back through a new extension instance o
     await api.state.global().delete("registry");
   };
 
-  const runtime2 = await AgentRuntime.init({
+  const runtime2 = await initTestRuntime({
     host,
     store: new InMemoryStore(),
     concurrency: 1,
@@ -378,7 +381,7 @@ test("run_start and run_end fire with specified payloads", async () => {
     },
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => {
@@ -423,7 +426,7 @@ test("run_end fires on cancelled run", async () => {
     },
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => {
@@ -432,8 +435,20 @@ test("run_end fires on cancelled run", async () => {
   });
 
   try {
-    const agentId = await simpleAgent(runtime, createSimpleStream());
+    let streamStarted!: () => void;
+    const started = new Promise<void>((resolve) => { streamStarted = resolve; });
+    const blockingStream: StreamFn = async function* (_request, rawCtx) {
+      streamStarted();
+      const signal = (rawCtx as { signal?: AbortSignal })?.signal;
+      await new Promise<void>((resolve) => {
+        if (signal?.aborted) resolve();
+        else signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+      yield { type: "done", response: stopResponse("cancelled") };
+    };
+    const agentId = await simpleAgent(runtime, blockingStream);
     const run = await runtime.run(agentId, "test prompt", { idempotencyKey: "run-cancel-1" });
+    await started;
     await run.cancel("test cancellation");
 
     expect(endPayload).toBeDefined();
@@ -459,6 +474,7 @@ test("tool-call events carry scope and turn", async () => {
       api.tools.register({
         name: "inspect_tool",
         description: "Inspect context tool",
+        version: "1",
         parameters: { type: "object", properties: { input: { type: "string" } } },
         execute: async () => ({ content: [{ type: "text", text: "inspected" }] }),
       });
@@ -474,7 +490,7 @@ test("tool-call events carry scope and turn", async () => {
     },
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => {
@@ -522,7 +538,7 @@ test("default in-memory host works when host is omitted", async () => {
     },
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => {
@@ -556,6 +572,7 @@ test("throwing extension in run_start and run_end does not stop the run", async 
       api.tools.register({
         name: "resilient_tool",
         description: "A tool that executes even if lifecycle hooks fail",
+        version: "1",
         parameters: { type: "object", properties: {} },
         execute: async () => {
           toolExecuted = true;
@@ -571,7 +588,7 @@ test("throwing extension in run_start and run_end does not stop the run", async 
     },
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => {
@@ -603,6 +620,7 @@ test("a before_tool_call handler that throws → the tool is not executed", asyn
       api.tools.register({
         name: "guarded_tool",
         description: "A tool that must not execute if gate throws",
+        version: "1",
         parameters: { type: "object", properties: {} },
         execute: async () => {
           toolExecuted = true;
@@ -615,7 +633,7 @@ test("a before_tool_call handler that throws → the tool is not executed", asyn
     },
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => {
@@ -647,6 +665,7 @@ test("a before_tool_call handler that throws blocks a multi-tool batch", async (
       api.tools.register({
         name: "guarded_tool",
         description: "A tool that must not execute if gate throws",
+        version: "1",
         parameters: { type: "object", properties: {} },
         execute: async () => {
           toolExecutions += 1;
@@ -687,7 +706,7 @@ test("a before_tool_call handler that throws blocks a multi-tool batch", async (
     yield { type: "done", response: stopResponse("done") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => {
@@ -793,8 +812,8 @@ export default function() {}
   const runner = createExtensionRunner({ host });
 
   try {
-    const phase = await loadPhase(phaseDir);
-    await runner.activatePhase(phase);
+    const phase = requireSingleResource(await loadPhase(phaseDir));
+    await runner.loadPhaseFactory({ name: phase.name, path: phase.filePath, factory: () => {} });
     expect(calls).toEqual([
       { extensionId: "file-phase", kind: "phase", path: phase.filePath },
     ]);
@@ -832,6 +851,7 @@ test("extendApi: programmatic Phase receives its registering Extension path", as
 
   try {
     await runner.loadExtensions([ext]);
+    await runner.loadPhaseFactory({ name: programmaticPhase.name, path: ext.path, factory: () => {} });
     expect(calls.filter(({ kind }) => kind === "phase")).toEqual([
       {
         extensionId: "programmatic-phase",

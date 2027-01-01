@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { StreamFn } from "@mori-ai/models";
-import type { Phase } from "../../src/harness/phases/types";
+import type { TestPhase as Phase } from "../fixtures/configuration";
 import Type from "typebox";
 import {
   AgentRuntime,
@@ -12,7 +12,7 @@ import type {
   Tool,
   ToolInvocationContext,
 } from "@mori-ai/rowan-agent";
-import { createAgentWith } from "../fixtures/configuration";
+import { createAgentWith, initTestRuntime } from "../fixtures/configuration";
 import { stopResponse } from "./route-test-utils";
 
 function observeAgent(
@@ -51,7 +51,7 @@ test("AgentRun.observe rejects an Event cursor beyond the Store waterline", asyn
     };
     yield { type: "done", response: stopResponse("done") };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await observeAgent(runtime, stream, {}, { idempotencyKey: "cursor-agent" });
     const run = await runtime.run(agentId, "hello", { idempotencyKey: "cursor-run" });
@@ -94,7 +94,7 @@ test("AgentRun.observe drains final Phase.Status before the terminal Run event",
   const stream: StreamFn = async function* () {
     yield { type: "done", response: stopResponse("unused") };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await observeAgent(runtime, stream, {
       phases: new Map([[phase.name, phase]]),
@@ -191,7 +191,7 @@ test("AgentRun.observe keeps the next Execution Attempt's deltas across input_re
       isolated: false,
     }],
   ]);
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await observeAgent(
       runtime,
@@ -297,6 +297,7 @@ test("Tool progress reporter retained after Tool terminal state is inert", async
   const tool = {
     name: "lookup",
     description: "Look up a value.",
+    version: "1",
     parameters: Type.Object({}),
     present(call: any) {
       if (call.status === "in_progress" && call.progress) {
@@ -314,7 +315,7 @@ test("Tool progress reporter retained after Tool terminal state is inert", async
       return { ok: true as const, content: { value: 42 } };
     },
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await observeAgent(runtime, stream, { tools: [tool] }, { idempotencyKey: "reporter-agent" });
     const run = await runtime.run(agentId, "use lookup", { idempotencyKey: "reporter-run" });
@@ -383,7 +384,7 @@ test("a slow AgentRun observer does not backpressure execution and terminal is l
     await completion;
     yield { type: "done", response: stopResponse(output) };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await observeAgent(runtime, stream, {}, { idempotencyKey: "slow-agent" });
     const run = await runtime.run(agentId, "hello", { idempotencyKey: "slow-run" });
@@ -436,7 +437,7 @@ test("AgentRun.observe does not read a Run snapshot per streamed delta", async (
     yield { type: "done", response: stopResponse(output) };
   };
   const counted = countingStore();
-  const runtime = await AgentRuntime.init({ store: counted.store, concurrency: 1 });
+  const runtime = await initTestRuntime({ store: counted.store, concurrency: 1 });
   try {
     const agentId = await observeAgent(runtime, stream, {}, { idempotencyKey: "streaming-observer-agent" });
     const run = await runtime.run(agentId, "hello", { idempotencyKey: "streaming-observer-run" });

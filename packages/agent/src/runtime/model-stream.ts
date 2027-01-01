@@ -1,6 +1,5 @@
 import { createModelStream } from "@mori-ai/models";
-import type { ModelConfig, ModelRef, StreamFn } from "@mori-ai/models";
-import type { ConfigurationSnapshot } from "./configuration-snapshot";
+import type { ModelRef, StreamFn } from "@mori-ai/models";
 
 let modelCatalogPromise: Promise<typeof import("@mori-ai/models/catalog")> | undefined;
 
@@ -14,32 +13,21 @@ function loadModelCatalog() {
   return modelCatalogPromise;
 }
 
-function isModelConfig(model: ModelConfig | ModelRef): model is ModelConfig {
-  return "protocol" in model && typeof model.protocol === "string";
-}
-
 export type ResolvedSnapshotStream = Readonly<{
   model: ModelRef;
   stream: StreamFn;
+  contextWindow?: number;
 }>;
 
-/** Resolve the exact model stream used by both durable and ephemeral Runs. */
-export async function resolveSnapshotStream(
-  snapshot: Pick<ConfigurationSnapshot, "model" | "stream">,
+/** Resolve one catalog model stream when no host ModelStreamResolver handles it. */
+export async function resolveCatalogModelStream(
+  model: ModelRef,
 ): Promise<ResolvedSnapshotStream> {
-  const model = snapshot.model;
-  if (snapshot.stream) {
-    return { model: model as ModelRef, stream: snapshot.stream };
-  }
   const catalog = (await loadModelCatalog()).MODELS;
-  if (isModelConfig(model)) {
-    return {
-      model: { provider: model.provider, id: model.id },
-      stream: createModelStream(model, { catalog }),
-    };
-  }
+  const entry = catalog[model.provider]?.[model.id];
   return {
     model: { provider: model.provider, id: model.id },
     stream: createModelStream(undefined, { catalog }),
+    ...(entry?.contextWindow === undefined ? {} : { contextWindow: entry.contextWindow }),
   };
 }

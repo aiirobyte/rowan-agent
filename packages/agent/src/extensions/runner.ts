@@ -36,12 +36,12 @@ import type {
   SkillRegistration,
   Tool,
 } from "./types";
-import { InMemoryExtensionHost, scopeToKey } from "./host";
+import { InMemoryExtensionHost } from "./host";
 import type { JsonObject, JsonValue } from "../runtime-events";
 import { assertJsonValue } from "../runtime/json";
 import type { ToolResult } from "@mori-ai/models";
 import type { AgentContext } from "../loop/types";
-import type { Phase, PhaseContext, PhaseOutput, PhaseRegistry } from "../harness/phases/types";
+import type { PhaseDefinition, PhaseContext, PhaseOutput } from "../harness/phases/types";
 import type { Skill } from "../protocol";
 import { HooksManager } from "./hooks";
 import type {
@@ -62,12 +62,17 @@ import { createExtensionRuntime, createSourceInfo } from "./types";
 import { createEventBus, type EventBus } from "./context";
 import { loadPhase } from "../harness/phases/loader";
 import { loadSkill } from "../harness/skills";
-import type { PhaseExecution } from "../loop/execution";
+import { requireSingleResource, type SourceDiagnostic } from "../harness/resource-validation";
 
-/** The Resource Source an Extension registration lands in: Global (`[]`) is `rowan.extensions`, any other Scope `rowan.extensions:<scopeToKey(scope)>`. */
+/** The Resource Source an Extension registration lands in: Global (`[]`) is `rowan.extensions`, any other Scope `rowan.extensions:<kind:id>/...`. */
 export function extensionSourceId(scope?: ScopeRef): string {
   if (!scope || scope.length === 0) return "rowan.extensions";
-  return `rowan.extensions:${scopeToKey(scope)}`;
+  return `rowan.extensions:${scope.map(({ kind, id }) => `${encodeScopeSegment(kind)}:${encodeScopeSegment(id)}`).join("/")}`;
+}
+
+function encodeScopeSegment(segment: string): string {
+  return encodeURIComponent(segment).replace(/[!'()*]/g, (character) =>
+    `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -233,11 +238,15 @@ export class ExtensionRunner {
   // Error listeners
   private readonly errorListeners = new Set<ExtensionErrorListener>();
 
+  // Resource diagnostics emitted while activating file-backed registrations
+  private pendingDiagnostics: { skipped: SourceDiagnostic[]; warnings: SourceDiagnostic[] } = {
+    skipped: [],
+    warnings: [],
+  };
+
   // Resource change listeners (for Registry live sync)
   private readonly resourceChangeListeners = new Set<(kind: "tool" | "phase" | "skill") => Promise<void> | void>();
   private runtimeAgents?: ExtensionAgentsRuntimeDelegate;
-  private readonly activeExtensionPhases = new Map<string, { extension: Extension; phase: Phase; scope?: ScopeRef; sourceId?: string; handler?: PhaseRunHandler }>();
-
   /** Current agent context — set by the agent before each phase */
   currentContext?: AgentContext;
 
@@ -363,6 +372,7 @@ export class ExtensionRunner {
       const extension: Extension = {
         id: extensionId,
         path: ext.path,
+        ...(ext.allowExecutablePhases ? { allowExecutablePhases: true } : {}),
         tools: new Map(),
         phases: new Set(),
         skills: new Set(),
@@ -391,71 +401,51 @@ export class ExtensionRunner {
     }
   }
 
-  async activatePhase(
-    phase: Phase,
-    scope?: ScopeRef,
-    sourceId?: string,
-    source: Readonly<{ path: string }> = { path: phase.filePath },
-  ): Promise<void> {
-    if (!phase.extensionFactory) return;
-    const phaseKey = `${scopeToKey(scope ?? [])}::${phase.name}`;
-    if (this.activeExtensionPhases.has(phaseKey)) return;
-
+  /**
+   * Activate an Extension phase factory inside this runner. Used by an
+   * isolated, binding-owned runner so hooks and cleanup are scoped to one lease.
+   */
+  async loadPhaseFactory(input: {
+    name: string;
+    path: string;
+    factory: import("./api").ExtensionFactory;
+  }): Promise<{ run?: PhaseRunHandler; dispose(): Promise<void> }> {
     const extension: Extension = {
-      id: phase.name,
-      path: source.path || phase.name,
+      id: input.name,
+      path: input.path || input.name,
       tools: new Map(),
       phases: new Set(),
       skills: new Set(),
       cleanup: [],
       runtime: createExtensionRuntime(),
-      hostApi: this.host.extendApi?.(phase.name, "phase", source),
+      hostApi: this.host.extendApi?.(input.name, "phase", { path: input.path || input.name }),
     };
     let executeHandler: PhaseRunHandler | undefined;
     const api = this.createExtensionAPI(extension, undefined, extension.hostApi?.namespaces, {
       isExtensionPhase: true,
-      onExecute: (handler) => { executeHandler = handler; },
+      onExecute: (handler) => {
+        if (executeHandler) {
+          throw new Error("api.phases.execute can only be called once per Phase activation.");
+        }
+        executeHandler = handler;
+      },
     });
-
     try {
-      const disposer = await phase.extensionFactory(api);
+      const disposer = await input.factory(api);
       if (typeof disposer === "function") extension.disposer = disposer;
       this.extensions.push(extension);
-      this.activeExtensionPhases.set(phaseKey, { extension, phase, scope, sourceId, handler: executeHandler });
     } catch (error) {
       await this.rollbackExtension(extension);
       throw error;
     }
-  }
-
-  getPhaseHandler(phaseName: string, scope?: ScopeRef): PhaseRunHandler | undefined {
-    const direct = this.activeExtensionPhases.get(`${scopeToKey(scope ?? [])}::${phaseName}`)?.handler;
-    if (direct) return direct;
-    if (scope && scope.length > 0) {
-      return this.activeExtensionPhases.get(`${scopeToKey([])}::${phaseName}`)?.handler;
-    }
-    return undefined;
-  }
-
-  async deactivatePhase(phaseName: string, scope?: ScopeRef): Promise<void> {
-    const phaseKey = `${scopeToKey(scope ?? [])}::${phaseName}`;
-    const active = this.activeExtensionPhases.get(phaseKey);
-    if (!active) return;
-    this.activeExtensionPhases.delete(phaseKey);
-    const index = this.extensions.indexOf(active.extension);
-    if (index !== -1) this.extensions.splice(index, 1);
-    await this.disposeExtension(active.extension, "Phase unloaded or reloaded.");
-  }
-
-  async deactivatePhasesForSource(sourceId: string): Promise<void> {
-    for (const [key, active] of [...this.activeExtensionPhases]) {
-      const activeSource = active.sourceId ?? extensionSourceId(active.scope);
-      if (activeSource !== sourceId) continue;
-      this.activeExtensionPhases.delete(key);
-      const index = this.extensions.indexOf(active.extension);
-      if (index !== -1) this.extensions.splice(index, 1);
-      await this.disposeExtension(active.extension, "Phase source unloaded.");
-    }
+    return {
+      ...(executeHandler ? { run: executeHandler } : {}),
+      dispose: async () => {
+        const index = this.extensions.indexOf(extension);
+        if (index !== -1) this.extensions.splice(index, 1);
+        await this.disposeExtension(extension, "Phase binding released.");
+      },
+    };
   }
 
   /** Dispose all active Extensions in reverse activation order. */
@@ -471,7 +461,6 @@ export class ExtensionRunner {
       await this.disposeExtension(extension, "This Extension Runtime has been closed.");
     }
     this.extensions.length = 0;
-    this.activeExtensionPhases.clear();
     this.resourceChangeListeners.clear();
     this.providersChangedListeners.clear();
     this.phases.clear();
@@ -579,45 +568,8 @@ export class ExtensionRunner {
   // Phase management
   // ---------------------------------------------------------------------------
 
-  getPhase(name: string): Phase | undefined {
-    for (const reg of this.collectRegisteredPhases().values()) {
-      if (reg.definition.name === name) return this.adaptToPhase(reg);
-    }
-    return undefined;
-  }
-
-  getPhases(): Phase[] {
-    return [...this.collectRegisteredPhases().values()].map(
-      (p) => this.adaptToPhase(p),
-    );
-  }
-
   getRegisteredPhases(): readonly RegisteredPhase[] {
     return [...this.collectRegisteredPhases().values()];
-  }
-
-  createPhaseRegistry(
-    input: { entryPhaseId?: string | null } = {},
-  ): PhaseRegistry {
-    const registered = this.collectRegisteredPhases();
-    const phases = new Map<string, Phase>();
-    for (const reg of registered.values()) {
-      phases.set(reg.definition.name, this.adaptToPhase(reg));
-    }
-    // Default to null (start from "none") unless explicitly provided
-    const entryPhaseId = input.entryPhaseId ?? null;
-    return { phases, entryPhaseId };
-  }
-
-  /** Adapt an extension RegisteredPhase to the core Phase type. */
-  adaptToPhase(reg: RegisteredPhase): Phase {
-    const def = reg.definition;
-    return {
-      ...def,
-      ...(def.tools ? { tools: [...def.tools] } : {}),
-      skills: def.skills ? [...def.skills] : [],
-      ...(def.input ? { input: { ...def.input } } : {}),
-    };
   }
 
   // ---------------------------------------------------------------------------
@@ -832,6 +784,9 @@ export class ExtensionRunner {
     phaseOpts?: { isExtensionPhase?: boolean; onExecute?: (handler: PhaseRunHandler) => void },
   ): ExtensionAPI {
     const runner = this;
+    const assertGlobalRegistration = () => {
+      if (phaseOpts?.isExtensionPhase) throw new Error("An Extension Phase cannot register or unregister global resources.");
+    };
     const extContext: ExtensionContext = {
       get cwd() { return runner.cwd; },
       get signal() { return runner.abortController.signal; },
@@ -841,18 +796,38 @@ export class ExtensionRunner {
     };
 
     return createExtensionAPI(this.hooks, {
-      registerPhase: (registration, scope) =>
-        this.registerPhase(extension, registration, scope),
-      unregisterPhase: (phaseName, scope) =>
-        this.unregisterPhase(extension, phaseName, scope),
-      registerSkill: (registration, scope) =>
-        this.registerSkill(extension, registration, scope),
-      unregisterSkill: (skillName, scope) =>
-        this.unregisterSkill(extension, skillName, scope),
-      registerProvider: (config) => this.registerProvider(config),
-      unregisterProvider: (name) => this.unregisterProvider(name),
-      registerTool: (tool, scope) => this.registerTool(extension, tool, scope),
-      unregisterTool: (toolName, scope) => this.unregisterTool(extension, toolName, scope),
+      registerPhase: (registration, scope) => {
+        assertGlobalRegistration();
+        return this.registerPhase(extension, registration, scope);
+      },
+      unregisterPhase: (phaseName, scope) => {
+        assertGlobalRegistration();
+        return this.unregisterPhase(extension, phaseName, scope);
+      },
+      registerSkill: (registration, scope) => {
+        assertGlobalRegistration();
+        return this.registerSkill(extension, registration, scope);
+      },
+      unregisterSkill: (skillName, scope) => {
+        assertGlobalRegistration();
+        return this.unregisterSkill(extension, skillName, scope);
+      },
+      registerProvider: (config) => {
+        assertGlobalRegistration();
+        return this.registerProvider(config);
+      },
+      unregisterProvider: (name) => {
+        assertGlobalRegistration();
+        return this.unregisterProvider(name);
+      },
+      registerTool: (tool, scope) => {
+        assertGlobalRegistration();
+        return this.registerTool(extension, tool, scope);
+      },
+      unregisterTool: (toolName, scope) => {
+        assertGlobalRegistration();
+        return this.unregisterTool(extension, toolName, scope);
+      },
       context: extContext,
       namespaces,
       runtimeAgents: this.runtimeAgents,
@@ -949,8 +924,19 @@ export class ExtensionRunner {
       }
       return this.loadRegisteredPhase(extension, registration, scope);
     }
+    if (
+      typeof registration === "object" && registration !== null
+      && "definition" in registration && "behavior" in registration
+    ) {
+      return this.registerPhaseDefinition(
+        extension,
+        registration.definition,
+        scope,
+        registration.behavior,
+      );
+    }
     if (typeof registration === "object" && registration !== null && "name" in registration) {
-      const phase = registration as Phase;
+      const phase = registration as PhaseDefinition;
       return this.registerPhaseDefinition(extension, phase, scope);
     }
     throw new Error(`Phase registration requires a directory path or Phase object.`);
@@ -958,14 +944,11 @@ export class ExtensionRunner {
 
   private async registerPhaseDefinition(
     extension: Extension,
-    phase: import("../harness/phases/types").Phase,
+    phase: PhaseDefinition,
     scope?: ScopeRef,
+    behavior?: import("./types").PhaseBehaviorRegistration,
+    directoryRegistration = false,
   ): Promise<void> {
-    if (phase.extensionFactory) {
-      await this.activatePhase(phase, scope, undefined, {
-        path: phase.filePath || extension.path,
-      });
-    }
     const sourceId = extensionSourceId(scope);
     const name = phase.name;
     const regKey = `${sourceId}::${name}`;
@@ -975,9 +958,12 @@ export class ExtensionRunner {
 
     const registered: RegisteredPhase = {
       definition: phase,
+      ...(behavior === undefined ? {} : { behavior }),
       source: { extensionPath: extension.path },
       sourceId,
       scope,
+      ...(extension.allowExecutablePhases ? { allowExecutablePhases: true } : {}),
+      ...(directoryRegistration ? { directoryRegistration: true } : {}),
     };
 
     this.phases.set(regKey, registered);
@@ -994,15 +980,20 @@ export class ExtensionRunner {
       this.phases.delete(regKey);
       extension.phases.delete(regKey);
       this._phaseCache = null;
-      await this.deactivatePhase(phaseName, scope);
       await this.notifyResourceChange("phase");
     }
   }
 
   private async loadRegisteredPhase(extension: Extension, registration: string, scope?: ScopeRef): Promise<void> {
     const extensionBase = extension.path.startsWith("<") ? this.cwd : dirname(extension.path);
-    const phase = await loadPhase(resolve(extensionBase, registration));
-    await this.registerPhaseDefinition(extension, phase, scope);
+    const sourceId = extensionSourceId(scope);
+    const result = await loadPhase(resolve(extensionBase, registration), {
+      sourceId,
+      allowExecutablePhases: extension.allowExecutablePhases,
+    });
+    this.recordActivationDiagnostics(result.skipped, result.warnings);
+    const phase = requireSingleResource(result);
+    await this.registerPhaseDefinition(extension, phase, scope, undefined, true);
   }
 
   private async registerSkill(
@@ -1061,8 +1052,36 @@ export class ExtensionRunner {
 
   private async loadRegisteredSkill(extension: Extension, registration: string, scope?: ScopeRef): Promise<void> {
     const extensionBase = extension.path.startsWith("<") ? this.cwd : dirname(extension.path);
-    const skill = await loadSkill(resolve(extensionBase, registration));
+    const sourceId = extensionSourceId(scope);
+    const result = await loadSkill(resolve(extensionBase, registration), { sourceId });
+    this.recordActivationDiagnostics(result.skipped, result.warnings);
+    const skill = requireSingleResource(result);
     await this.registerSkillDefinition(extension, skill, scope);
+  }
+
+  private recordActivationDiagnostics(
+    skipped: readonly import("../harness/resource-validation").ResourceDiagnostic[],
+    warnings: readonly import("../harness/resource-validation").ResourceDiagnostic[],
+  ): void {
+    for (const diagnostic of skipped) {
+      this.pendingDiagnostics.skipped.push({
+        ...diagnostic,
+        sourceId: diagnostic.sourceId ?? "rowan.extensions",
+      });
+    }
+    for (const diagnostic of warnings) {
+      this.pendingDiagnostics.warnings.push({
+        ...diagnostic,
+        sourceId: diagnostic.sourceId ?? "rowan.extensions",
+      });
+    }
+  }
+
+  /** Drain resource diagnostics emitted since the last activation read. */
+  consumeActivationDiagnostics(): { skipped: SourceDiagnostic[]; warnings: SourceDiagnostic[] } {
+    const diagnostics = this.pendingDiagnostics;
+    this.pendingDiagnostics = { skipped: [], warnings: [] };
+    return diagnostics;
   }
 
   /** Called after a Provider registration change has been applied to the model registry. */

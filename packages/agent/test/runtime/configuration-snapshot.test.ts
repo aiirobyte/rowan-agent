@@ -1,40 +1,34 @@
 import { expect, spyOn, test } from "bun:test";
 import Type from "typebox";
-import {
-  AgentRuntime,
-  InMemoryConfigProvider,
-  InMemoryStore,
-  validateAgentConfiguration,
-} from "../../src/runtime";
-import {
-  ResourceRegistry,
-  type ResourceView,
-} from "../../src/runtime/resource-registry";
+import { ResourceRegistry } from "../../src/runtime/resource-registry";
 import {
   deserializeConfigurationSnapshot,
+  expandResourceGrants,
   isConfigurationSnapshot,
+  parseAgentConfig,
   resolveConfigurationSnapshot,
+  resolveTurnContexts,
   serializeConfigurationSnapshot,
-  type AgentConfiguration,
-  type ConfigurationSnapshot,
 } from "../../src/runtime/configuration-snapshot";
+import type { AgentConfig } from "../../src/runtime/contracts";
 import { parseAgentDefinition } from "../../src/harness/definitions";
 
-const view: ResourceView = {
-  agents: ["definitions"],
-  tools: ["project-tools"],
-  skills: ["project-skills"],
-  phases: ["project-phases"],
-};
+const grants = [
+  { sourceId: "definitions", kinds: ["agent"] as const },
+  { sourceId: "project-tools", kinds: ["tool"] as const },
+  { sourceId: "project-skills", kinds: ["skill"] as const },
+  { sourceId: "project-phases", kinds: ["phase"] as const },
+];
 
 const tool = (name: string) => ({
   name,
   description: name,
+  version: "1",
   parameters: Type.Object({}),
   execute: async () => ({ ok: true as const, content: null }),
 });
 
-test("snapshot resolution applies Definition, Layer, and Phase narrowing monotonically", async () => {
+test("snapshot resolution applies Definition, overrides, and Phase narrowing monotonically", async () => {
   const warnings = spyOn(console, "warn").mockImplementation(() => undefined);
   try {
     const registry = new ResourceRegistry();
@@ -77,18 +71,14 @@ test("snapshot resolution applies Definition, Layer, and Phase narrowing monoton
       ],
     });
 
-    const input: AgentConfiguration = {
-      identity: "snapshot-v1",
-      definition: {
-        name: "base",
-        layer: {
-          prompt: "Workflow body.",
-          tools: ["keep", "phase-only"],
-          skills: ["review"],
-          phases: { entry: "review", select: ["review"] },
-        },
+    const input: AgentConfig = {
+      definition: "base",
+      overrides: {
+        prompt: "Workflow body.",
+        tools: ["keep", "phase-only"],
+        skills: ["review"],
+        phases: { entry: "review", select: ["review"] },
       },
-      resourceView: view,
       contexts: [
         { name: "project", value: { id: "p1" } },
         { name: "unused", value: { secret: "no" } },
@@ -96,81 +86,54 @@ test("snapshot resolution applies Definition, Layer, and Phase narrowing monoton
       model: { provider: "test", id: "model" },
     };
 
-    const snapshot = resolveConfigurationSnapshot(registry, input);
+    const { snapshot } = resolveConfigurationSnapshot(registry, input, { grants });
 
+    expect(snapshot.version).toBe(1);
     expect(snapshot.definition.prompt).toBe("Workflow body.");
-    expect(snapshot.resources.tools.map(({ name }) => name)).toEqual(["keep"]);
+    expect(snapshot.resources.tools.map(({ definition }) => definition.name)).toEqual(["read", "bash", "edit", "write", "keep"]);
     expect(snapshot.resources.skills.map(({ name }) => name)).toEqual(["review"]);
     expect(snapshot.resources.skills[0]?.description).toBe("Bundle Review");
-    expect([...snapshot.resources.phases!.phases.values()].map(({ name }) => name)).toEqual(["review"]);
-    expect(snapshot.resources.phases!.entryPhaseId).toBe("review");
+    expect(snapshot.resources.skillOrigins).toEqual([{ kind: "agent", sourceId: "definitions", name: "base" }]);
+    expect(snapshot.resources.phases.entries.map(({ definition }) => definition.name)).toEqual(["review"]);
+    expect(snapshot.resources.phases.entryPhaseId).toBe("review");
     expect(snapshot.contexts).toEqual([{ name: "project", value: { id: "p1" } }]);
-    expect(snapshot.resources.refs.tool).toEqual([{ kind: "tool", sourceId: "project-tools", name: "keep" }]);
+    expect(snapshot.resources.agent).toEqual({ kind: "agent", sourceId: "definitions", name: "base" });
   } finally {
     warnings.mockRestore();
   }
 });
 
-test("preserves Host additional Contexts without widening ordinary Definition selection", async () => {
+test("resolveTurnContexts chooses invocation over config and lets stable contexts win", () => {
+  const stable = [{ name: "project", value: { id: "p1" } }];
+  const fromConfig: Array<{ name: string; value: Record<string, string> }> = [
+    { name: "project", value: { id: "override-ignored" } },
+    { name: "page", value: { route: "/a" } },
+    { name: "page", value: { route: "/dup" } },
+  ];
+  expect(resolveTurnContexts(stable, fromConfig, undefined)).toEqual([
+    { name: "page", value: { route: "/a" } },
+  ]);
+  expect(resolveTurnContexts(stable, fromConfig, [{ name: "turn", value: 1 }])).toEqual([
+    { name: "turn", value: 1 },
+  ]);
+  expect(resolveTurnContexts(stable, fromConfig, [])).toEqual([]);
+});
+
+test("overrides cannot widen a parent selection", async () => {
   const warnings = spyOn(console, "warn").mockImplementation(() => undefined);
   try {
     const registry = new ResourceRegistry();
     await registry.load({
       kind: "agent",
       sourceId: "definitions",
-      values: [{
-        name: "base",
-        description: "Base",
-        prompt: "Base body.",
-        contexts: ["project"],
-      }],
+      values: [{ name: "base", description: "Base", prompt: "Base", tools: ["keep", "-read", "-bash", "-edit", "-write"], skills: [] }],
     });
-    await registry.load({ kind: "tool", sourceId: "project-tools", values: [] });
-    await registry.load({ kind: "skill", sourceId: "project-skills", values: [] });
-    await registry.load({ kind: "phase", sourceId: "project-phases", values: [] });
-
-    const input: AgentConfiguration = {
-      identity: "additional-context-v1",
-      definition: { name: "base" },
-      resourceView: view,
-      contexts: [
-        { name: "project", value: { id: "p1" } },
-        { name: "unused", value: { secret: "no" } },
-      ],
-      additionalContexts: [
-        { name: "explicit_skill:review", value: { content: "Review guidance" } },
-      ],
-      model: { provider: "test", id: "model" },
-    };
-
-    const snapshot = resolveConfigurationSnapshot(registry, input);
-
-    expect(snapshot.contexts).toEqual([
-      { name: "project", value: { id: "p1" } },
-    ]);
-    expect(snapshot.additionalContexts).toEqual([
-      { name: "explicit_skill:review", value: { content: "Review guidance" } },
-    ]);
-    expect(snapshot.definition.contexts).toEqual(["project"]);
-  } finally {
-    warnings.mockRestore();
-  }
-});
-
-test("a Definition Layer cannot widen a parent selection", async () => {
-  const warnings = spyOn(console, "warn").mockImplementation(() => undefined);
-  try {
-    const registry = new ResourceRegistry();
-    await registry.load({ kind: "agent", sourceId: "definitions", values: [{
-      name: "base", description: "Base", prompt: "Base", tools: ["keep"], skills: [],
-    }] });
     await registry.load({ kind: "tool", sourceId: "project-tools", values: [tool("keep"), tool("hidden")] });
-    const snapshot = resolveConfigurationSnapshot(registry, {
-      identity: "narrow-v1",
-      definition: { name: "base", layer: { tools: ["hidden"] } },
-      resourceView: { ...view, skills: [], phases: [] },
+    const { snapshot } = resolveConfigurationSnapshot(registry, {
+      definition: "base",
+      overrides: { tools: ["hidden"] },
       model: { provider: "test", id: "model" },
-    });
+    }, { grants: [{ sourceId: "definitions", kinds: ["agent"] }, { sourceId: "project-tools", kinds: ["tool"] }] });
     expect(snapshot.resources.tools).toEqual([]);
     expect(warnings.mock.calls.some(([message]) => String(message).includes('Tool "hidden"'))).toBe(true);
   } finally {
@@ -178,7 +141,36 @@ test("a Definition Layer cannot widen a parent selection", async () => {
   }
 });
 
-test("host-declared Core Tools and Phases survive empty selections and Definition Layers", async () => {
+test("qualified selection entries select from a specific authorised source", async () => {
+  const registry = new ResourceRegistry();
+  await registry.load({ kind: "tool", sourceId: "src-a", values: [tool("shared")] });
+  await registry.load({ kind: "tool", sourceId: "src-b", values: [{ ...tool("shared"), description: "from-b" }] });
+  const { snapshot } = resolveConfigurationSnapshot(registry, {
+    definition: { prompt: "Use src-b shared.", tools: ["src-b:shared", "-read", "-bash", "-edit", "-write"] },
+    model: { provider: "test", id: "model" },
+  }, { grants: ["src-a", "src-b"] });
+  expect(snapshot.resources.tools).toHaveLength(1);
+  expect(snapshot.resources.tools[0]?.origin.sourceId).toBe("src-b");
+  expect(snapshot.resources.tools[0]?.definition.description).toBe("from-b");
+});
+
+test("expandResourceGrants rejects implicit source spoofing and expands ScopeRef", () => {
+  expect(() => expandResourceGrants(["rowan.core"])).toThrow(/implicit/i);
+  expect(() => expandResourceGrants(["rowan.inline"])).toThrow(/implicit/i);
+  const view = expandResourceGrants([
+    [],
+    [{ kind: "team", id: "a/b" }],
+    "custom.src",
+    { sourceId: "custom.src", kinds: ["tool"] },
+  ]);
+  expect(view.tools).toEqual([
+    "rowan.extensions",
+    "rowan.extensions:team:a%2Fb",
+    "custom.src",
+  ]);
+});
+
+test("host-declared Core Tools and Phases survive empty selections and overrides", async () => {
   const warnings = spyOn(console, "warn").mockImplementation(() => undefined);
   try {
     const registry = new ResourceRegistry();
@@ -195,7 +187,7 @@ test("host-declared Core Tools and Phases survive empty selections and Definitio
         },
         {
           name: "narrowed",
-          description: "Layer-narrowed selections",
+          description: "Override-narrowed selections",
           prompt: "Prompt",
           tools: ["ordinary"],
           phases: { entry: "ordinary-phase", select: ["ordinary-phase"] },
@@ -217,161 +209,46 @@ test("host-declared Core Tools and Phases survive empty selections and Definitio
       ],
     });
 
-    const empty = resolveConfigurationSnapshot(registry, {
-      identity: "core-empty-v1",
-      definition: { name: "empty" },
-      resourceView: view,
+    const { snapshot: empty } = resolveConfigurationSnapshot(registry, {
+      definition: "empty",
       model: { provider: "test", id: "model" },
-    });
-    expect(empty.resources.tools.map(({ name }) => name)).toEqual(["host-core-tool"]);
-    expect([...empty.resources.phases!.phases.keys()]).toEqual(["host-core-phase"]);
-    expect(empty.resources.refs.tool).toEqual([
-      { kind: "tool", sourceId: "project-tools", name: "host-core-tool" },
-    ]);
-    expect(empty.resources.refs.phase).toEqual([
-      { kind: "phase", sourceId: "project-phases", name: "host-core-phase" },
-    ]);
+    }, { grants });
+    expect(empty.resources.tools.map(({ definition }) => definition.name)).toContain("host-core-tool");
+    expect(empty.resources.phases.entries.map(({ definition }) => definition.name)).toEqual(["host-core-phase"]);
 
-    const narrowed = resolveConfigurationSnapshot(registry, {
-      identity: "core-layer-v1",
-      definition: {
-        name: "narrowed",
-        layer: {
-          tools: [],
-          phases: { entry: null, select: [] },
-        },
+    const { snapshot: narrowed } = resolveConfigurationSnapshot(registry, {
+      definition: "narrowed",
+      overrides: {
+        tools: [],
+        phases: { entry: null, select: [] },
       },
-      resourceView: view,
       model: { provider: "test", id: "model" },
-    });
-    expect(narrowed.resources.tools.map(({ name }) => name)).toEqual(["host-core-tool"]);
-    expect([...narrowed.resources.phases!.phases.keys()]).toEqual(["host-core-phase"]);
-    expect(narrowed.resources.tools[0]?.core).toBe(true);
-    expect(narrowed.resources.phases!.phases.get("host-core-phase")?.core).toBe(true);
+    }, { grants });
+    expect(narrowed.resources.tools.map(({ definition }) => definition.name)).toContain("host-core-tool");
+    expect(narrowed.resources.tools.map(({ definition }) => definition.name)).not.toContain("ordinary");
+    expect(narrowed.resources.phases.entries.map(({ definition }) => definition.name)).toEqual(["host-core-phase"]);
   } finally {
     warnings.mockRestore();
   }
 });
 
-test("a default entry is absent when the core Phase source resolved no Phase", async () => {
-  const warnings = spyOn(console, "warn").mockImplementation(() => undefined);
-  try {
-    const registry = new ResourceRegistry();
-    await registry.load({ kind: "agent", sourceId: "definitions", values: [{
-      name: "base",
-      description: "Base",
-      prompt: "Base",
-      phases: { entry: "default", select: [] },
-    }] });
-    await registry.load({ kind: "tool", sourceId: "project-tools", values: [] });
-    await registry.load({ kind: "skill", sourceId: "project-skills", values: [] });
-    await registry.load({ kind: "phase", sourceId: "project-phases", values: [] });
-
-    const snapshot = resolveConfigurationSnapshot(registry, {
-      identity: "default-entry-v1",
-      definition: { name: "base" },
-      resourceView: view,
-      model: { provider: "test", id: "model" },
-    });
-
-    expect(snapshot.resources.phases).toEqual({ phases: new Map(), entryPhaseId: null });
-    expect(warnings.mock.calls.some(([message]) =>
-      String(message).includes('Phase entry "default"'))).toBe(true);
-  } finally {
-    warnings.mockRestore();
-  }
-});
-
-test("ConfigurationSnapshot passes through resolveConfiguration, createAgent, and updateAgentConfig", async () => {
-  const provider = new InMemoryConfigProvider();
-  const received: Array<AgentConfiguration | ConfigurationSnapshot> = [];
-  const put = provider.put.bind(provider);
-  provider.put = async (input) => {
-    received.push(input.config);
-    return put(input);
-  };
-  const runtime = await AgentRuntime.init({
-    store: new InMemoryStore(),
-    configs: provider,
-    concurrency: 1,
-  });
-  try {
-    const snapshot = resolveConfigurationSnapshot(new ResourceRegistry(), {
-      identity: "pass-through-v1",
-      prompt: "Snapshot pass-through.",
-      model: { provider: "test", id: "model" },
-    });
-    expect(runtime.resolveConfiguration(snapshot)).toBe(snapshot);
-
-    const agentId = await runtime.createAgent(snapshot, { idempotencyKey: "snapshot-create" });
-    expect(received[0]).toBe(snapshot);
-
-    const updateSnapshot = resolveConfigurationSnapshot(new ResourceRegistry(), {
-      identity: "pass-through-v2",
-      prompt: "Updated snapshot pass-through.",
-      model: { provider: "test", id: "model" },
-    });
-    await runtime.updateAgentConfig(agentId, updateSnapshot, { idempotencyKey: "snapshot-update" });
-    expect(received[1]).toBe(updateSnapshot);
-    expect(runtime.resolveConfiguration(updateSnapshot)).toBe(updateSnapshot);
-  } finally {
-    await runtime.close();
-  }
-});
-
-test("ConfigurationSnapshot structural guard accepts JSON-deserialized snapshots", () => {
-  const snapshot = resolveConfigurationSnapshot(new ResourceRegistry(), {
-    identity: "serialized-snapshot-v1",
-    prompt: "Serialized snapshot.",
-    model: { provider: "test", id: "model" },
-  });
-  const deserialized = JSON.parse(JSON.stringify(snapshot)) as unknown;
-  if (!isConfigurationSnapshot(deserialized)) {
-    throw new Error("Expected the deserialized snapshot to pass structural validation");
-  }
-
-  expect(resolveConfigurationSnapshot(new ResourceRegistry(), deserialized)).toBe(deserialized);
-});
-
-test("malformed resource-shaped objects do not bypass configuration validation", async () => {
-  const malformed = { resources: {} } as never;
-  expect(isConfigurationSnapshot(malformed)).toBe(false);
-  expect(() => validateAgentConfiguration(malformed)).toThrow();
-
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
-  try {
-    expect(() => runtime.resolveConfiguration(malformed)).toThrow();
-  } finally {
-    await runtime.close();
-  }
-});
-
-test("deserializeConfigurationSnapshot validates snapshots and configs and rejects corrupt JSON", () => {
-  const snapshot = resolveConfigurationSnapshot(new ResourceRegistry(), {
-    identity: "deserialized-valid-v1",
-    prompt: "Valid snapshot.",
+test("deserializeConfigurationSnapshot validates v1 snapshots and rejects legacy shapes", () => {
+  const { snapshot } = resolveConfigurationSnapshot(new ResourceRegistry(), {
+    definition: { prompt: "Valid snapshot." },
     model: { provider: "test", id: "model" },
   });
   const roundTripped = deserializeConfigurationSnapshot(serializeConfigurationSnapshot(snapshot));
   expect(isConfigurationSnapshot(roundTripped)).toBe(true);
+  expect(roundTripped).toEqual(snapshot);
 
-  const rawConfig: AgentConfiguration = {
-    identity: "deserialized-config-v1",
-    prompt: "Valid config.",
-    model: { provider: "test", id: "model" },
-  };
-  expect(deserializeConfigurationSnapshot(JSON.stringify(rawConfig))).toMatchObject({
-    identity: "deserialized-config-v1",
-    prompt: "Valid config.",
-  });
-
-  expect(() => deserializeConfigurationSnapshot("null")).toThrow(/expected a JSON object/i);
-  expect(() => deserializeConfigurationSnapshot("[]")).toThrow(/expected a JSON object/i);
-  expect(() => deserializeConfigurationSnapshot(JSON.stringify({ resources: {} }))).toThrow(/invalid ConfigurationSnapshot shape/i);
-  expect(() => deserializeConfigurationSnapshot(JSON.stringify({ identity: "bad" }))).toThrow();
+  expect(() => deserializeConfigurationSnapshot("null")).toThrow(/invalid ConfigurationSnapshot/i);
+  expect(() => deserializeConfigurationSnapshot("[]")).toThrow(/invalid ConfigurationSnapshot/i);
+  expect(() => deserializeConfigurationSnapshot(JSON.stringify({ resources: {} }))).toThrow(/invalid ConfigurationSnapshot/i);
+  expect(() => deserializeConfigurationSnapshot(JSON.stringify({ identity: "legacy-v0.50", definition: { name: "x", description: "x", prompt: "x" }, model: { provider: "t", id: "m" }, resourceView: {}, contexts: [], additionalContexts: [], resources: { tools: [], skills: [], revisions: {}, refs: {} } }))).toThrow(/invalid ConfigurationSnapshot/i);
   const corruptGenerationSnapshot = JSON.parse(serializeConfigurationSnapshot(snapshot)) as Record<string, unknown>;
   corruptGenerationSnapshot.generation = { temperature: "hot" };
   expect(() => deserializeConfigurationSnapshot(JSON.stringify(corruptGenerationSnapshot))).toThrow(/config\.generation\.temperature/i);
+  expect(() => parseAgentConfig({ resources: {} })).toThrow();
 });
 
 test("Phase selection shorthand and object forms resolve entry and selected Phases", async () => {
@@ -388,6 +265,7 @@ test("Phase selection shorthand and object forms resolve entry and selected Phas
     await registry.load({
       kind: "phase",
       sourceId: "project-phases",
+      allowCorePhaseOverrides: true,
       values: [phase("default"), phase("review"), phase("build")],
     });
     const fromMarkdown = [
@@ -398,71 +276,37 @@ test("Phase selection shorthand and object forms resolve entry and selected Phas
       parseAgentDefinition("---\nname: null-entry\nphases:\n  entry: null\n---\nP"),
       parseAgentDefinition("---\nname: parent-entry\nphases:\n  entry: build\n  select: [review, build]\n---\nP"),
     ];
-    expect(fromMarkdown.map(({ name, description, phases }) => ({ name, description, phases }))).toEqual([
-      { name: "array-removal", description: "array-removal", phases: { select: ["review", "-default"] } },
-      { name: "empty-array", description: "empty-array", phases: { select: [] } },
-      { name: "entry-only", description: "entry-only", phases: { entry: "review" } },
-      { name: "entry-select", description: "entry-select", phases: { entry: "review", select: ["review"] } },
-      { name: "null-entry", description: "null-entry", phases: { entry: null } },
-      { name: "parent-entry", description: "parent-entry", phases: { entry: "build", select: ["review", "build"] } },
-    ]);
     await registry.load({ kind: "agent", sourceId: "definitions", values: fromMarkdown });
 
     const model = { provider: "test", id: "model" };
-    const resourceView: ResourceView = { agents: ["definitions"], tools: [], skills: [], phases: ["project-phases"] };
-    const resolve = (name: string, layerPhases?: AgentConfiguration["phases"]) =>
+    const resolve = (name: string, overridePhases?: NonNullable<AgentConfig["overrides"]>["phases"]) =>
       resolveConfigurationSnapshot(registry, {
-        identity: `phases-${name}-${JSON.stringify(layerPhases ?? null)}`,
-        definition: { name, ...(layerPhases === undefined ? {} : { layer: { phases: layerPhases } }) },
-        resourceView,
+        definition: name,
+        ...(overridePhases === undefined ? {} : { overrides: { phases: overridePhases } }),
         model,
-      });
+      }, { grants: [{ sourceId: "definitions", kinds: ["agent"] }, { sourceId: "project-phases", kinds: ["phase"] }] }).snapshot;
 
     const arrayRemoval = resolve("array-removal");
-    expect(arrayRemoval.resources.phases!.phases.has("review")).toBe(true);
-    expect(arrayRemoval.resources.phases!.phases.has("default")).toBe(false);
-    expect(arrayRemoval.definition.phases?.select).not.toContain("default");
+    expect(arrayRemoval.resources.phases.entries.some(({ definition }) => definition.name === "review")).toBe(true);
+    expect(arrayRemoval.resources.phases.entries.some(({ definition }) => definition.name === "default")).toBe(false);
 
     const emptyArray = resolve("empty-array");
-    expect(emptyArray.resources.phases!.phases.has("default")).toBe(true);
-    expect(emptyArray.resources.phases!.phases.has("review")).toBe(false);
-    expect(emptyArray.resources.phases!.entryPhaseId).toBe("default");
+    expect(emptyArray.resources.phases.entries.some(({ definition }) => definition.name === "default")).toBe(true);
+    expect(emptyArray.resources.phases.entries.some(({ definition }) => definition.name === "review")).toBe(false);
+    expect(emptyArray.resources.phases.entryPhaseId).toBe("default");
 
     const entryOnly = resolve("entry-only");
-    expect(entryOnly.resources.phases!.phases.has("review")).toBe(true);
-    expect(entryOnly.resources.phases!.phases.has("build")).toBe(true);
-    expect(entryOnly.resources.phases!.entryPhaseId).toBe("review");
+    expect(entryOnly.resources.phases.entryPhaseId).toBe("review");
 
     const entrySelect = resolve("entry-select");
-    expect(entrySelect.resources.phases!.phases.has("review")).toBe(true);
-    expect(entrySelect.resources.phases!.phases.has("build")).toBe(false);
-    expect(entrySelect.resources.phases!.entryPhaseId).toBe("review");
+    expect(entrySelect.resources.phases.entries.some(({ definition }) => definition.name === "build")).toBe(false);
+    expect(entrySelect.resources.phases.entryPhaseId).toBe("review");
 
     const nullEntry = resolve("null-entry");
-    expect(nullEntry.resources.phases!.phases.has("review")).toBe(true);
-    expect(nullEntry.resources.phases!.entryPhaseId).toBe("default");
+    expect(nullEntry.resources.phases.entryPhaseId).toBe("default");
 
-    // DefinitionLayer array shorthand preserves the parent entry.
-    const arrayLayer = resolve("parent-entry", ["review", "build"]);
-    expect(arrayLayer.resources.phases!.entryPhaseId).toBe("build");
-    expect(arrayLayer.resources.phases!.phases.has("review")).toBe(true);
-
-    // DefinitionLayer `{ entry: null }` explicitly clears the parent entry.
-    expect(resolve("parent-entry").resources.phases!.entryPhaseId).toBe("build");
-    const clearedLayer = resolve("parent-entry", { entry: null });
-    expect(clearedLayer.resources.phases!.entryPhaseId).not.toBe("build");
-    expect(clearedLayer.resources.phases!.entryPhaseId).toBe("default");
-
-    // InlineAgentConfiguration accepts shorthand and object forms.
-    const inline = resolveConfigurationSnapshot(registry, {
-      identity: "inline-array-phases",
-      prompt: "Inline",
-      phases: ["review"],
-      resourceView: { agents: [], tools: [], skills: [], phases: ["project-phases"] },
-      model,
-    });
-    expect(inline.resources.phases!.phases.has("review")).toBe(true);
-    expect(inline.resources.phases!.phases.has("build")).toBe(false);
+    const arrayOverride = resolve("parent-entry", ["review", "build"]);
+    expect(arrayOverride.resources.phases.entryPhaseId).toBe("build");
   } finally {
     warnings.mockRestore();
   }

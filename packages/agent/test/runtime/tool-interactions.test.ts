@@ -3,9 +3,9 @@ import { mkdtemp } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { StreamFn } from "@mori-ai/models";
-import { AgentRuntime, InMemoryConfigProvider, InMemoryStore, SqliteStore } from "../../src/runtime/index";
+import { InMemoryStore, SqliteStore } from "../../src/runtime/index";
 import { loadExtensionFromFactory } from "../../src/extensions/loader";
-import { createAgentWith } from "../fixtures/configuration";
+import { createAgentWith, initTestRuntime } from "../fixtures/configuration";
 
 import { stopResponse } from "./route-test-utils";
 
@@ -17,6 +17,7 @@ test("context fields are present on before_tool_call and after_tool_call hooks",
     api.tools.register({
       name: "test_tool",
       description: "A test tool",
+      version: "1",
       parameters: { type: "object", properties: { input: { type: "string" } } },
       execute: async (args: any) => ({ content: [{ type: "text", text: `Executed with ${args.input}` }] }),
     });
@@ -49,7 +50,7 @@ test("context fields are present on before_tool_call and after_tool_call hooks",
     yield { type: "done", response: stopResponse("done") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => { await registry.loadExtensions([extension]); },
@@ -98,6 +99,7 @@ test("tool call interaction suspends into input_required and resumes with allow"
     api.tools.register({
       name: "file_writer",
       description: "Write a file",
+      version: "1",
       parameters: { type: "object", properties: { path: { type: "string" }, data: { type: "string" } } },
       execute: async (args: any) => {
         executionsCount += 1;
@@ -144,7 +146,7 @@ test("tool call interaction suspends into input_required and resumes with allow"
     yield { type: "done", response: stopResponse("file written successfully") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => { await registry.loadExtensions([extension]); },
@@ -222,6 +224,7 @@ test("tool call interaction suspends into input_required and answer deny produce
     api.tools.register({
       name: "delete_db",
       description: "Delete database",
+      version: "1",
       parameters: { type: "object", properties: { db: { type: "string" } } },
       execute: async () => {
         executionsCount += 1;
@@ -272,7 +275,7 @@ test("tool call interaction suspends into input_required and answer deny produce
     yield { type: "done", response: stopResponse("operation aborted") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => { await registry.loadExtensions([extension]); },
@@ -318,6 +321,7 @@ test("tool call interaction survives process restart/rehydrate while pending the
     api.tools.register({
       name: "safe_tool",
       description: "A tool requiring approval",
+      version: "1",
       parameters: { type: "object", properties: { key: { type: "string" } } },
       execute: async () => {
         executionsCount += 1;
@@ -360,12 +364,11 @@ test("tool call interaction survives process restart/rehydrate while pending the
     yield { type: "done", response: stopResponse("done after restart") };
   };
 
-  const configs = new InMemoryConfigProvider();
   const store1 = new SqliteStore(dbPath);
-  const runtime1 = await AgentRuntime.init({
+  const runtime1 = await initTestRuntime({
     store: store1,
-    configs,
     concurrency: 1,
+    stream,
     bootstrap: async (registry) => { await registry.loadExtensions([createExtension()]); },
   });
 
@@ -396,10 +399,10 @@ test("tool call interaction survives process restart/rehydrate while pending the
 
   // Rehydrate in a new runtime instance
   const store2 = new SqliteStore(dbPath);
-  const runtime2 = await AgentRuntime.init({
+  const runtime2 = await initTestRuntime({
     store: store2,
-    configs,
     concurrency: 1,
+    stream,
     bootstrap: async (registry) => { await registry.loadExtensions([createExtension()]); },
   });
 
@@ -434,6 +437,7 @@ test("stop/cancel while pending interaction moves run to cancelled and tool is n
     api.tools.register({
       name: "cancellable_tool",
       description: "A tool to cancel",
+      version: "1",
       parameters: { type: "object", properties: { x: { type: "number" } } },
       execute: async () => {
         executionsCount += 1;
@@ -464,7 +468,7 @@ test("stop/cancel while pending interaction moves run to cancelled and tool is n
     yield { type: "done" };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => { await registry.loadExtensions([extension]); },
@@ -500,6 +504,7 @@ test("legacy {allow:false} hook denies tool execution without suspending", async
     api.tools.register({
       name: "legacy_tool",
       description: "Legacy tool",
+      version: "1",
       parameters: { type: "object", properties: {} },
       execute: async () => {
         executionsCount += 1;
@@ -537,7 +542,7 @@ test("legacy {allow:false} hook denies tool execution without suspending", async
     yield { type: "done", response: stopResponse("handled legacy denial") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => { await registry.loadExtensions([extension]); },
@@ -568,6 +573,7 @@ test("multiple tool calls in one assistant turn: sequential suspension per call"
     api.tools.register({
       name: "tool_a",
       description: "First tool",
+      version: "1",
       parameters: { type: "object", properties: { a: { type: "string" } } },
       execute: async (args: any) => {
         executed.push(`tool_a:${args.a}`);
@@ -578,6 +584,7 @@ test("multiple tool calls in one assistant turn: sequential suspension per call"
     api.tools.register({
       name: "tool_b",
       description: "Second tool",
+      version: "1",
       parameters: { type: "object", properties: { b: { type: "string" } } },
       execute: async (args: any) => {
         executed.push(`tool_b:${args.b}`);
@@ -629,7 +636,7 @@ test("multiple tool calls in one assistant turn: sequential suspension per call"
     yield { type: "done", response: stopResponse("both finished") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => { await registry.loadExtensions([extension]); },
@@ -681,6 +688,7 @@ test("a Tool execute interaction resumes with its answer and checkpoint, while c
     api.tools.register({
       name: "interactive_tool",
       description: "Ask during execution",
+      version: "1",
       parameters: { type: "object", properties: {} },
       execute: async (_args, context) => {
         executions.push({
@@ -721,7 +729,7 @@ test("a Tool execute interaction resumes with its answer and checkpoint, while c
     yield { type: "done", response: stopResponse("finished") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => { await registry.loadExtensions([extension]); },
@@ -755,6 +763,7 @@ test("a new Agent Input reaches a suspended before_tool_call hook as a replied a
     api.tools.register({
       name: "approval_tool",
       description: "A tool that needs approval",
+      version: "1",
       parameters: { type: "object", properties: {} },
       execute: async () => {
         executions += 1;
@@ -788,7 +797,7 @@ test("a new Agent Input reaches a suspended before_tool_call hook as a replied a
     yield { type: "done", response: stopResponse("refused") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => { await registry.loadExtensions([extension]); },
@@ -831,6 +840,7 @@ test("cancelling a Tool execute interaction does not re-enter the Tool", async (
     api.tools.register({
       name: "cancelled_interactive_tool",
       description: "Ask before continuing",
+      version: "1",
       parameters: { type: "object", properties: {} },
       execute: async (_args, context) => {
         executions += 1;
@@ -848,7 +858,7 @@ test("cancelling a Tool execute interaction does not re-enter the Tool", async (
     yield { type: "tool_call_end", id, name: "cancelled_interactive_tool", arguments: args, partial };
     yield { type: "done" };
   };
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => { await registry.loadExtensions([extension]); },

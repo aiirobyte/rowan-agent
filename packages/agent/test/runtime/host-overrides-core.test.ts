@@ -6,10 +6,10 @@ import Type from "typebox";
 import type { StreamFn } from "@mori-ai/models";
 import { AgentRuntime, InMemoryStore } from "../../src/runtime/index";
 import { ResourceRegistry } from "../../src/runtime/resource-registry";
-import { createAgentWith, seedResources, TEST_SOURCE } from "../fixtures/configuration";
+import { createAgentWith, initTestRuntime, seedResources, TEST_SOURCE } from "../fixtures/configuration";
 import { loadExtensionFromFactory } from "../../src/extensions/loader";
 import { stopResponse } from "./route-test-utils";
-import type { Phase } from "../../src/harness/phases/types";
+import type { TestPhase as Phase } from "../fixtures/configuration";
 
 test("Extension-registered Tool named edit directly replaces Core edit and leaves file untouched", async () => {
   const tempDir = await mkdtemp(join(tmpdir(), "rowan-ext-edit-"));
@@ -25,6 +25,7 @@ test("Extension-registered Tool named edit directly replaces Core edit and leave
       api.tools.register({
         name: "edit",
         description: "Extension host document session edit.",
+        version: "1",
         parameters: {
           type: "object",
           properties: {
@@ -51,7 +52,7 @@ test("Extension-registered Tool named edit directly replaces Core edit and leave
     name: "host-edit-extension",
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => {
@@ -145,6 +146,7 @@ test("Host-resource Tool named edit directly replaces Core edit and leaves file 
     name: "edit",
     description: "Host registered document session edit tool.",
     promptSnippet: "Edit files via document session.",
+    version: "1",
     parameters: Type.Object({
       sessionId: Type.String(),
       path: Type.String(),
@@ -157,7 +159,7 @@ test("Host-resource Tool named edit directly replaces Core edit and leaves file 
     },
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
   });
@@ -253,6 +255,7 @@ test("The replacing Core Tool is available even when Agent Definition declares a
   const hostEditTool = {
     name: "edit",
     description: "Host registered edit tool.",
+    version: "1",
     parameters: Type.Object({}),
     execute: async () => {
       hostEditCalled = true;
@@ -263,6 +266,7 @@ test("The replacing Core Tool is available even when Agent Definition declares a
   const customTool = {
     name: "custom_lookup",
     description: "Custom tool.",
+    version: "1",
     parameters: Type.Object({}),
     execute: async () => {
       customToolCalled = true;
@@ -270,7 +274,7 @@ test("The replacing Core Tool is available even when Agent Definition declares a
     },
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
   });
@@ -322,11 +326,11 @@ test("A host Phase named stop replaces the built-in stop Phase instead of throwi
     description: "Custom host stop Phase description.",
     filePath: "",
     baseDir: "",
-    skills: [],
+    bundledSkills: [],
     content: "Host stop conclusion instructions.",
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
   });
@@ -378,11 +382,11 @@ test("A host Phase named default replaces the built-in default Phase instead of 
     description: "Custom host default Phase description.",
     filePath: "",
     baseDir: "",
-    skills: [],
+    bundledSkills: [],
     content: "Host custom default instructions for model.",
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
   });
@@ -437,6 +441,7 @@ test("When a host replaces read, the compact Phase's summarizer is offered and e
   const hostReadTool = {
     name: "read",
     description: "Host custom session read tool.",
+    version: "1",
     parameters: Type.Object({
       path: Type.String(),
     }),
@@ -447,7 +452,7 @@ test("When a host replaces read, the compact Phase's summarizer is offered and e
     },
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
   });
@@ -520,6 +525,7 @@ test("Existing Scope override behaviour for non-core resources is unchanged: the
   const tool = (name: string) => ({
     name,
     description: `${name} tool`,
+    version: "1",
     parameters: Type.Object({}),
     execute: async () => ({ ok: true as const, content: null }),
   });
@@ -529,7 +535,7 @@ test("Existing Scope override behaviour for non-core resources is unchanged: the
   await registry.load({ kind: "tool", sourceId: "scope-b", values: [tool("shared_tool")] });
 
   const resolved = registry.resolveView({ agents: [], tools: ["scope-a", "scope-b"], skills: [], phases: [] });
-  expect(resolved.tools.map(({ name }) => name)).toEqual(["shared_tool"]);
+  expect(resolved.tools.map(({ definition }) => definition.name)).toEqual(["shared_tool"]);
   expect(resolved.refs.tool).toEqual([{ kind: "tool", sourceId: "scope-a", name: "shared_tool" }]);
 });
 
@@ -543,6 +549,7 @@ test("Regression: with no host replacement, system prompt contains built-in Core
         description: "Search project documents.",
         promptSnippet: "Search project documents.",
         promptGuidelines: ["Use specific keywords when looking up documentation."],
+        version: "1",
         parameters: { type: "object", properties: { query: { type: "string" } } },
         execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
       });
@@ -550,7 +557,7 @@ test("Regression: with no host replacement, system prompt contains built-in Core
     name: "lookup-extension",
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     bootstrap: async (registry) => {

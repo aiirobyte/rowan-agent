@@ -1,11 +1,12 @@
 import type { ExtensionAPI } from "../../src/extensions/api";
-import { AgentRuntime, type AgentRuntimeOptions } from "../../src/runtime";
+import type { AgentRuntime } from "../../src/runtime";
+import { initTestRuntime } from "./configuration";
 
 export async function initRuntimeWithContextApi(
-  options: Omit<AgentRuntimeOptions, "bootstrap">,
+  options: Omit<Parameters<typeof initTestRuntime>[0], "bootstrap">,
 ): Promise<{ runtime: AgentRuntime; extensionApi: ExtensionAPI }> {
   let extensionApi: ExtensionAPI | undefined;
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     ...options,
     bootstrap: async (registry) => {
       await registry.loadExtensions([{

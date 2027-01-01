@@ -1,402 +1,530 @@
 import { createHash } from "node:crypto";
+import { isAbsolute, relative, sep } from "node:path";
 import {
   pickGenerationOptions,
   type JsonObject,
   type JsonValue,
-  type ModelConfig,
   type ModelGenerationOptions,
   type ModelRef,
-  type StreamFn,
+  type ScopeRef,
 } from "@mori-ai/models";
 import type { AgentDefinition, PhaseSelection, PhaseSelectionInput } from "../harness/definitions";
-import { optionalPhaseSelection } from "../harness/definitions";
-import { mergeSkills, selectResources, type ResourceSelection } from "../harness/resource-selection";
-import type { Phase, PhaseRegistry } from "../harness/phases/types";
+import { assertAgentDefinition, optionalPhaseSelection, optionalStringList } from "../harness/definitions";
+import { normalizeSelectionEntries, selectResources, type ResourceSelection } from "../harness/resource-selection";
+import type { PhaseDefinition } from "../harness/phases/types";
 import {
   CORE_PHASE_ORDER,
   CORE_PHASE_NAMES,
   DEFAULT_PHASE_ID,
   isAutoInvocablePhase,
 } from "../harness/phases/core-phases";
-import { CORE_TOOL_NAMES, CORE_TOOL_ORDER } from "./core-tools";
-import type { ContextCandidate } from "./contracts";
+import { CORE_TOOL_NAMES, CORE_TOOL_ORDER, createRuntimeCoreTools } from "./core-tools";
+import { extensionSourceId } from "../extensions/runner";
+import type { Skill } from "../protocol";
+import type {
+  AgentConfig,
+  ContextCandidate,
+  ResourceGrantEntry,
+  ToolSnapshot,
+} from "./contracts";
+import {
+  normalizeContextCandidates,
+  normalizeModelRef,
+  normalizeScopeRef,
+  validateAgentGenerationOptions,
+} from "./contracts";
+import type {
+  PhaseRegistrySnapshot,
+  PhaseSnapshot,
+} from "./phase-bindings";
 import {
   ResourceRegistry,
-  type ResourceKind,
-  type ResourceRef,
+  ResourceRegistryError,
+  toToolSnapshot,
   type ResourceView,
-  type ResourceViewInput,
 } from "./resource-registry";
-import { validateAgentConfiguration, validateAgentGenerationOptions } from "./contracts";
-import { canonicalJson } from "./json";
+import type { ResourceKind, ResourceRef } from "../harness/resource-validation";
+import { validateMaxAttempts } from "../loop/types";
+import { copyJsonValue, canonicalJson, isJsonValue } from "./json";
 import { PhaseRouteTool } from "../harness/tools";
-
-export type DefinitionLayer = Readonly<{
-  description?: string;
-  prompt?: string;
-  model?: ModelRef;
-  tools?: readonly string[];
-  skills?: readonly string[];
-  phases?: PhaseSelectionInput;
-}>;
 
 export type AgentGenerationOptions = ModelGenerationOptions & Readonly<{
   providerOptions?: JsonObject;
 }>;
 
-type AgentConfigurationBase = Readonly<{
-  identity?: string;
-  model: ModelConfig | ModelRef | string;
-  resourceView?: ResourceViewInput;
-  contexts?: readonly ContextCandidate[];
-  /** Trusted Host-owned Contexts rendered as durable user messages. */
-  additionalContexts?: readonly ContextCandidate[];
-  cwd?: string;
-  maxAttempts?: number;
-  stream?: StreamFn;
-  generation?: AgentGenerationOptions;
-}>;
-
-export type InlineAgentConfiguration = AgentConfigurationBase & Readonly<{
-  prompt: string;
-  name?: string;
-  description?: string;
-  tools?: readonly string[];
-  skills?: readonly string[];
-  bundledSkills?: readonly import("../protocol").Skill[];
-  phases?: PhaseSelectionInput;
-  definition?: never;
-}>;
-
-export type RegisteredAgentConfiguration = AgentConfigurationBase & Readonly<{
-  definition: string | Readonly<{ name: string; layer?: DefinitionLayer }>;
-  prompt?: never;
-  name?: never;
-  description?: never;
-  tools?: never;
-  skills?: never;
-  bundledSkills?: never;
-  phases?: never;
-}>;
-
-export type AgentConfiguration =
-  | InlineAgentConfiguration
-  | RegisteredAgentConfiguration;
-
-type WithNormalizedAgentFields<T> = T extends AgentConfiguration
-  ? Omit<T, "identity" | "resourceView" | "model"> & Readonly<{
-      identity: string;
-      resourceView: ResourceView;
-      model: ModelConfig | ModelRef;
-    }>
-  : never;
-
-export type NormalizedAgentConfiguration = WithNormalizedAgentFields<AgentConfiguration>;
-
 export type ConfigurationSnapshot = Readonly<{
-  identity: string;
-  definition: AgentDefinition;
-  resources: Readonly<{
-    tools: readonly import("./contracts").Tool[];
-    /** Rowan-generated Core Tools selected for this Run, in execution order. */
-    coreToolNames?: readonly string[];
-    skills: readonly import("../protocol").Skill[];
-    phases?: PhaseRegistry;
-    revisions: Readonly<Record<ResourceKind, readonly string[]>>;
-    refs: Readonly<Record<ResourceKind, readonly ResourceRef[]>>;
-  }>;
-  contexts: readonly ContextCandidate[];
-  additionalContexts: readonly ContextCandidate[];
-  resourceView: ResourceView;
-  cwd?: string;
-  maxAttempts?: number;
-  model: ModelConfig | ModelRef;
-  stream?: StreamFn;
+  version: 1;
+  definition: Pick<AgentDefinition, "name" | "description" | "prompt" | "metadata">;
+  model: ModelRef;
   generation?: AgentGenerationOptions;
+  contexts: readonly ContextCandidate[];
+  maxAttempts?: number;
+  resources: Readonly<{
+    agent?: ResourceRef;
+    tools: readonly ToolSnapshot[];
+    skills: readonly Skill[];
+    skillOrigins: readonly (ResourceRef | "inline")[];
+    phases: PhaseRegistrySnapshot;
+  }>;
 }>;
 
-/** Resolve one Definition request into one immutable, source-qualified snapshot. */
+export type ResolvedConfigurationResult = Readonly<{
+  snapshot: ConfigurationSnapshot;
+  sourceRevisions: Readonly<Record<ResourceKind, readonly string[]>>;
+}>;
+
+const AGENT_CONFIG_KEYS = new Set([
+  "definition",
+  "model",
+  "generation",
+  "contexts",
+  "turnContexts",
+  "maxAttempts",
+  "overrides",
+]);
+
+const OVERRIDE_KEYS = new Set(["prompt", "tools", "skills", "phases"]);
+const INLINE_DEFINITION_KEYS = new Set([
+  "name",
+  "description",
+  "prompt",
+  "tools",
+  "skills",
+  "bundledSkills",
+  "bundledPhases",
+  "phases",
+  "contexts",
+  "model",
+  "metadata",
+]);
+const SNAPSHOT_KEYS = new Set([
+  "version",
+  "definition",
+  "model",
+  "generation",
+  "contexts",
+  "maxAttempts",
+  "resources",
+]);
+const SNAPSHOT_DEFINITION_KEYS = new Set(["name", "description", "prompt", "metadata"]);
+const SNAPSHOT_RESOURCES_KEYS = new Set(["agent", "tools", "skills", "skillOrigins", "phases"]);
+const ALL_RESOURCE_KINDS: readonly ResourceKind[] = ["agent", "tool", "skill", "phase"];
+
+/** Parse, validate and detach one 7-field {@link AgentConfig}. */
+export function parseAgentConfig(value: unknown): AgentConfig {
+  if (!isRecord(value)) throw new TypeError("config must be an object");
+  for (const key of Reflect.ownKeys(value)) {
+    if (typeof key !== "string" || !AGENT_CONFIG_KEYS.has(key)) {
+      throw new TypeError(`config has unsupported key "${String(key)}"`);
+    }
+  }
+  const definition = parseConfigDefinition(value.definition);
+  const model = value.model === undefined ? undefined : normalizeModelRef(value.model, "config.model");
+  const generation = value.generation === undefined
+    ? undefined
+    : snapshotGenerationOptions(validateAgentGenerationOptions(value.generation));
+  const contexts = normalizeContextCandidates(
+    value.contexts as readonly ContextCandidate[] | undefined,
+    "config.contexts",
+  );
+  const turnContexts = normalizeContextCandidates(
+    value.turnContexts as readonly ContextCandidate[] | undefined,
+    "config.turnContexts",
+  );
+  validateMaxAttempts(value.maxAttempts as number | undefined);
+  const overrides = value.overrides === undefined ? undefined : parseConfigOverrides(value.overrides);
+
+  return copyJsonValue({
+    definition,
+    ...(model === undefined ? {} : { model }),
+    ...(generation === undefined ? {} : { generation }),
+    ...(contexts === undefined ? {} : { contexts }),
+    ...(turnContexts === undefined ? {} : { turnContexts }),
+    ...(value.maxAttempts === undefined ? {} : { maxAttempts: value.maxAttempts as number }),
+    ...(overrides === undefined ? {} : { overrides }),
+  }) as AgentConfig;
+}
+
+function parseConfigDefinition(value: unknown): AgentConfig["definition"] {
+  if (typeof value === "string") {
+    const name = value.trim();
+    if (name === "") throw new TypeError("config.definition must be non-empty");
+    return name;
+  }
+  if (!isRecord(value)) throw new TypeError("config.definition must be a string, reference, or inline definition");
+  const keys = Reflect.ownKeys(value);
+  const hasSourceId = Object.hasOwn(value, "sourceId");
+  const hasPrompt = Object.hasOwn(value, "prompt");
+  if (hasSourceId && hasPrompt) {
+    throw new TypeError("config.definition cannot mix sourceId reference and inline prompt fields");
+  }
+  if (hasSourceId) {
+    if (keys.some((key) => key !== "sourceId" && key !== "name")) {
+      throw new TypeError("config.definition reference may only contain sourceId and name");
+    }
+    if (typeof value.sourceId !== "string" || value.sourceId.trim() === "") {
+      throw new TypeError("config.definition.sourceId must be non-empty");
+    }
+    if (typeof value.name !== "string" || value.name.trim() === "") {
+      throw new TypeError("config.definition.name must be non-empty");
+    }
+    return { sourceId: value.sourceId.trim(), name: value.name.trim() };
+  }
+  if (!hasPrompt) {
+    throw new TypeError("config.definition inline object requires prompt");
+  }
+  for (const key of keys) {
+    if (typeof key !== "string" || !INLINE_DEFINITION_KEYS.has(key)) {
+      throw new TypeError(`config.definition has unsupported key "${String(key)}"`);
+    }
+  }
+  const name = value.name === undefined ? "inline" : requireNonEmptyString(value.name, "config.definition.name");
+  const description = value.description === undefined
+    ? name
+    : requireNonEmptyString(value.description, "config.definition.description");
+  const prompt = requireNonEmptyString(value.prompt, "config.definition.prompt");
+  const normalized: Record<string, unknown> = {
+    name,
+    description,
+    prompt,
+    ...(value.tools === undefined ? {} : { tools: value.tools }),
+    ...(value.skills === undefined ? {} : { skills: value.skills }),
+    ...(value.bundledSkills === undefined ? {} : { bundledSkills: value.bundledSkills }),
+    ...(value.bundledPhases === undefined ? {} : { bundledPhases: value.bundledPhases }),
+    ...(value.phases === undefined ? {} : { phases: optionalPhaseSelection(value.phases, "config.definition.phases") }),
+    ...(value.contexts === undefined ? {} : { contexts: value.contexts }),
+    ...(value.model === undefined ? {} : { model: normalizeModelRef(value.model, "config.definition.model") }),
+    ...(value.metadata === undefined ? {} : { metadata: value.metadata }),
+  };
+  assertAgentDefinition(normalized);
+  if (normalized.bundledPhases !== undefined && !Array.isArray(normalized.bundledPhases)) {
+    throw new TypeError("config.definition.bundledPhases must be an array");
+  }
+  return normalized as Extract<AgentConfig["definition"], { prompt: string }>;
+}
+
+function parseConfigOverrides(value: unknown): NonNullable<AgentConfig["overrides"]> {
+  if (!isRecord(value)) throw new TypeError("config.overrides must be an object");
+  for (const key of Reflect.ownKeys(value)) {
+    if (typeof key !== "string" || !OVERRIDE_KEYS.has(key)) {
+      throw new TypeError(`config.overrides has unsupported key "${String(key)}"`);
+    }
+  }
+  const overrides: {
+    prompt?: string;
+    tools?: readonly string[];
+    skills?: readonly string[];
+    phases?: PhaseSelection;
+  } = {};
+  if (value.prompt !== undefined) {
+    overrides.prompt = requireNonEmptyString(value.prompt, "config.overrides.prompt");
+  }
+  for (const field of ["tools", "skills"] as const) {
+    if (value[field] === undefined) continue;
+    const list = optionalStringList(value[field], `config.overrides.${field}`);
+    if (list !== undefined) {
+      const normalized = normalizeSelectionEntries(list, field === "tools" ? "Tool" : "Skill");
+      overrides[field] = normalized.map(({ name, remove }) => remove ? `-${name}` : name);
+    }
+  }
+  if (value.phases !== undefined) {
+    const phases = optionalPhaseSelection(value.phases, "config.overrides.phases");
+    if (phases !== undefined) overrides.phases = phases;
+  }
+  return overrides;
+}
+
+/** Expand ordered host resource grant entries into one deduplicated ResourceView. */
+export function expandResourceGrants(
+  grants: readonly ResourceGrantEntry[] | undefined,
+  isImplicit?: (kind: ResourceKind, sourceId: string) => boolean,
+): ResourceView {
+  const buckets: Record<ResourceKind, string[]> = { agent: [], tool: [], skill: [], phase: [] };
+  const seen: Record<ResourceKind, Set<string>> = {
+    agent: new Set(),
+    tool: new Set(),
+    skill: new Set(),
+    phase: new Set(),
+  };
+  const push = (kind: ResourceKind, sourceId: string): void => {
+    if (sourceId === "rowan.core" || sourceId === "rowan.inline" || isImplicit?.(kind, sourceId)) {
+      throw new ResourceRegistryError(
+        "implicit_source_protected",
+        `Implicit ${kind} source "${sourceId}" cannot be granted explicitly.`,
+      );
+    }
+    if (seen[kind].has(sourceId)) return;
+    seen[kind].add(sourceId);
+    buckets[kind].push(sourceId);
+  };
+  for (const entry of grants ?? []) {
+    if (typeof entry === "string") {
+      const sourceId = entry.trim();
+      if (sourceId === "") throw new TypeError("Resource grant sourceId must be non-empty");
+      for (const kind of ALL_RESOURCE_KINDS) push(kind, sourceId);
+    } else if (Array.isArray(entry)) {
+      const scope = normalizeScopeRef(entry, "resources grant scope");
+      const sourceId = extensionSourceId(scope);
+      for (const kind of ALL_RESOURCE_KINDS) push(kind, sourceId);
+    } else if (isRecord(entry)) {
+      if (typeof entry.sourceId !== "string" || entry.sourceId.trim() === "" || !Array.isArray(entry.kinds)) {
+        throw new TypeError("Resource grant object must specify non-empty sourceId and kinds");
+      }
+      const sourceId = entry.sourceId.trim();
+      for (const kind of entry.kinds) {
+        if (!ALL_RESOURCE_KINDS.includes(kind as ResourceKind)) {
+          throw new TypeError(`Invalid resource kind "${String(kind)}" in grant`);
+        }
+        push(kind as ResourceKind, sourceId);
+      }
+    } else {
+      throw new TypeError("Invalid resource grant entry");
+    }
+  }
+  return Object.freeze({
+    agents: Object.freeze(buckets.agent),
+    tools: Object.freeze(buckets.tool),
+    skills: Object.freeze(buckets.skill),
+    phases: Object.freeze(buckets.phase),
+  });
+}
+
+/** Resolve one {@link AgentConfig} into one immutable 7-field {@link ConfigurationSnapshot}. */
 export function resolveConfigurationSnapshot(
   registry: ResourceRegistry,
-  input: AgentConfiguration | ConfigurationSnapshot,
-): ConfigurationSnapshot {
-  const normalized = normalizeAgentConfiguration(input);
-  if (isConfigurationSnapshot(normalized)) {
-    return rehydrateConfigurationSnapshot(registry, normalized);
-  }
-  const config = normalized;
-  const resolved = registry.resolveView(config.resourceView);
-  let base: AgentDefinition;
-  let layer: DefinitionLayer | undefined;
-  const inline = config.definition === undefined;
-  if (inline) {
-    const inlinePhases = config.phases === undefined
-      ? undefined
-      : optionalPhaseSelection(config.phases, "config.phases");
-    base = {
-      name: config.name ?? "inline",
-      description: config.description ?? config.name ?? "inline",
-      prompt: config.prompt,
-      ...(config.tools === undefined ? {} : { tools: config.tools }),
-      ...(config.skills === undefined ? {} : { skills: config.skills }),
-      ...(config.bundledSkills === undefined ? {} : { bundledSkills: config.bundledSkills }),
-      ...(inlinePhases === undefined ? {} : { phases: inlinePhases }),
-    };
-  } else {
-    const request = config.definition;
-    const definitionName = typeof request === "string" ? request : request.name;
-    base = resolved.agents.find(({ name }) => name === definitionName)!;
-    if (!base) {
-      throw new Error(`Agent Definition "${definitionName}" is not available in the Resource View.`);
-    }
-    layer = typeof request === "string" ? undefined : request.layer;
-  }
-  const definition = applyDefinitionLayer(base, layer);
+  input: AgentConfig,
+  options: Readonly<{
+    grants?: readonly ResourceGrantEntry[];
+    view?: ResourceView;
+    defaultModel?: ModelRef;
+  }> = {},
+): ResolvedConfigurationResult {
+  const config = parseAgentConfig(input);
+  const view = options.view ?? expandResourceGrants(options.grants, (kind, id) => registry.isImplicitSource(kind, id));
+  const resolved = registry.resolveView(view);
+  const warnings: string[] = [];
 
+  let base: AgentDefinition;
+  let agentRef: ResourceRef | undefined;
+  const inline = typeof config.definition === "object" && "prompt" in config.definition;
+  if (inline) {
+    base = config.definition as AgentDefinition;
+  } else if (typeof config.definition === "string") {
+    const name = config.definition;
+    const foundIndex = resolved.agents.findIndex((candidate) => candidate.name === name);
+    if (foundIndex < 0) {
+      throw new Error(`Agent Definition "${name}" is not available in the authorised resources.`);
+    }
+    base = resolved.agents[foundIndex]!;
+    agentRef = resolved.refs.agent.find((ref) => ref.name === base.name);
+  } else {
+    const { sourceId, name } = config.definition;
+    if (!view.agents.includes(sourceId)) {
+      throw new Error(`Agent Source "${sourceId}" is not authorised.`);
+    }
+    const found = registry.findAgentInSource(sourceId, name);
+    if (!found) {
+      throw new Error(`Agent Definition "${sourceId}:${name}" is not available.`);
+    }
+    base = found;
+    agentRef = { kind: "agent", sourceId, name: base.name };
+  }
+
+  const overrides = config.overrides;
+  const effectivePrompt = overrides?.prompt ?? base.prompt;
+
+  // Contexts
   const contextSelection = selectResources({
     kind: "Context",
     candidates: config.contexts ?? [],
     selection: inline ? undefined : base.contexts,
   });
-  const additionalContexts = deduplicateContexts(config.additionalContexts ?? [], contextSelection.selected);
+  warnings.push(...contextSelection.warnings);
 
-  const toolSelection = resolveLayeredSelection(
+  // Tools (include materialized Core Tools directly in snapshot.resources.tools)
+  const coreToolSnapshots = createRuntimeCoreTools().map((tool) => toToolSnapshot(tool, "rowan.core"));
+  const toToolCandidate = (snap: ToolSnapshot, sourceId: string): QualifiedCandidate<ToolSnapshot> => ({
+    name: snap.definition.name,
+    core: snap.definition.core === true || CORE_TOOL_NAMES.has(snap.definition.name),
+    sourceId,
+    value: snap,
+  });
+  const allToolCandidates = buildQualifiedPool(
+    view.tools,
+    [
+      ...resolved.tools.filter((s) => s.definition.name !== PhaseRouteTool).map((s) => toToolCandidate(s, s.origin.sourceId)),
+      ...coreToolSnapshots.filter((s) => s.definition.name !== PhaseRouteTool).map((s) => toToolCandidate(s, "rowan.core")),
+    ],
+    (sourceId) => registry.toolSnapshotsInSource(sourceId)
+      .filter((s) => s.definition.name !== PhaseRouteTool)
+      .map((s) => toToolCandidate(s, sourceId)),
+  );
+  const toolSelection = resolveQualifiedLayeredSelection(
     "Tool",
-    resolved.tools.filter(({ name }) => name !== PhaseRouteTool),
+    allToolCandidates,
+    view.tools,
     base.tools,
-    layer?.tools,
+    overrides?.tools,
     CORE_TOOL_ORDER,
   );
-  const tools = toolSelection.selected.map((tool) =>
-    CORE_TOOL_NAMES.has(tool.name) ? { ...tool, core: true } : tool);
-  const coreToolNames = CORE_TOOL_ORDER.filter((name) => toolSelection.names.has(name));
+  warnings.push(...toolSelection.warnings);
+  const tools = orderSelectedTools(toolSelection.selected);
 
-  const skillSelection = resolveLayeredSelection(
-    "Skill",
-    resolved.skills,
-    base.skills,
-    layer?.skills,
+  // Skills (selected shared skills + private agent bundledSkills, with aligned origins)
+  const skillRefByName = new Map(resolved.refs.skill.map((ref) => [ref.name, ref]));
+  const allSkillCandidates = buildQualifiedPool(
+    view.skills,
+    resolved.skills.flatMap((skill) => {
+      const ref = skillRefByName.get(skill.name);
+      return ref ? [{ name: skill.name, sourceId: ref.sourceId, value: { skill, ref } }] : [];
+    }),
+    (sourceId) => registry.skillsInSource(sourceId).map((skill) => ({
+      name: skill.name,
+      sourceId,
+      value: { skill, ref: { kind: "skill" as const, sourceId, name: skill.name } },
+    })),
   );
-  const skills = mergeSkills(skillSelection.selected, definition.bundledSkills);
+  const skillSelection = resolveQualifiedLayeredSelection(
+    "Skill",
+    allSkillCandidates,
+    view.skills,
+    base.skills,
+    overrides?.skills,
+  );
+  warnings.push(...skillSelection.warnings);
+  const privateSkillOrigin: ResourceRef | "inline" = agentRef ?? "inline";
+  const privateSkills = (base.bundledSkills ?? []).map((skill) => ({
+    skill: logicalizeSkill(skill, agentRef?.sourceId ?? "inline", registry.sourceDirectory("agent", agentRef?.sourceId)),
+    origin: privateSkillOrigin,
+  }));
+  const { skills, skillOrigins } = mergeSkillsWithOrigins(
+    skillSelection.selected.map(({ skill, ref }) => ({
+      skill: logicalizeSkill(skill, ref.sourceId, registry.sourceDirectory("skill", ref.sourceId)),
+      origin: ref as ResourceRef | "inline",
+    })),
+    privateSkills,
+  );
 
-  const phases = resolvePhases(resolved.phases, base, layer);
-  const selectedContextNames = [...contextSelection.names];
+  // Phases (private agent phases + visible source phases + core phases)
+  const privatePhases: PhaseSnapshot[] = inline
+    ? (base.bundledPhases ?? []).map((definition) => ({
+        definition: logicalizePhase(definition, "inline", undefined),
+        origin: { kind: "inline" as const, phaseName: definition.name },
+      }))
+    : (agentRef ? registry.bundledPhaseSnapshots(base, agentRef) : []).map((snap) => ({
+        ...snap,
+        definition: logicalizePhase(snap.definition, agentRef!.sourceId, registry.sourceDirectory("agent", agentRef!.sourceId)),
+      }));
+  const toPhaseCandidate = (snap: PhaseSnapshot, sourceId: string, logicalize = false): QualifiedCandidate<PhaseSnapshot> => ({
+    name: snap.definition.name,
+    core: snap.definition.core === true || CORE_PHASE_NAMES.has(snap.definition.name),
+    sourceId,
+    value: logicalize
+      ? { ...snap, definition: logicalizePhase(snap.definition, sourceId, registry.sourceDirectory("phase", sourceId)) }
+      : snap,
+  });
+  const allPhaseCandidates = buildQualifiedPool(
+    view.phases,
+    [
+      ...privatePhases.map((snap) => toPhaseCandidate(snap, snap.origin.kind === "agent" ? snap.origin.owner.sourceId : "inline")),
+      ...resolved.phases.map((snap) => toPhaseCandidate(snap, snap.origin.kind === "source" ? snap.origin.ref.sourceId : "rowan.core", true)),
+    ],
+    (sourceId) => registry.phaseSnapshotsInSource(sourceId).map((snap) => toPhaseCandidate(snap, sourceId, true)),
+  );
+  const phases = resolvePhases(allPhaseCandidates, view.phases, base, overrides);
+  warnings.push(...phases.warnings);
 
-  warnAll([
-    ...contextSelection.warnings,
-    ...toolSelection.warnings,
-    ...skillSelection.warnings,
-    ...phases.warnings,
-  ]);
+  // Model resolution: request -> Definition -> Runtime default
+  const baseModel = config.model
+    ? normalizeModelRef(config.model, "config.model")
+    : base.model ?? options.defaultModel;
+  if (!baseModel) {
+    throw new Error("No model configured on request, Agent Definition, or Runtime defaultModel.");
+  }
 
-  const effectiveDefinition: AgentDefinition = {
-    ...definition,
-    tools: [...toolSelection.names],
-    skills: [...skillSelection.names],
-    phases: {
-      entry: phases.entryPhaseId,
-      select: [...phases.names],
-    },
-    contexts: selectedContextNames,
-  };
-  return {
-    identity: config.identity,
-    definition: effectiveDefinition,
-    resources: {
-      tools,
-      coreToolNames,
-      skills,
-      phases: phases.registry,
-      revisions: resolved.revisions,
-      refs: {
-        agent: inline ? [] : selectedRefs(resolved.refs.agent, [base.name]),
-        tool: selectedRefs(resolved.refs.tool, tools.map(({ name }) => name)),
-        skill: selectedRefs(resolved.refs.skill, skills.map(({ name }) => name)),
-        phase: selectedRefs(resolved.refs.phase, [...phases.registry.phases.keys()]),
-      },
-    },
-    contexts: contextSelection.selected,
-    additionalContexts,
-    resourceView: config.resourceView,
-    ...(config.cwd === undefined ? {} : { cwd: config.cwd }),
+  for (const warning of warnings) console.warn(warning);
+
+  const snapshot: ConfigurationSnapshot = Object.freeze({
+    version: 1,
+    definition: Object.freeze({
+      name: base.name,
+      description: base.description,
+      prompt: effectivePrompt,
+      ...(base.metadata === undefined ? {} : { metadata: copyJsonValue(base.metadata) }),
+    }),
+    model: Object.freeze({ provider: baseModel.provider, id: baseModel.id }),
+    ...(config.generation === undefined ? {} : { generation: snapshotGenerationOptions(config.generation) }),
+    contexts: Object.freeze(contextSelection.selected.map((c) => copyJsonValue(c))),
     ...(config.maxAttempts === undefined ? {} : { maxAttempts: config.maxAttempts }),
-    ...(config.generation === undefined ? {} : { generation: config.generation }),
-    model: layer?.model ?? config.model,
-    ...(config.stream === undefined ? {} : { stream: config.stream }),
-  } as ConfigurationSnapshot;
-}
+    resources: Object.freeze({
+      ...(agentRef === undefined ? {} : { agent: Object.freeze({ ...agentRef }) }),
+      tools: Object.freeze(tools),
+      skills: Object.freeze(skills),
+      skillOrigins: Object.freeze(skillOrigins),
+      phases: phases.registry,
+    }),
+  });
 
-/** Validate and canonicalize one configuration request before storage or resolution. */
-export function normalizeAgentConfiguration(
-  input: AgentConfiguration | ConfigurationSnapshot,
-): NormalizedAgentConfiguration | ConfigurationSnapshot {
-  if (isConfigurationSnapshot(input)) return input;
-  if (isNormalizedAgentConfiguration(input)) return input;
-  const validated = validateAgentConfiguration(input);
-  if (isConfigurationSnapshot(validated)) return validated;
-  const normalized = {
-    ...validated,
-    resourceView: validated.resourceView ?? { agents: [], tools: [], skills: [], phases: [] },
-    ...(validated.generation === undefined
-      ? {}
-      : { generation: snapshotGenerationOptions(validated.generation) }),
+  return {
+    snapshot,
+    sourceRevisions: resolved.revisions,
   };
-  const identity = input.identity ?? autoConfigurationIdentity(normalized);
-  const result = { ...normalized, identity } as NormalizedAgentConfiguration;
-  normalizedConfigurations.add(result);
-  return result;
 }
 
-const normalizedConfigurations = new WeakSet<object>();
-
-/** True for objects returned by {@link normalizeAgentConfiguration}. */
-export function isNormalizedAgentConfiguration(
-  config: AgentConfiguration | ConfigurationSnapshot,
-): config is NormalizedAgentConfiguration {
-  return normalizedConfigurations.has(config);
+/** Choose `inputTurnContexts ?? configTurnContexts ?? []`, deduplicating by first name
+ * and letting stable `contexts` names take precedence. */
+export function resolveTurnContexts(
+  stableContexts: readonly ContextCandidate[],
+  configTurnContexts?: readonly ContextCandidate[],
+  inputTurnContexts?: readonly ContextCandidate[],
+): readonly ContextCandidate[] {
+  const chosen = inputTurnContexts !== undefined ? inputTurnContexts : (configTurnContexts ?? []);
+  const seen = new Set(stableContexts.map(({ name }) => name));
+  const result: ContextCandidate[] = [];
+  for (const candidate of chosen) {
+    if (seen.has(candidate.name)) continue;
+    seen.add(candidate.name);
+    result.push(copyJsonValue(candidate));
+  }
+  return Object.freeze(result);
 }
 
 export function sha256Hex(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
-/** Copy one normalized Phase selection into a portable, JSON-safe value. */
-function portablePhaseSelection(phases: PhaseSelection): PhaseSelection {
-  return {
-    ...(phases.entry === undefined ? {} : { entry: phases.entry }),
-    ...(phases.select === undefined ? {} : { select: [...phases.select] }),
-  };
+export function canonicalAgentConfigDigest(config: AgentConfig): string {
+  const parsed = parseAgentConfig(config);
+  return sha256Hex(canonicalJson(parsed as unknown as JsonValue));
 }
 
-/**
- * Derive a portable, JSON-serializable {@link AgentConfiguration} by stripping
- * machine-local `cwd` and non-serializable `stream` callbacks.
- */
-export function portableAgentConfiguration(
-  config: AgentConfiguration | ConfigurationSnapshot,
-): AgentConfiguration {
-  if (isConfigurationSnapshot(config)) {
-    const def = config.definition;
-    const inline: Record<string, unknown> = {
-      identity: config.identity,
-      model: config.model,
-      resourceView: config.resourceView,
-      prompt: def.prompt,
-      ...(def.name !== undefined ? { name: def.name } : {}),
-      ...(def.description !== undefined ? { description: def.description } : {}),
-      ...(def.tools !== undefined ? { tools: [...def.tools] } : {}),
-      ...(def.skills !== undefined ? { skills: [...def.skills] } : {}),
-      ...(def.bundledSkills !== undefined ? { bundledSkills: [...def.bundledSkills] } : {}),
-      ...(def.phases !== undefined ? { phases: portablePhaseSelection(def.phases) } : {}),
-      ...(config.contexts.length > 0 ? { contexts: [...config.contexts] } : {}),
-      ...(config.additionalContexts.length > 0 ? { additionalContexts: [...config.additionalContexts] } : {}),
-      ...(config.maxAttempts !== undefined ? { maxAttempts: config.maxAttempts } : {}),
-      ...(config.generation !== undefined ? { generation: config.generation } : {}),
-    };
-    return validateAgentConfiguration(inline as AgentConfiguration);
+export function configurationSnapshotDigest(snapshot: ConfigurationSnapshot): string {
+  return sha256Hex(canonicalJson(serializeConfigurationSnapshotValue(snapshot)));
+}
+
+export function serializeConfigurationSnapshotValue(snapshot: ConfigurationSnapshot): JsonValue {
+  return copyJsonValue(snapshot as unknown as JsonValue);
+}
+
+export function serializeConfigurationSnapshot(snapshot: ConfigurationSnapshot): string {
+  return canonicalJson(serializeConfigurationSnapshotValue(snapshot));
+}
+
+export function hydrateConfigurationSnapshotValue(parsed: unknown): ConfigurationSnapshot {
+  if (!isConfigurationSnapshot(parsed)) {
+    throw new TypeError("Corrupted configuration snapshot: invalid ConfigurationSnapshot v1 shape.");
   }
-  const { cwd: _cwd, stream: _stream, ...rest } = config;
-  return validateAgentConfiguration(rest as AgentConfiguration);
-}
-
-export function configurationSnapshotDigest(
-  config: AgentConfiguration | ConfigurationSnapshot,
-): string {
-  const { identity: _identity, stream: _stream, ...snapshot } = config;
-  const serialized = serializeSnapshotValue(snapshot, new Set());
-  return sha256Hex(canonicalJson(serialized as JsonValue));
-}
-
-export function serializeConfigurationSnapshotValue(
-  config: AgentConfiguration | ConfigurationSnapshot,
-): JsonValue {
-  return serializeSnapshotValue(config, new Set()) as JsonValue;
-}
-
-export function serializeConfigurationSnapshot(
-  config: AgentConfiguration | ConfigurationSnapshot,
-): string {
-  return canonicalJson(serializeConfigurationSnapshotValue(config));
-}
-
-export function hydrateConfigurationSnapshotValue(
-  parsed: unknown,
-): AgentConfiguration | ConfigurationSnapshot {
-  if (!isRecord(parsed)) {
-    throw new TypeError("Corrupted configuration snapshot: expected a JSON object.");
+  if (parsed.generation !== undefined) {
+    validateAgentGenerationOptions(parsed.generation);
   }
-  const resources = parsed.resources;
-  if (isRecord(resources) && isRecord(resources.phases) && isRecord(resources.phases.phases)) {
-    resources.phases.phases = new Map(Object.entries(resources.phases.phases));
+  if (parsed.maxAttempts !== undefined) {
+    validateMaxAttempts(parsed.maxAttempts);
   }
-  if (isRecord(resources)) {
-    if (!isConfigurationSnapshot(parsed)) {
-      throw new TypeError("Corrupted configuration snapshot: invalid ConfigurationSnapshot shape.");
-    }
-    if (parsed.generation !== undefined) {
-      validateAgentGenerationOptions(parsed.generation);
-    }
-    return parsed;
-  }
-  return validateAgentConfiguration(parsed as AgentConfiguration);
+  return copyJsonValue(parsed as unknown as JsonValue) as unknown as ConfigurationSnapshot;
 }
 
-export function deserializeConfigurationSnapshot(
-  serialized: string,
-): AgentConfiguration | ConfigurationSnapshot {
+export function deserializeConfigurationSnapshot(serialized: string): ConfigurationSnapshot {
   return hydrateConfigurationSnapshotValue(JSON.parse(serialized) as unknown);
-}
-
-/** Return an already-normalized configuration or snapshot, normalizing otherwise. */
-export function ensureNormalizedConfiguration(
-  config: AgentConfiguration | ConfigurationSnapshot,
-): NormalizedAgentConfiguration | ConfigurationSnapshot {
-  return isConfigurationSnapshot(config) || isNormalizedAgentConfiguration(config)
-    ? config
-    : normalizeAgentConfiguration(config);
-}
-
-export function configurationDigestKey(agentId: string, identity: string, digest: string): string {
-  return `${agentId}\u0000${identity}\u0000${digest}`;
-}
-
-function serializeSnapshotValue(value: unknown, seen: Set<object>): JsonValue {
-  if (value === null || typeof value === "boolean" || typeof value === "string") return value;
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) throw new TypeError("configuration contains a non-finite number");
-    return value;
-  }
-  if (typeof value === "function" || value === undefined) return null;
-  if (typeof value !== "object") throw new TypeError("configuration contains a non-serializable value");
-  if (seen.has(value)) throw new TypeError("configuration contains a cycle");
-  seen.add(value);
-  try {
-    if (Array.isArray(value)) {
-      return value.map((item) => serializeSnapshotValue(item, seen));
-    }
-    if (value instanceof Map) {
-      const result: Record<string, JsonValue> = {};
-      for (const [key, item] of [...value.entries()].sort(([left], [right]) =>
-        String(left).localeCompare(String(right)))) {
-        result[String(key)] = serializeSnapshotValue(item, seen);
-      }
-      return result;
-    }
-    const result: Record<string, JsonValue> = {};
-    for (const [key, item] of Object.entries(value)) {
-      if (item === undefined || typeof item === "function") continue;
-      result[key] = serializeSnapshotValue(item, seen);
-    }
-    return result;
-  } finally {
-    seen.delete(value);
-  }
-}
-
-function autoConfigurationIdentity(input: AgentConfiguration): string {
-  const { stream: _stream, identity: _identity, ...serializable } = input;
-  const digest = sha256Hex(canonicalJson(serializeConfiguration(serializable))).slice(0, 32);
-  return `auto:${digest}`;
 }
 
 export function snapshotGenerationOptions(
@@ -410,191 +538,332 @@ export function snapshotGenerationOptions(
       : { stopSequences: Object.freeze([...picked.stopSequences]) }),
     ...(generation.providerOptions === undefined
       ? {}
-      : { providerOptions: snapshotJsonValue(generation.providerOptions) }),
+      : { providerOptions: copyJsonValue(JSON.parse(canonicalJson(generation.providerOptions)) as JsonObject) }),
   });
 }
 
-function snapshotJsonValue<T extends JsonValue>(value: T): T {
-  return deepFreeze(JSON.parse(canonicalJson(value)) as T);
-}
-
-function deepFreeze<T extends JsonValue>(value: T): T {
-  if (value && typeof value === "object") {
-    for (const child of Object.values(value)) deepFreeze(child as JsonValue);
-    Object.freeze(value);
+export function isConfigurationSnapshot(value: unknown): value is ConfigurationSnapshot {
+  if (!isRecord(value)) return false;
+  for (const key of Reflect.ownKeys(value)) {
+    if (typeof key !== "string" || !SNAPSHOT_KEYS.has(key)) return false;
   }
-  return value;
-}
-
-function serializeConfiguration(value: unknown): JsonValue {
-  if (value === null || typeof value === "boolean" || typeof value === "string") return value;
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) throw new TypeError("config contains a non-finite number");
-    return value;
+  if (value.version !== 1) return false;
+  if (!isRecord(value.definition)) return false;
+  for (const key of Reflect.ownKeys(value.definition)) {
+    if (typeof key !== "string" || !SNAPSHOT_DEFINITION_KEYS.has(key)) return false;
   }
-  if (Array.isArray(value)) {
-    return value.map((item) => {
-      if (item === undefined) throw new TypeError("config contains an undefined array element");
-      return serializeConfiguration(item);
-    });
-  }
-  if (typeof value === "object") {
-    const result: Record<string, JsonValue> = {};
-    for (const [key, item] of Object.entries(value)) {
-      if (item === undefined) continue;
-      result[key] = serializeConfiguration(item);
-    }
-    return result;
-  }
-  throw new TypeError("config contains a non-serializable value");
-}
-
-/** Whether one stored configuration is already a resolved snapshot. A snapshot
- * is used as it stands; a request is resolved against the current sources. */
-export function isConfigurationSnapshot(
-  config: unknown,
-): config is ConfigurationSnapshot {
-  if (!isRecord(config) || !isRecord(config.resources)) return false;
   if (
-    !hasNonEmptyString(config.identity) ||
-    !isRecord(config.definition) ||
-    !hasNonEmptyString(config.definition.name) ||
-    !hasNonEmptyString(config.definition.description) ||
-    !hasNonEmptyString(config.definition.prompt) ||
-    !isSnapshotModel(config.model) ||
-    !isResourceView(config.resourceView) ||
-    !Array.isArray(config.contexts) ||
-    !Array.isArray(config.additionalContexts) ||
-    !Array.isArray(config.resources.tools) ||
-    !Array.isArray(config.resources.skills) ||
-    !isResourceMap(config.resources.revisions) ||
-    !isResourceMap(config.resources.refs)
+    !hasNonEmptyString(value.definition.name)
+    || !hasNonEmptyString(value.definition.description)
+    || !hasNonEmptyString(value.definition.prompt)
+    || (value.definition.metadata !== undefined && (!isRecord(value.definition.metadata) || !isJsonValue(value.definition.metadata)))
   ) {
     return false;
   }
+  if (!isStrictModelRef(value.model)) return false;
+  if (!Array.isArray(value.contexts)) return false;
+  if (value.maxAttempts !== undefined && (typeof value.maxAttempts !== "number" || !Number.isInteger(value.maxAttempts) || value.maxAttempts < 1)) {
+    return false;
+  }
+  if (!isRecord(value.resources)) return false;
+  for (const key of Reflect.ownKeys(value.resources)) {
+    if (typeof key !== "string" || !SNAPSHOT_RESOURCES_KEYS.has(key)) return false;
+  }
+  if (
+    !Array.isArray(value.resources.tools)
+    || !Array.isArray(value.resources.skills)
+    || !Array.isArray(value.resources.skillOrigins)
+    || value.resources.skills.length !== value.resources.skillOrigins.length
+    || !isPhaseRegistrySnapshot(value.resources.phases)
+  ) {
+    return false;
+  }
+  if (value.resources.agent !== undefined && !isResourceRef(value.resources.agent, "agent")) return false;
   return true;
 }
 
-const RESOURCE_KINDS = ["agent", "tool", "skill", "phase"] as const;
-const RESOURCE_VIEW_KINDS = ["agents", "tools", "skills", "phases"] as const;
+// --- Internal helpers ---
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 function hasNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";
 }
 
-function isResourceMap(value: unknown): value is Record<string, unknown[]> {
-  return isRecord(value) && RESOURCE_KINDS.every((kind) => Array.isArray(value[kind]));
+function requireNonEmptyString(value: unknown, field: string): string {
+  if (!hasNonEmptyString(value)) throw new TypeError(`${field} must be a non-empty string`);
+  return value.trim();
 }
 
-function isResourceView(value: unknown): value is ResourceView {
-  return isRecord(value) && RESOURCE_VIEW_KINDS.every((kind) =>
-    Array.isArray(value[kind]) && value[kind].every(hasNonEmptyString));
+function isStrictModelRef(value: unknown): value is ModelRef {
+  if (!isRecord(value)) return false;
+  const keys = Reflect.ownKeys(value);
+  return keys.length === 2
+    && hasNonEmptyString(value.provider)
+    && hasNonEmptyString(value.id);
 }
 
-function isSnapshotModel(value: unknown): value is ModelConfig | ModelRef {
-  if (!isRecord(value) || !hasNonEmptyString(value.provider) || !hasNonEmptyString(value.id)) {
-    return false;
+function isResourceRef(value: unknown, kind?: ResourceKind): value is ResourceRef {
+  if (!isRecord(value)) return false;
+  return (kind === undefined ? ALL_RESOURCE_KINDS.includes(value.kind as ResourceKind) : value.kind === kind)
+    && hasNonEmptyString(value.sourceId)
+    && hasNonEmptyString(value.name);
+}
+
+function isPhaseRegistrySnapshot(value: unknown): value is PhaseRegistrySnapshot {
+  if (!isRecord(value)) return false;
+  const keys = Reflect.ownKeys(value);
+  if (keys.some((key) => key !== "entryPhaseId" && key !== "entries")) return false;
+  return (value.entryPhaseId === null || hasNonEmptyString(value.entryPhaseId))
+    && Array.isArray(value.entries);
+}
+
+function toLogicalPath(filePath: string, sourceId: string, sourceDir: string | undefined, fallback: string): string {
+  if (!isAbsolute(filePath)) return filePath;
+  if (sourceDir) {
+    const rel = relative(sourceDir, filePath).split(sep).join("/");
+    if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
+      return `${sourceId}:${rel}`;
+    }
   }
-  const hasProtocol = Object.hasOwn(value, "protocol");
-  const hasBaseUrl = Object.hasOwn(value, "baseUrl");
-  if (hasProtocol !== hasBaseUrl) return false;
-  return !hasProtocol || (hasNonEmptyString(value.protocol) && hasNonEmptyString(value.baseUrl));
+  return `${sourceId}:${fallback}`;
 }
 
-function applyDefinitionLayer(base: AgentDefinition, layer: DefinitionLayer | undefined): AgentDefinition {
-  if (!layer) return { ...base };
+function logicalizeSkill(skill: Skill, sourceId: string, sourceDir: string | undefined): Skill {
+  const filePath = toLogicalPath(skill.filePath, sourceId, sourceDir, `${skill.name}/SKILL.md`);
+  const baseDir = toLogicalPath(skill.baseDir, sourceId, sourceDir, skill.name);
+  if (filePath === skill.filePath && baseDir === skill.baseDir) return copyJsonValue(skill);
+  return copyJsonValue({ ...skill, filePath, baseDir });
+}
+
+function logicalizePhase(phase: PhaseDefinition, sourceId: string, sourceDir: string | undefined): PhaseDefinition {
+  const filePath = toLogicalPath(phase.filePath, sourceId, sourceDir, `${phase.name}/PHASE.md`);
+  const bundledSkills = phase.bundledSkills?.map((skill) => logicalizeSkill(skill, sourceId, sourceDir));
+  return copyJsonValue({
+    ...phase,
+    filePath,
+    ...(bundledSkills === undefined ? {} : { bundledSkills }),
+  });
+}
+
+function mergeSkillsWithOrigins(
+  selected: readonly { skill: Skill; origin: ResourceRef | "inline" }[],
+  privateSkills: readonly { skill: Skill; origin: ResourceRef | "inline" }[],
+): { skills: Skill[]; skillOrigins: (ResourceRef | "inline")[] } {
+  const byName = new Map<string, { skill: Skill; origin: ResourceRef | "inline" }>();
+  for (const item of selected) byName.set(item.skill.name, item);
+  for (const item of privateSkills) byName.set(item.skill.name, item);
+  const skills: Skill[] = [];
+  const skillOrigins: (ResourceRef | "inline")[] = [];
+  for (const entry of byName.values()) {
+    skills.push(entry.skill);
+    skillOrigins.push(entry.origin);
+  }
+  return { skills, skillOrigins };
+}
+
+type QualifiedCandidate<T> = Readonly<{
+  name: string;
+  core?: boolean;
+  sourceId: string;
+  value: T;
+}>;
+
+function buildQualifiedPool<T>(
+  sourceIds: readonly string[],
+  rawUnqualified: readonly QualifiedCandidate<T>[],
+  bySourceFn: (sourceId: string) => readonly QualifiedCandidate<T>[],
+): Readonly<{
+  unqualified: readonly QualifiedCandidate<T>[];
+  bySource: ReadonlyMap<string, ReadonlyMap<string, QualifiedCandidate<T>>>;
+}> {
+  const unqualified: QualifiedCandidate<T>[] = [];
+  const seen = new Set<string>();
+  for (const item of rawUnqualified) {
+    if (seen.has(item.name)) continue;
+    seen.add(item.name);
+    unqualified.push(item);
+  }
+  const bySource = new Map<string, Map<string, QualifiedCandidate<T>>>();
+  for (const sourceId of sourceIds) {
+    bySource.set(sourceId, new Map(bySourceFn(sourceId).map((item) => [item.name, item])));
+  }
+  return { unqualified, bySource };
+}
+
+function splitQualifiedEntry(
+  name: string,
+  authorizedSourceIds: readonly string[],
+): Readonly<{ sourceId: string; resourceName: string }> | undefined {
+  // Match longest authorised sourceId prefix followed by ":"
+  const sorted = [...authorizedSourceIds].sort((a, b) => b.length - a.length);
+  for (const sourceId of sorted) {
+    const prefix = `${sourceId}:`;
+    if (name.startsWith(prefix) && name.length > prefix.length) {
+      return { sourceId, resourceName: name.slice(prefix.length) };
+    }
+  }
+  return undefined;
+}
+
+function resolveQualifiedLayeredSelection<T>(
+  kind: "Tool" | "Skill" | "Phase",
+  pool: Readonly<{
+    unqualified: readonly QualifiedCandidate<T>[];
+    bySource: ReadonlyMap<string, ReadonlyMap<string, QualifiedCandidate<T>>>;
+  }>,
+  authorizedSourceIds: readonly string[],
+  baseSelection: readonly string[] | undefined,
+  overrideSelection: readonly string[] | undefined,
+  coreNames?: readonly string[],
+): Readonly<{ selected: readonly T[]; names: ReadonlySet<string>; warnings: readonly string[] }> {
+  // Rewrite qualified entries into effective candidates (replacing the winner for that name if selected)
+  const effectiveByName = new Map<string, QualifiedCandidate<T>>(
+    pool.unqualified.map((c) => [c.name, c]),
+  );
+  const warnings: string[] = [];
+
+  const rewriteSelection = (
+    selection: readonly string[] | undefined,
+    allowNewSourceOverride: boolean,
+  ): readonly string[] | undefined => {
+    if (selection === undefined) return undefined;
+    const entries = normalizeSelectionEntries(selection, kind);
+    const rewritten: string[] = [];
+    for (const entry of entries) {
+      const qualified = splitQualifiedEntry(entry.name, authorizedSourceIds);
+      if (!qualified) {
+        rewritten.push(entry.remove ? `-${entry.name}` : entry.name);
+        continue;
+      }
+      const candidate = pool.bySource.get(qualified.sourceId)?.get(qualified.resourceName);
+      if (!candidate) {
+        warnings.push(`${kind} "${entry.name}" is not available and will be skipped.`);
+        continue;
+      }
+      if (!entry.remove && allowNewSourceOverride) {
+        effectiveByName.set(candidate.name, candidate);
+      }
+      if (entry.remove) {
+        const current = effectiveByName.get(candidate.name);
+        if (current && current.sourceId === qualified.sourceId) {
+          rewritten.push(`-${candidate.name}`);
+        }
+      } else {
+        rewritten.push(candidate.name);
+      }
+    }
+    return rewritten;
+  };
+
+  const baseRewritten = rewriteSelection(baseSelection, true);
+  const baseResult = selectResources({
+    kind,
+    candidates: [...effectiveByName.values()],
+    selection: baseRewritten,
+    ...(coreNames === undefined ? {} : { coreNames }),
+  });
+
+  if (overrideSelection === undefined) {
+    return {
+      selected: baseResult.selected.map((c) => c.value),
+      names: baseResult.names,
+      warnings: [...warnings, ...baseResult.warnings],
+    };
+  }
+
+  // Override can narrow monotonically; qualified positive entry in override can only select a surviving name
+  const overrideRewritten = rewriteSelection(overrideSelection, false);
+  const overrideResult = selectResources({
+    kind,
+    candidates: [...effectiveByName.values()],
+    selection: overrideRewritten,
+    parent: [...baseResult.names],
+    ...(coreNames === undefined ? {} : { coreNames }),
+  });
+
   return {
-    ...base,
-    ...(layer.description === undefined ? {} : { description: layer.description }),
-    ...(layer.prompt === undefined ? {} : { prompt: layer.prompt }),
-    ...(layer.model === undefined ? {} : { model: layer.model }),
+    selected: overrideResult.selected.map((c) => c.value),
+    names: overrideResult.names,
+    warnings: [...warnings, ...baseResult.warnings, ...overrideResult.warnings],
   };
 }
 
-function deduplicateContexts(
-  additional: readonly ContextCandidate[],
-  existing: readonly ContextCandidate[] = [],
-): ContextCandidate[] {
-  const contexts: ContextCandidate[] = [];
-  const seen = new Set(existing.map(({ name }) => name));
-  for (const context of additional) {
-    if (seen.has(context.name)) continue;
-    seen.add(context.name);
-    contexts.push(context);
-  }
-  return contexts;
-}
-
-function resolveLayeredSelection<T extends { name: string; core?: boolean }>(
-  kind: "Tool" | "Skill" | "Phase",
-  candidates: readonly T[],
-  base: readonly string[] | undefined,
-  layer: readonly string[] | undefined,
-  coreNames?: readonly string[],
-): ResourceSelection<T> {
-  const selected = selectResources({
-    kind,
-    candidates,
-    selection: base,
-    ...(coreNames === undefined ? {} : { coreNames }),
-  });
-  return layer === undefined
-    ? selected
-    : withWarnings(selectResources({
-        kind,
-        candidates,
-        selection: layer,
-        parent: [...selected.names],
-        ...(coreNames === undefined ? {} : { coreNames }),
-      }), selected.warnings);
+function orderSelectedTools(selected: readonly ToolSnapshot[]): ToolSnapshot[] {
+  const byName = new Map(selected.map((snap) => [snap.definition.name, snap]));
+  const builtInSet = new Set<string>(CORE_TOOL_ORDER);
+  return [
+    ...CORE_TOOL_ORDER.flatMap((name) => {
+      const snap = byName.get(name);
+      if (!snap) return [];
+      return snap.definition.core === true
+        ? [snap]
+        : [{ ...snap, definition: { ...snap.definition, core: true } }];
+    }),
+    ...selected.filter((snap) => snap.definition.core === true && !builtInSet.has(snap.definition.name)),
+    ...selected.filter((snap) => snap.definition.core !== true && !builtInSet.has(snap.definition.name)),
+  ];
 }
 
 function resolvePhases(
-  candidates: readonly Phase[],
+  pool: Readonly<{
+    unqualified: readonly QualifiedCandidate<PhaseSnapshot>[];
+    bySource: ReadonlyMap<string, ReadonlyMap<string, QualifiedCandidate<PhaseSnapshot>>>;
+  }>,
+  authorizedSourceIds: readonly string[],
   base: AgentDefinition,
-  layer: DefinitionLayer | undefined,
+  overrides: AgentConfig["overrides"],
 ): Readonly<{
-  registry: PhaseRegistry;
+  registry: PhaseRegistrySnapshot;
   names: ReadonlySet<string>;
   entryPhaseId: string | null;
   warnings: readonly string[];
 }> {
-  const coreCandidates = candidates.map((phase) =>
-    CORE_PHASE_NAMES.has(phase.name) ? { ...phase, core: true } : phase);
   const baseSelection = base.phases;
-  const layerSelection = layer?.phases === undefined
+  const overrideSelection = overrides?.phases === undefined
     ? undefined
-    : optionalPhaseSelection(layer.phases, "config.definition.layer.phases");
-  const narrowed = resolveLayeredSelection(
+    : optionalPhaseSelection(overrides.phases, "config.overrides.phases");
+  const narrowed = resolveQualifiedLayeredSelection(
     "Phase",
-    coreCandidates,
+    pool,
+    authorizedSourceIds,
     baseSelection?.select,
-    layerSelection?.select,
+    overrideSelection?.select,
   );
-  const byName = new Map(narrowed.selected.map((phase) => [phase.name, phase]));
-  const selectedValues = [
-    ...CORE_PHASE_ORDER.flatMap((name) => {
-      const phase = byName.get(name);
-      return phase && narrowed.names.has(name) ? [{ ...phase, core: true }] : [];
-    }),
-    ...narrowed.selected.filter(({ name }) => !CORE_PHASE_NAMES.has(name)),
+  const snapshotsByName = new Map(narrowed.selected.map((snap) => [snap.definition.name, snap]));
+  const selectedNames = [
+    ...CORE_PHASE_ORDER.flatMap((name) => narrowed.names.has(name) && snapshotsByName.has(name) ? [name] : []),
+    ...narrowed.selected.map(({ definition }) => definition.name).filter((name) => !CORE_PHASE_NAMES.has(name)),
   ];
-  const requestedEntry = layerSelection !== undefined
-    && Object.hasOwn(layerSelection, "entry")
-    && layerSelection.entry !== undefined
-    ? layerSelection.entry
+  const entries: PhaseSnapshot[] = selectedNames.flatMap((name) => {
+    const snapshot = snapshotsByName.get(name);
+    if (!snapshot) return [];
+    const core = CORE_PHASE_NAMES.has(name) || snapshot.definition.core === true;
+    return core === (snapshot.definition.core === true)
+      ? [snapshot]
+      : [{ ...snapshot, definition: { ...snapshot.definition, core: true } }];
+  });
+  const requestedEntry = overrideSelection !== undefined
+    && Object.hasOwn(overrideSelection, "entry")
+    && overrideSelection.entry !== undefined
+    ? overrideSelection.entry
     : baseSelection?.entry ?? null;
   const warnings = [...narrowed.warnings];
-  const entryPhaseId = resolveEntryPhase(requestedEntry, narrowed.names, selectedValues, warnings);
+  const entryPhaseId = resolveEntryPhase(
+    requestedEntry,
+    narrowed.names,
+    entries.map(({ definition }) => definition),
+    warnings,
+  );
   return {
-    registry: {
-      phases: new Map(selectedValues.map((phase) => [phase.name, phase])),
+    registry: Object.freeze({
+      entries: Object.freeze(entries),
       entryPhaseId,
-    },
+    }),
     names: narrowed.names,
     entryPhaseId,
     warnings,
@@ -604,145 +873,20 @@ function resolvePhases(
 function resolveEntryPhase(
   requested: string | null,
   selectedNames: ReadonlySet<string>,
-  selectedPhases: readonly Phase[],
+  selectedPhases: readonly PhaseDefinition[],
   warnings: string[],
 ): string | null {
   const defaultAvailable = selectedNames.has(DEFAULT_PHASE_ID);
-  let entry: string | null;
   if (requested !== null && selectedNames.has(requested)) {
-    entry = requested;
-  } else {
-    if (requested !== null) {
-      warnings.push(`Phase entry "${requested}" is not available and will be skipped.`);
-    }
-    const routable = selectedPhases.filter(isAutoInvocablePhase);
-    entry = defaultAvailable
-      ? DEFAULT_PHASE_ID
-      : routable.length === 1
-        ? routable[0]!.name
-        : null;
+    return requested;
   }
-  return entry;
-}
-
-function warnAll(messages: readonly string[]): void {
-  for (const message of messages) console.warn(message);
-}
-
-function withWarnings<T extends { name: string; core?: boolean }>(
-  selection: ResourceSelection<T>,
-  warnings: readonly string[],
-): ResourceSelection<T> {
-  return {
-    ...selection,
-    warnings: [...warnings, ...selection.warnings],
-  };
-}
-
-function selectedRefs(refs: readonly ResourceRef[], names: readonly string[]): readonly ResourceRef[] {
-  const selected = new Set(names);
-  return refs.filter(({ name }) => selected.has(name));
-}
-
-function findRehydratedResource<T extends { name: string }>(
-  name: string,
-  candidates: readonly T[],
-  candidateRefs: readonly ResourceRef[],
-  pinnedRefs: readonly ResourceRef[],
-): T | undefined {
-  const pinnedSourceId = pinnedRefs.find((ref) => ref.name === name)?.sourceId;
-  if (pinnedSourceId !== undefined) {
-    const exactIndex = candidateRefs.findIndex(
-      (ref) => ref.name === name && ref.sourceId === pinnedSourceId,
-    );
-    if (exactIndex !== -1 && candidates[exactIndex]) {
-      return candidates[exactIndex];
-    }
+  if (requested !== null) {
+    warnings.push(`Phase entry "${requested}" is not available and will be skipped.`);
   }
-  return candidates.find((candidate) => candidate.name === name);
-}
-
-/** Rehydrate non-serializable tool.execute and phase.run functions on a
- * JSON-deserialized ConfigurationSnapshot from the live ResourceRegistry.
- * Returns the original snapshot reference untouched when all functions exist. */
-function rehydrateConfigurationSnapshot(
-  registry: ResourceRegistry,
-  snapshot: ConfigurationSnapshot,
-): ConfigurationSnapshot {
-  const needsToolRehydration = snapshot.resources.tools.some(
-    (tool) => typeof tool.execute !== "function",
-  );
-  const phaseMap = snapshot.resources.phases?.phases;
-  const needsPhaseRehydration =
-    phaseMap instanceof Map
-    && [...phaseMap.values()].some(
-      (phase) => typeof phase.run !== "function" && typeof phase.extensionFactory !== "function",
-    );
-
-  if (!needsToolRehydration && !needsPhaseRehydration) return snapshot;
-
-  const resolved = registry.resolveView(snapshot.resourceView);
-  let toolsChanged = false;
-  const tools = needsToolRehydration
-    ? snapshot.resources.tools.map((tool) => {
-        if (typeof tool.execute === "function") return tool;
-        const live = findRehydratedResource(
-          tool.name,
-          resolved.tools,
-          resolved.refs.tool,
-          snapshot.resources.refs.tool,
-        );
-        if (!live || typeof live.execute !== "function") return tool;
-        toolsChanged = true;
-        return tool.core === true || CORE_TOOL_NAMES.has(tool.name)
-          ? { ...live, core: true }
-          : live;
-      })
-    : snapshot.resources.tools;
-
-  let phasesChanged = false;
-  let phases = snapshot.resources.phases;
-  if (needsPhaseRehydration && phases) {
-    const rehydratedEntries: [string, Phase][] = [];
-    for (const [id, phase] of phases.phases.entries()) {
-      if (typeof phase.run === "function" || typeof phase.extensionFactory === "function") {
-        rehydratedEntries.push([id, phase]);
-        continue;
-      }
-      const live = findRehydratedResource(
-        phase.name,
-        resolved.phases,
-        resolved.refs.phase,
-        snapshot.resources.refs.phase,
-      );
-      if (!live || (typeof live.run !== "function" && typeof live.extensionFactory !== "function")) {
-        rehydratedEntries.push([id, phase]);
-        continue;
-      }
-      phasesChanged = true;
-      rehydratedEntries.push([
-        id,
-        phase.core === true || CORE_PHASE_NAMES.has(phase.name)
-          ? { ...live, core: true }
-          : live,
-      ]);
-    }
-    if (phasesChanged) {
-      phases = {
-        ...phases,
-        phases: new Map(rehydratedEntries),
-      };
-    }
-  }
-
-  if (!toolsChanged && !phasesChanged) return snapshot;
-
-  return {
-    ...snapshot,
-    resources: {
-      ...snapshot.resources,
-      ...(toolsChanged ? { tools } : {}),
-      ...(phasesChanged && phases ? { phases } : {}),
-    },
-  };
+  const routable = selectedPhases.filter(isAutoInvocablePhase);
+  return defaultAvailable
+    ? DEFAULT_PHASE_ID
+    : routable.length === 1
+      ? routable[0]!.name
+      : null;
 }

@@ -7,8 +7,9 @@
 import type { ExtensionAPI } from "@mori-ai/rowan-agent";
 
 export default function customTool(api: ExtensionAPI) {
-  api.tool.register({
+  api.tools.register({
     name: "read_changelog",
+    version: "1.0.0",
     description: "Read the project CHANGELOG.md and return its contents",
     parameters: {
       type: "object",

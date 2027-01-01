@@ -7,7 +7,7 @@ import Type from "typebox";
 import type { StreamFn } from "@mori-ai/models";
 import { AgentRuntime, InMemoryStore } from "../../src/runtime/index";
 import type { AgentId } from "../../src/runtime-events";
-import { createAgentWith } from "../fixtures/configuration";
+import { createAgentWith, initTestRuntime, TEST_SOURCE, testDefinition } from "../fixtures/configuration";
 import { stopResponse } from "./route-test-utils";
 
 async function waitForLines(filePath: string, minLines: number, timeoutMs = 2000): Promise<string[]> {
@@ -32,6 +32,7 @@ test("AgentRuntime writes pi-format session file and passes sessionId to model",
   const tool = {
     name: "lookup",
     description: "Look up a test value.",
+    version: "1",
     parameters: Type.Object({ query: Type.String() }),
     async execute() {
       return { ok: true as const, content: "result text" };
@@ -86,7 +87,7 @@ test("AgentRuntime writes pi-format session file and passes sessionId to model",
   };
 
   const store = new InMemoryStore();
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store,
     concurrency: 1,
     sessionFiles: { dir: tempDir },
@@ -247,7 +248,7 @@ test("AgentRuntime writes nothing when sessionFiles is absent", async () => {
   };
 
   const store = new InMemoryStore();
-  const runtime = await AgentRuntime.init({ store, concurrency: 1 });
+  const runtime = await initTestRuntime({ store, concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, { identity: "test-no-session-files", stream });
     const run = await runtime.run(agentId, "hello", { idempotencyKey: "run-no-files" });
@@ -268,7 +269,7 @@ test("AgentRuntime uses --unknown-- folder and header cwd empty string when run 
   };
 
   const store = new InMemoryStore();
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store,
     concurrency: 1,
     sessionFiles: { dir: tempDir },
@@ -309,7 +310,7 @@ test("at-least-once safety skips existing entries on restart and handles message
   };
 
   const store = new InMemoryStore();
-  let runtime = await AgentRuntime.init({
+  let runtime = await initTestRuntime({
     store,
     concurrency: 1,
     sessionFiles: { dir: tempDir },
@@ -336,10 +337,14 @@ test("at-least-once safety skips existing entries on restart and handles message
   }
 
   // Restart runtime with the same store and directory
-  runtime = await AgentRuntime.init({
+  runtime = await initTestRuntime({
     store,
     concurrency: 1,
+    stream,
     sessionFiles: { dir: tempDir },
+    bootstrap: async (registry) => {
+      await registry.load({ kind: "agent", sourceId: TEST_SOURCE, values: [testDefinition()] });
+    },
   });
 
   try {

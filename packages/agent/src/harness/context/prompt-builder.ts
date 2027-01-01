@@ -82,13 +82,17 @@ export function conversationMessages(messages: readonly Message[]): LlmMessage[]
     if (message.role === "interaction") {
       if (message.toolCallId !== undefined) return [];
       const text = renderInteractionText(message);
+      const leading: LlmContentBlock[] = [];
       if (message.configuration?.notice !== undefined) {
+        leading.push({ type: "text", text: message.configuration.notice });
+      }
+      if (message.contexts && message.contexts.length > 0) {
+        leading.push({ type: "text", text: `<turn_context>\n${buildContextDescription(message.contexts)}\n</turn_context>` });
+      }
+      if (leading.length > 0) {
         return [{
           role: "user",
-          content: [
-            { type: "text", text: message.configuration.notice },
-            { type: "text", text },
-          ],
+          content: [...leading, { type: "text", text }],
         }];
       }
       return [{ role: "user", content: text }];

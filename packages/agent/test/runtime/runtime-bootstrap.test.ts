@@ -5,6 +5,7 @@ import { loadExtensionFromFactory } from "../../src/extensions/loader";
 const tool = (name: string) => ({
   name,
   description: name,
+  version: "1",
   parameters: { type: "object", properties: {} },
   execute: async () => ({ ok: true as const, content: null }),
 });

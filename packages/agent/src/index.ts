@@ -23,6 +23,7 @@ export type {
   HookEvent,
   HookEventType,
   HookHandler,
+  PhaseBehaviorRegistration,
   PhaseRegistration,
   PhaseRunHandler,
   SkillRegistration,
@@ -35,13 +36,22 @@ export type {
 } from "./extensions";
 
 export type {
+  AgentDefinition,
+  PhaseSelection,
+  PhaseSelectionInput,
+} from "./harness/definitions";
+
+export type { Skill } from "./protocol";
+
+export type {
   BeforeToolCall,
   AfterToolCall,
 } from "./runtime/contracts";
 
 export type {
-  Phase,
+  PhaseDefinition,
   PhaseContext,
+  PhaseExecutor,
   PhaseInput,
   PhaseExecutionIdentity,
   PhaseInvocation,

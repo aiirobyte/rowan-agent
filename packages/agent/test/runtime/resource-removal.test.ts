@@ -1,15 +1,16 @@
 import { expect, spyOn, test } from "bun:test";
 import Type from "typebox";
 import type { ProviderCallContext, StreamFn } from "@mori-ai/models";
-import { AgentRuntime, InMemoryStore } from "../../src/runtime/index";
-import type { Phase } from "../../src/harness/phases/types";
-import { createAgentWith, seedResources, configuration } from "../fixtures/configuration";
+import { InMemoryStore } from "../../src/runtime/index";
+import type { TestPhase as Phase } from "../fixtures/configuration";
+import { createAgentWith, initTestRuntime, registerTestStream, seedResources, configuration } from "../fixtures/configuration";
 import { stopResponse } from "./route-test-utils";
 
 const tool = (name: string, core = false) => ({
   name,
   ...(core ? { core: true } : {}),
   description: `${name} tool`,
+  version: "1",
   parameters: Type.Object({}),
   execute: async () => ({ ok: true as const, content: name }),
 });
@@ -31,7 +32,7 @@ const phase = (name: string): Phase => ({
   content: `${name} instructions`,
   filePath: `<${name}>`,
   baseDir: `<${name}>`,
-  skills: [],
+  bundledSkills: [],
 });
 
 const coreToolSnippets = {
@@ -46,7 +47,7 @@ function requestTools(request: { tools?: readonly { name: string }[] }): string[
 }
 
 test("Tool selection retains Core for omission, empty, positive-only, and negative-only lists", async () => {
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   const cases = [
     { name: "omitted", tools: undefined, expected: ["read", "bash", "edit", "write", "custom"] },
     { name: "empty", tools: [], expected: ["read", "bash", "edit", "write"] },
@@ -103,7 +104,8 @@ test("Tool selection retains Core for omission, empty, positive-only, and negati
 });
 
 test("Skill, Context, and Phase selections use the same Core-retaining rule", async () => {
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const store = new InMemoryStore();
+  const runtime = await initTestRuntime({ store, concurrency: 1 });
   try {
     const create = async (
       name: string,
@@ -122,29 +124,27 @@ test("Skill, Context, and Phase selections use the same Core-retaining rule", as
         contexts: selection.contexts,
         phases: { entry: null, select: selection.phaseIds },
       };
-      const view = await seedResources(runtime, {
+      await seedResources(runtime, {
         agents: [definition],
         skills: [skill("alpha"), skill("beta")],
         phases: [phase("review")],
       });
+      registerTestStream(runtime, stream);
       const config = configuration({
-        identity: name,
         definition: name,
-        view,
         model: { provider: "test", id: "model" },
         contexts: [
           { name: "project", value: { id: "p" } },
           { name: "secret", value: { id: "s" } },
         ],
-        stream,
       });
-      const snapshot = runtime.resolveConfiguration(config);
       const agentId = await runtime.createAgent(config, { idempotencyKey: `${name}-agent` });
       const run = await runtime.run(agentId, "go", { idempotencyKey: `${name}-run` });
       await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
+      const snapshot = (store.exportState().configSnapshots ?? []).filter(([, entry]) => entry.agentId === agentId).at(-1)![1].snapshot;
       return {
         system,
-        phases: [...snapshot.resources.phases!.phases.keys()],
+        phases: snapshot.resources.phases.entries.map(({ definition }) => definition.name),
       };
     };
 
@@ -181,7 +181,8 @@ test("Skill, Context, and Phase selections use the same Core-retaining rule", as
 
 test("Definition Layer can remove inherited resources but cannot restore or widen", async () => {
   const warnings = spyOn(console, "warn").mockImplementation(() => undefined);
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const store = new InMemoryStore();
+  const runtime = await initTestRuntime({ store, concurrency: 1 });
   try {
     let observedTools: string[] = [];
     const stream: StreamFn = async function* (request) {
@@ -196,43 +197,33 @@ test("Definition Layer can remove inherited resources but cannot restore or wide
       skills: ["alpha"],
       phases: { entry: null, select: [] },
     };
-    const view = await seedResources(runtime, {
+    await seedResources(runtime, {
       agents: [definition],
       tools: [tool("keeper"), tool("hidden")],
       skills: [skill("alpha"), skill("beta")],
       phases: [phase("review")],
     });
+    registerTestStream(runtime, stream);
     const agentId = await runtime.createAgent(configuration({
-      identity: "layer-removal-v1",
       definition: definition.name,
-      view,
       model: { provider: "test", id: "model" },
-      stream,
     }), { idempotencyKey: "layer-removal-agent" });
-    const baseConfig = configuration({
-      identity: "layer-removal-v2",
+    const config = configuration({
       definition: definition.name,
-      view,
       model: { provider: "test", id: "model" },
-      stream,
-    });
-    const config = {
-      ...baseConfig,
-      definition: {
-        name: definition.name,
-        layer: {
-          tools: ["-keeper"],
-          skills: ["-alpha"],
-          phases: { entry: null, select: ["-compact"] },
-        },
+      overrides: {
+        tools: ["-keeper"],
+        skills: ["-alpha"],
+        phases: { entry: null, select: ["-compact"] },
       },
-    };
+    });
     await runtime.updateAgentConfig(agentId, config, { idempotencyKey: "layer-removal-update" });
 
     const run = await runtime.run(agentId, "go", { idempotencyKey: "layer-removal-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(observedTools).toEqual(["read", "bash", "edit", "write"]);
-    expect([...runtime.resolveConfiguration(config).resources.phases!.phases.keys()])
+    const snapshot = (store.exportState().configSnapshots ?? []).filter(([, entry]) => entry.agentId === agentId).at(-1)![1].snapshot;
+    expect(snapshot.resources.phases.entries.map(({ definition }) => definition.name))
       .toEqual(["default", "stop"]);
     expect(warnings.mock.calls.some(([message]) =>
       String(message).includes('Tool "hidden"'))).toBe(false);
@@ -244,7 +235,7 @@ test("Definition Layer can remove inherited resources but cannot restore or wide
 
 test("Definition Layer cannot restore a Tool removed by its parent", async () => {
   const warnings = spyOn(console, "warn").mockImplementation(() => undefined);
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     let observedTools: string[] = [];
     const stream: StreamFn = async function* (request) {
@@ -257,24 +248,16 @@ test("Definition Layer cannot restore a Tool removed by its parent", async () =>
       prompt: "Parent removed.",
       tools: ["-keeper"],
     };
-    const view = await seedResources(runtime, {
+    await seedResources(runtime, {
       agents: [definition],
       tools: [tool("keeper")],
     });
-    const baseConfig = configuration({
-      identity: "parent-removed-v1",
+    registerTestStream(runtime, stream);
+    const agentId = await runtime.createAgent(configuration({
       definition: definition.name,
-      view,
       model: { provider: "test", id: "model" },
-      stream,
-    });
-    const agentId = await runtime.createAgent({
-      ...baseConfig,
-      definition: {
-        name: definition.name,
-        layer: { tools: ["keeper"] },
-      },
-    }, { idempotencyKey: "parent-removed-agent" });
+      overrides: { tools: ["keeper"] },
+    }), { idempotencyKey: "parent-removed-agent" });
 
     const run = await runtime.run(agentId, "go", { idempotencyKey: "parent-removed-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
@@ -298,7 +281,7 @@ test("A Phase can remove Tools but cannot add back an Agent-removed Tool", async
       return { message: "done", route: "stop" };
     },
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "phase-resource-removal-v1",
@@ -351,7 +334,7 @@ test("removing a same-name Core Tool replacement never restores the built-in or 
     secondRequestMessages = JSON.stringify(request.messages);
     yield { type: "done", response: stopResponse("done") };
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await createAgentWith(runtime, {
       identity: "removed-core-replacement",

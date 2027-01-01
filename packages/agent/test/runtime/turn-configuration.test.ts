@@ -7,16 +7,15 @@ import Type from "typebox";
 import type { LlmRequest, StreamFn } from "@mori-ai/models";
 import {
   AgentRuntime,
-  InMemoryConfigProvider,
   InMemoryStore,
   SqliteStore,
-  type AgentConfiguration,
+  type AgentConfig,
 } from "../../src/runtime/index";
 import type { AgentDefinition } from "../../src/harness/definitions";
-import type { Phase } from "../../src/harness/phases/types";
+import type { TestPhase as Phase } from "../fixtures/configuration";
 import type { AgentId, Message } from "../../src/runtime-events";
 import { loadExtensionFromFactory } from "../../src/extensions/loader";
-import { configuration, testDefinition, TEST_SOURCE } from "../fixtures/configuration";
+import { configuration, initTestRuntime, registerTestStream, testDefinition, TEST_SOURCE } from "../fixtures/configuration";
 import { stopResponse } from "./route-test-utils";
 
 const NOTICE_START = "<configuration_update>";
@@ -65,6 +64,7 @@ function tool(name: string, execute?: (args: any) => Promise<any>) {
   return {
     name,
     description: `${name} tool`,
+    version: "1",
     parameters: Type.Object({}),
     execute: execute ?? (async () => ({ ok: true as const, content: name })),
   };
@@ -120,35 +120,12 @@ function toolCallResponse(id: string, name: string) {
   };
 }
 
-const ALL_SOURCES = {
-  agents: [TEST_SOURCE],
-  tools: [TEST_SOURCE, "rowan.extensions"],
-  skills: [TEST_SOURCE, "rowan.extensions"],
-  phases: [TEST_SOURCE, "rowan.extensions"],
-} as const;
-
-class LossySnapshotConfigProvider extends InMemoryConfigProvider {
-  private readonly lossy = new Set<string>();
-
-  markLossy(token: string): void {
-    this.lossy.add(token);
-  }
-
-  override async resolve(input: Parameters<InMemoryConfigProvider["resolve"]>[0]) {
-    const resolution = await super.resolve(input);
-    if (resolution.kind === "available" && this.lossy.has(input.token)) {
-      return { kind: "available" as const, config: JSON.parse(JSON.stringify(resolution.config)) };
-    }
-    return resolution;
-  }
-}
-
 async function createAgent(
   runtime: AgentRuntime,
   input: Readonly<{
     identity: string;
     stream: StreamFn;
-    model?: AgentConfiguration["model"];
+    model?: AgentConfig["model"];
     definition?: Partial<AgentDefinition>;
     tools?: ReturnType<typeof tool>[];
     skills?: ReturnType<typeof skill>[];
@@ -158,13 +135,12 @@ async function createAgent(
   const definition = testDefinition(input.definition);
   await seedAgentResources(runtime, { ...input, definition });
   const config = configuration({
-    identity: input.identity,
     definition: definition.name,
-    view: ALL_SOURCES,
     model: input.model ?? { provider: "test", id: "model-a" },
-    stream: input.stream,
   });
+  registerTestStream(runtime, input.stream);
   const agentId = await runtime.createAgent(config, { idempotencyKey: `${input.identity}-agent` });
+  registerTestStream(runtime, input.stream, String(agentId));
   return { agentId, config, definition };
 }
 
@@ -210,7 +186,16 @@ test("a configuration change made while a Turn streams leaves that Turn alone", 
     requestsB.push(request);
     yield* finalStream("finished")({ model: { provider: "test", id: "model-b" } } as LlmRequest);
   });
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await AgentRuntime.init({
+    store: new InMemoryStore(),
+    concurrency: 1,
+    resources: () => [TEST_SOURCE, []],
+    resolveModelStream: ({ model }) => ({
+      kind: "available",
+      model,
+      stream: model.id === "model-b" ? streamB : streamA,
+    }),
+  });
   try {
     const { agentId, config } = await createAgent(runtime, {
       identity: "turn-in-flight",
@@ -222,11 +207,8 @@ test("a configuration change made while a Turn streams leaves that Turn alone", 
     if (requestsA.length === 0) throw new Error(JSON.stringify(await first.snapshot()));
 
     await runtime.updateAgentConfig(agentId, configuration({
-      identity: "turn-in-flight",
       definition: config.definition,
-      view: ALL_SOURCES,
       model: { provider: "test", id: "model-b" },
-      stream: streamB,
     }), { idempotencyKey: "switch-to-b" });
     await runtime.load({ kind: "tool", sourceId: TEST_SOURCE, values: [tool("probe"), tool("added")] });
     release();
@@ -251,14 +233,13 @@ test("a configuration change made while a Turn streams leaves that Turn alone", 
   }
 });
 
-test("a lossy stored prefix snapshot does not fail a new Turn", async () => {
-  const configs = new LossySnapshotConfigProvider();
+test("a JSON-round-tripped prefix snapshot keeps its configuration notice", async () => {
   const requests: LlmRequest[] = [];
   const stream: StreamFn = async function* (request) {
     requests.push(request);
     yield* finalStream("done")(request);
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), configs, concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1, stream });
   try {
     const { agentId } = await createAgent(runtime, {
       identity: "lossy-prefix",
@@ -269,9 +250,7 @@ test("a lossy stored prefix snapshot does not fail a new Turn", async () => {
       .resolves.toMatchObject({ type: "completed" });
     const firstUser = (await runtime.history(agentId)).find((message) =>
       message.role === "user" && message.content === "first");
-    const token = firstUser?.configuration?.token;
-    if (!token) throw new Error("Expected a prefix Config Token.");
-    configs.markLossy(token);
+    expect(firstUser?.configuration?.token).toBeDefined();
 
     await runtime.load({ kind: "tool", sourceId: TEST_SOURCE, values: [tool("base"), tool("added")] });
     await expect((await runtime.run(agentId, "second", { idempotencyKey: "lossy-r2" })).wait())
@@ -281,8 +260,8 @@ test("a lossy stored prefix snapshot does not fail a new Turn", async () => {
     expect(toolNames(requests[1]!)).toContain("added");
     const secondUser = (await runtime.history(agentId)).find((message) =>
       message.role === "user" && message.content === "second");
-    expect(secondUser?.configuration?.prefix).toBe(true);
-    expect(noticeOf(secondUser)).toBeUndefined();
+    expect(secondUser?.configuration?.prefix).not.toBe(true);
+    expect(noticeOf(secondUser)).toContain("Tools added: added");
   } finally {
     await runtime.close();
   }
@@ -311,10 +290,11 @@ test("a resource change keeps the prefix bytes and removed Tools wait for compac
     }
     yield* finalStream("three")(request);
   };
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     concurrency: 1,
     sessionFiles: { dir: sessionDir },
+    stream,
   });
   try {
     const { agentId } = await createAgent(runtime, {
@@ -376,7 +356,7 @@ test("nothing is added when nothing changed", async () => {
     requests.push(request);
     yield* finalStream("done")(request);
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1, stream });
   try {
     const { agentId, config } = await createAgent(runtime, { identity: "no-change", stream });
     await expect((await runtime.run(agentId, "one", { idempotencyKey: "one" })).wait()).resolves.toMatchObject({ type: "completed" });
@@ -390,11 +370,8 @@ test("nothing is added when nothing changed", async () => {
     expect(noticeOf(firstUser)).toBeUndefined();
 
     await runtime.updateAgentConfig(agentId, configuration({
-      identity: config.identity,
       definition: config.definition,
-      view: config.resourceView,
       model: config.model,
-      stream,
     }), { idempotencyKey: "identical-update" });
     await expect((await runtime.run(agentId, "three", { idempotencyKey: "three" })).wait()).resolves.toMatchObject({ type: "completed" });
     expect(requests.at(-1)?.system).toBe(requests[0]?.system);
@@ -407,7 +384,6 @@ test("nothing is added when nothing changed", async () => {
 test("after restart a permission inside a Turn keeps its configuration", async () => {
   const directory = await mkdtemp(join(tmpdir(), "rowan-turn-permission-"));
   const filename = join(directory, "runtime.sqlite");
-  const configs = new InMemoryConfigProvider();
   const requestsA: LlmRequest[] = [];
   const requestsB: LlmRequest[] = [];
   const createExtension = () => loadExtensionFromFactory((api) => {
@@ -436,6 +412,11 @@ test("after restart a permission inside a Turn keeps its configuration", async (
     requestsB.push(request);
     yield* finalStream("finished")(request);
   });
+  const resolveModelStream = ({ model }: { model: { provider: string; id: string } }) => ({
+    kind: "available" as const,
+    model,
+    stream: model.id === "model-b" ? streamB : streamA,
+  });
 
   try {
     let runId!: string;
@@ -444,8 +425,9 @@ test("after restart a permission inside a Turn keeps its configuration", async (
     const firstStore = new SqliteStore(filename);
     const firstRuntime = await AgentRuntime.init({
       store: firstStore,
-      configs,
       concurrency: 1,
+      resources: () => [TEST_SOURCE, []],
+      resolveModelStream,
       bootstrap: async (registry) => { await registry.loadExtensions([createExtension()]); },
     });
     try {
@@ -460,11 +442,8 @@ test("after restart a permission inside a Turn keeps its configuration", async (
       runId = run.id;
       await expect(run.wait()).resolves.toMatchObject({ type: "input_required" });
       await firstRuntime.updateAgentConfig(agentId, configuration({
-        identity: "permission-restart",
         definition: created.config.definition,
-        view: ALL_SOURCES,
         model: { provider: "test", id: "model-b" },
-        stream: streamB,
       }), { idempotencyKey: "switch-b" });
     } finally {
       await firstRuntime.close();
@@ -474,8 +453,9 @@ test("after restart a permission inside a Turn keeps its configuration", async (
     const secondStore = new SqliteStore(filename);
     const secondRuntime = await AgentRuntime.init({
       store: secondStore,
-      configs,
       concurrency: 1,
+      resources: () => [TEST_SOURCE, []],
+      resolveModelStream,
       bootstrap: async (registry) => { await registry.loadExtensions([createExtension()]); },
     });
     try {
@@ -505,7 +485,6 @@ test("after restart a permission inside a Turn keeps its configuration", async (
 test("after restart a turn boundary reply uses the new configuration", async () => {
   const directory = await mkdtemp(join(tmpdir(), "rowan-turn-boundary-"));
   const filename = join(directory, "runtime.sqlite");
-  const configs = new InMemoryConfigProvider();
   const requestsA: LlmRequest[] = [];
   const requestsB: LlmRequest[] = [];
   const streamA = modelStream("model-a", async function* (request) {
@@ -516,6 +495,11 @@ test("after restart a turn boundary reply uses the new configuration", async () 
     requestsB.push(request);
     yield* turnBoundaryStream("Answer.")(request);
   });
+  const resolveModelStream = ({ model }: { model: { provider: string; id: string } }) => ({
+    kind: "available" as const,
+    model,
+    stream: model.id === "model-b" ? streamB : streamA,
+  });
 
   try {
     let agentId!: AgentId;
@@ -523,7 +507,7 @@ test("after restart a turn boundary reply uses the new configuration", async () 
     let definition!: AgentDefinition;
     const plan = phase("plan", "Plan phase");
     const firstStore = new SqliteStore(filename);
-    const firstRuntime = await AgentRuntime.init({ store: firstStore, configs, concurrency: 1 });
+    const firstRuntime = await AgentRuntime.init({ store: firstStore, concurrency: 1, resources: () => [TEST_SOURCE, []], resolveModelStream });
     try {
       const created = await createAgent(firstRuntime, {
         identity: "boundary-restart",
@@ -539,11 +523,8 @@ test("after restart a turn boundary reply uses the new configuration", async () 
       expect(firstBoundary).toMatchObject({ type: "input_required" });
       await firstRuntime.load({ kind: "tool", sourceId: TEST_SOURCE, values: [tool("added")] });
       await firstRuntime.updateAgentConfig(agentId, configuration({
-        identity: "boundary-restart",
         definition: created.config.definition,
-        view: ALL_SOURCES,
         model: { provider: "test", id: "model-b" },
-        stream: streamB,
       }), { idempotencyKey: "switch-b" });
     } finally {
       await firstRuntime.close();
@@ -551,7 +532,7 @@ test("after restart a turn boundary reply uses the new configuration", async () 
     }
 
     const secondStore = new SqliteStore(filename);
-    const secondRuntime = await AgentRuntime.init({ store: secondStore, configs, concurrency: 1 });
+    const secondRuntime = await AgentRuntime.init({ store: secondStore, concurrency: 1, resources: () => [TEST_SOURCE, []], resolveModelStream });
     try {
       await seedAgentResources(secondRuntime, { definition, phases: [plan], tools: [tool("added")] });
       const beforeReply = await secondRuntime.getRun(firstRunId as never).snapshot();
@@ -589,16 +570,22 @@ test("a model switch also swaps the stream", async () => {
     seenB.push(request);
     yield* finalStream("b")(request);
   });
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await AgentRuntime.init({
+    store: new InMemoryStore(),
+    concurrency: 1,
+    resources: () => [TEST_SOURCE, []],
+    resolveModelStream: ({ model }) => ({
+      kind: "available",
+      model,
+      stream: model.id === "model-b" ? streamB : streamA,
+    }),
+  });
   try {
     const { agentId, config } = await createAgent(runtime, { identity: "model-switch", stream: streamA });
     await expect((await runtime.run(agentId, "one", { idempotencyKey: "one" })).wait()).resolves.toMatchObject({ type: "completed" });
     await runtime.updateAgentConfig(agentId, configuration({
-      identity: config.identity,
       definition: config.definition,
-      view: config.resourceView,
       model: { provider: "test", id: "model-b" },
-      stream: streamB,
     }), { idempotencyKey: "switch" });
     await expect((await runtime.run(agentId, "two", { idempotencyKey: "two" })).wait()).resolves.toMatchObject({ type: "completed" });
     expect(seenA).toHaveLength(1);
@@ -615,7 +602,7 @@ test("a removed current Phase restarts the Turn at the entry Phase", async () =>
     requests.push(request);
     yield* turnBoundaryStream("waiting")(request);
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1, stream });
   try {
     const { agentId } = await createAgent(runtime, {
       identity: "phase-removed",
@@ -645,7 +632,7 @@ test("a Run suspended in the Phase-less entry Loop starts a new entry Phase", as
     requests.push(request);
     yield* turnBoundaryStream("waiting")(request);
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1, stream });
   try {
     const { agentId, config, definition } = await createAgent(runtime, {
       identity: "entry-loop-gains-entry",
@@ -662,11 +649,8 @@ test("a Run suspended in the Phase-less entry Loop starts a new entry Phase", as
       values: [{ ...definition, phases: { entry: "p", select: ["-default"] } }],
     });
     await runtime.updateAgentConfig(agentId, configuration({
-      identity: config.identity,
       definition: config.definition,
-      view: config.resourceView,
       model: config.model,
-      stream,
     }), { idempotencyKey: "entry-phase-update" });
 
     const reply = await runtime.run(agentId, "reply", { idempotencyKey: "entry-r2" });
@@ -688,7 +672,16 @@ test("answering a turn-boundary interaction starts a new Turn with the notice", 
     requestsB.push(request);
     yield* turnBoundaryStream("Done.")(request);
   });
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await AgentRuntime.init({
+    store: new InMemoryStore(),
+    concurrency: 1,
+    resources: () => [TEST_SOURCE, []],
+    resolveModelStream: ({ model }) => ({
+      kind: "available",
+      model,
+      stream: model.id === "model-b" ? streamB : streamA,
+    }),
+  });
   try {
     const { agentId, config } = await createAgent(runtime, {
       identity: "answer-turn",
@@ -702,11 +695,8 @@ test("answering a turn-boundary interaction starts a new Turn with the notice", 
 
     await runtime.load({ kind: "tool", sourceId: TEST_SOURCE, values: [tool("added")] });
     await runtime.updateAgentConfig(agentId, configuration({
-      identity: config.identity,
       definition: config.definition,
-      view: config.resourceView,
       model: { provider: "test", id: "model-b" },
-      stream: streamB,
     }), { idempotencyKey: "switch" });
     await run.respondInteraction({ interactionId: boundary.interactions[0]!.id, input: "continue" });
     await expect(run.wait()).resolves.toMatchObject({ type: "input_required" });

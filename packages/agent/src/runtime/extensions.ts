@@ -1,10 +1,25 @@
-import { buildContextDescription } from "../harness/context/resource-formatter";
+import { buildSnapshotInstructions } from "./turn-configuration";
 import type { ResolvedAgentContext, AfterToolCall, BeforeToolCall, Tool } from "./contracts";
 import type { ConfigurationSnapshot } from "./configuration-snapshot";
-import type { JsonValue } from "../runtime-events";
-import type { BeforePhaseHook, AfterPhaseHook, BeforePromptHook, AgentContext } from "../loop/types";
+import type { AgentId } from "../runtime-events";
+import type {
+  AfterPhaseHook,
+  BeforePhaseHook,
+  BeforePromptHook,
+  AgentContext,
+  ConfiguredPhase,
+} from "../loop/types";
+import type { PhaseActivationHooks } from "./phase-bindings";
+import type { ResourceRef } from "../harness/resource-validation";
 import type { ToolResult } from "@mori-ai/models";
-import { CORE_TOOL_ORDER, createRuntimeCoreTools } from "./core-tools";
+import { createRuntimeCoreTools } from "./core-tools";
+import {
+  PhaseBindingError,
+  resolvePhaseExecutor,
+  type ActivatedPhase,
+  type PhaseBindingRef,
+  type PhaseBindingRegistry,
+} from "./phase-bindings";
 
 export type ExtensionAssembly = Readonly<{
   context: ResolvedAgentContext;
@@ -15,40 +30,138 @@ export type ExtensionAssembly = Readonly<{
   afterToolCall?: AfterToolCall;
   /** Bind the mutable loop context used by ExtensionAPI context helpers. */
   setContext?: (context: AgentContext) => void;
+  /** Release every Phase activation lease held by this assembly. */
+  dispose(): Promise<void>;
 }>;
+
+export type ExtensionAssemblyOptions = Readonly<{
+  cwd?: string;
+  toolArchiveDir?: string;
+  scope?: import("@mori-ai/models").ScopeRef;
+  agentId?: AgentId;
+  signal?: AbortSignal;
+  phaseBindings?: PhaseBindingRegistry;
+  /** Resolve the live executable Tool for one snapshot binding. */
+  resolveTool?: (binding: PhaseBindingRef, origin: ResourceRef) => Tool | undefined;
+  projectionOnly?: boolean;
+}>;
+
+/** Project declaration-only context from a snapshot without activating behaviours. */
+export function projectSnapshotContext(snapshot: ConfigurationSnapshot): ResolvedAgentContext {
+  const tools: Tool[] = snapshot.resources.tools.map((toolSnapshot) =>
+    unavailableTool(toolSnapshot.definition, toolSnapshot.binding),
+  );
+  const phases = new Map<string, ConfiguredPhase>();
+  for (const snapshotPhase of snapshot.resources.phases.entries) {
+    phases.set(snapshotPhase.definition.name, {
+      ...snapshotPhase.definition,
+      executor: { kind: "model" as const },
+    });
+  }
+  const requestedEntry = snapshot.resources.phases.entryPhaseId;
+  const entryPhaseId = requestedEntry && phases.has(requestedEntry) ? requestedEntry : null;
+  return resolveDefinitionContext(snapshot, tools, { phases, entryPhaseId });
+}
 
 /** Assemble already-activated Runtime-global Extensions for one immutable
  * configuration. No Extension factory is executed here. */
-export function assembleRegisteredExtensions(
+export async function assembleRegisteredExtensions(
   snapshot: ConfigurationSnapshot,
   runner: import("../extensions").ExtensionRunner,
-  options: Readonly<{ toolArchiveDir?: string; scope?: import("@mori-ai/models").ScopeRef }> = {},
-): ExtensionAssembly {
-  // Extension contributions reach this assembly the way every other resource
-  // does: through the Resource View's implicit Extension source. The assembly
-  // never adds a second copy of them.
+  options: ExtensionAssemblyOptions = {},
+): Promise<ExtensionAssembly> {
   const runtimeCoreTools = createRuntimeCoreTools({
-    root: snapshot.cwd,
+    root: options.cwd,
     ...(options.toolArchiveDir ? { archiveDir: options.toolArchiveDir } : {}),
   });
-  const selectedCoreNames = new Set(snapshot.resources.coreToolNames ?? CORE_TOOL_ORDER);
-  const selectedByName = new Map(snapshot.resources.tools.map((tool) => [tool.name, tool]));
-  const builtInNames = new Set(runtimeCoreTools.map(({ name }) => name));
-  const tools = [
-    ...runtimeCoreTools.flatMap((tool) => {
-      if (!selectedCoreNames.has(tool.name)) return [];
-      return [selectedByName.get(tool.name) ?? tool];
-    }),
-    ...snapshot.resources.tools.filter((tool) => tool.core && !builtInNames.has(tool.name)),
-    ...snapshot.resources.tools.filter((tool) => !tool.core),
-  ];
-  const context = resolveDefinitionContext(snapshot, tools, runner, options.scope);
+  const coreByName = new Map(runtimeCoreTools.map((tool) => [tool.name, tool]));
+  const tools: Tool[] = snapshot.resources.tools.map((toolSnapshot): Tool => {
+    const name = toolSnapshot.definition.name;
+    const live = options.resolveTool?.(toolSnapshot.binding, toolSnapshot.origin)
+      ?? (toolSnapshot.origin.sourceId === "rowan.core" ? coreByName.get(name) : undefined);
+    if (!live) {
+      return unavailableTool(toolSnapshot.definition, toolSnapshot.binding);
+    }
+    return {
+      ...toolSnapshot.definition,
+      parameters: live.parameters,
+      version: toolSnapshot.binding.version,
+      ...(live.present ? { present: live.present } : {}),
+      execute: (args, context, signal) => live.execute(args, context, signal),
+    };
+  });
+
+  const activations: ActivatedPhase[] = [];
+  const phases = new Map<string, ConfiguredPhase>();
+  const phaseHooks: PhaseActivationHooks[] = [];
+  try {
+    for (const snapshotPhase of snapshot.resources.phases.entries) {
+      const activated = snapshotPhase.binding && !options.projectionOnly
+        ? await resolvePhaseExecutor(snapshotPhase, options.phaseBindings ?? missingBindings, {
+            agentId: options.agentId ?? "" as AgentId,
+            scope: options.scope ?? [],
+            origin: snapshotPhase.origin,
+            signal: options.signal ?? new AbortController().signal,
+          })
+        : { executor: { kind: "model" as const }, dispose: async () => {} };
+      activations.push(activated);
+      if (activated.hooks) phaseHooks.push(activated.hooks);
+      phases.set(snapshotPhase.definition.name, {
+        ...snapshotPhase.definition,
+        executor: activated.executor,
+      });
+    }
+  } catch (error) {
+    await Promise.allSettled(activations.map((activation) => activation.dispose()));
+    throw error;
+  }
+  const requestedEntry = snapshot.resources.phases.entryPhaseId;
+  const entryPhaseId = requestedEntry && phases.has(requestedEntry) ? requestedEntry : null;
+  const context = resolveDefinitionContext(snapshot, tools, { phases, entryPhaseId });
   return {
     context,
-    beforePhase: (phaseId, input) => runner.emitBeforePhase(phaseId, input),
-    afterPhase: (phaseId, output) => runner.emitAfterPhase(phaseId, output),
-    beforePrompt: (phaseId, input) => runner.emitBeforePrompt(phaseId, input),
-    beforeToolCall: async (input) => {
+    beforePhase: async (phaseId, input) => {
+      let value = input;
+      let abort: import("../runtime-events").Outcome | undefined;
+      let skip: { route: string; message: string } | undefined;
+      for (const hook of phaseHooks) {
+        if (!hook.beforePhase) continue;
+        const result = await hook.beforePhase(phaseId, value);
+        if (result.input) value = result.input;
+        if (result.abort) abort = result.abort;
+        if (result.skip) skip = result.skip;
+      }
+      const result = await runner.emitBeforePhase(phaseId, value);
+      return {
+        ...(result.abort ?? abort ? { abort: result.abort ?? abort } : {}),
+        ...(result.skip ?? skip ? { skip: result.skip ?? skip } : {}),
+        ...(result.input ?? (value !== input ? value : undefined)
+          ? { input: result.input ?? value }
+          : {}),
+      };
+    },
+    afterPhase: async (phaseId, output) => {
+      let current = output;
+      for (const hook of phaseHooks) {
+        if (!hook.afterPhase) continue;
+        const result = await hook.afterPhase(phaseId, current);
+        if (result.output) current = result.output;
+      }
+      return runner.emitAfterPhase(phaseId, current);
+    },
+    beforePrompt: async (phaseId, input) => {
+      let value = input;
+      for (const hook of phaseHooks) {
+        if (hook.beforePrompt) value = await hook.beforePrompt(phaseId, value);
+      }
+      return runner.emitBeforePrompt(phaseId, value);
+    },
+    beforeToolCall: async (input): Promise<import("./contracts").BeforeToolCallDecision> => {
+      for (const hook of phaseHooks) {
+        if (!hook.beforeToolCall) continue;
+        const result = await hook.beforeToolCall(input);
+        if ("interaction" in result || result.allow === false) return result;
+      }
       const decision = await runner.emitBeforeToolCall(input.tool, input.args, {
         runId: input.context.runId,
         agentId: input.context.agentId,
@@ -60,28 +173,68 @@ export function assembleRegisteredExtensions(
         turn: input.context.turn,
         ...(input.context.phase === undefined ? {} : { phase: input.context.phase }),
       });
-      if (decision.interaction !== undefined) {
-        return { interaction: decision.interaction };
+      const raw = decision as {
+        allow?: boolean;
+        reason?: string;
+        interaction?: import("../harness/phases/interactions").RunInteractionRequest;
+      };
+      if (raw.interaction !== undefined) {
+        return { interaction: raw.interaction };
       }
-      return decision.allow ? { allow: true } : { allow: false, reason: decision.reason ?? "Extension hook rejected the Tool." };
+      return raw.allow === false
+        ? { allow: false, reason: raw.reason ?? "Extension hook rejected the Tool." }
+        : { allow: true };
     },
     afterToolCall: async (input) => {
-      return runner.emitAfterToolCall(
-        input.tool,
-        input.result,
-        {
-          runId: input.context.runId,
-          agentId: input.context.agentId,
-          toolCallId: input.context.toolCallId,
-          metadata: input.context.runMetadata,
-          scope: input.context.scope,
-          turn: input.context.turn,
-          ...(input.context.phase === undefined ? {} : { phase: input.context.phase }),
-        },
-      );
+      let result: ToolResult = input.result;
+      for (const hook of phaseHooks) {
+        if (hook.afterToolCall) result = await hook.afterToolCall({ ...input, result });
+      }
+      return runner.emitAfterToolCall(input.tool, result, {
+        runId: input.context.runId,
+        agentId: input.context.agentId,
+        toolCallId: input.context.toolCallId,
+        metadata: input.context.runMetadata,
+        scope: input.context.scope,
+        turn: input.context.turn,
+        ...(input.context.phase === undefined ? {} : { phase: input.context.phase }),
+      });
     },
     setContext: (context) => {
       runner.currentContext = context;
+    },
+    dispose: async () => {
+      const results = await Promise.allSettled(activations.map((activation) => activation.dispose()));
+      const failed = results.find((item): item is PromiseRejectedResult => item.status === "rejected");
+      if (failed) throw failed.reason;
+    },
+  };
+}
+
+const missingBindings: PhaseBindingRegistry = {
+  publish() {},
+  async resolve(ref) {
+    throw new PhaseBindingError(
+      "phase_binding_unavailable",
+      `Phase binding "${ref.kind}:${ref.id}@${ref.version}" is unavailable: no binding registry.`,
+    );
+  },
+  async retireSource() {},
+  async close() {},
+};
+
+function unavailableTool(
+  definition: import("./contracts").ToolDeclaration,
+  binding: PhaseBindingRef,
+): Tool {
+  return {
+    ...definition,
+    version: binding.version,
+    execute: async () => {
+      throw new PhaseBindingError(
+        "tool_binding_unavailable",
+        `Tool "${definition.name}" is unavailable: no live implementation for ${binding.kind}:${binding.id}@${binding.version}.`,
+      );
     },
   };
 }
@@ -89,28 +242,12 @@ export function assembleRegisteredExtensions(
 function resolveDefinitionContext(
   snapshot: ConfigurationSnapshot,
   assembled: readonly Tool[],
-  runner?: import("../extensions").ExtensionRunner,
-  scope?: import("@mori-ai/models").ScopeRef,
+  phases: { phases: Map<string, ConfiguredPhase>; entryPhaseId: string | null },
 ): ResolvedAgentContext {
-  const skills = [...snapshot.resources.skills];
-  // Definition-selected Context goes into the System Prompt. Turn-scoped
-  // host-supplied Contexts (additionalContexts) ride on the turn's user message
-  // instead, keeping the System Prompt stable across turns.
-  const contexts = snapshot.contexts;
-  const selectedPhases = [...(snapshot.resources.phases?.phases.values() ?? [])].map((phase) => {
-    const handler = runner?.getPhaseHandler(phase.name, scope);
-    return handler && !phase.run ? { ...phase, run: handler } : phase;
-  });
-  const phases = new Map(selectedPhases.map((phase) => [phase.name, phase]));
-  const requestedEntry = snapshot.resources.phases?.entryPhaseId ?? null;
-  const entryPhaseId = requestedEntry && phases.has(requestedEntry) ? requestedEntry : null;
   return {
-    systemPrompt: [snapshot.definition.prompt, buildContextDescription(contexts)]
-      .filter((section) => section.length > 0)
-      .join("\n\n"),
+    systemPrompt: buildSnapshotInstructions(snapshot),
     tools: assembled,
-    skills,
-    phases: { phases, entryPhaseId },
-    ...(snapshot.cwd ? { cwd: snapshot.cwd } : {}),
+    skills: [...snapshot.resources.skills],
+    phases,
   };
 }

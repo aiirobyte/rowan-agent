@@ -18,17 +18,13 @@ function responseStream(text: string): StreamFn {
 
 async function configFor(
   runtime: AgentRuntime,
-  identity: string,
+  _identity: string,
   model: ModelRef = { provider: "test", id: "model" },
-  stream?: StreamFn,
 ) {
-  const view = await seedResources(runtime, { agents: [testDefinition()] });
+  await seedResources(runtime, { agents: [testDefinition()] });
   return configuration({
-    identity,
     definition: "test",
-    view,
     model,
-    ...(stream === undefined ? {} : { stream }),
   });
 }
 
@@ -50,6 +46,7 @@ test("durable model resolution supplies contextWindow to automatic compaction", 
   const runtime = await AgentRuntime.init({
     store,
     concurrency: 1,
+    resources: () => ["test.source", []],
     resolveModelStream: (input) => {
       resolverEphemeralValues.push(input.ephemeral);
       return {
@@ -81,6 +78,7 @@ test("durable model resolution retries deferred availability", async () => {
   const runtime = await AgentRuntime.init({
     store: new InMemoryStore(),
     concurrency: 1,
+    resources: () => ["test.source", []],
     resolveModelStream: () => {
       calls += 1;
       return calls === 1
@@ -109,6 +107,7 @@ test("unavailable durable model resolution fails before claimRun or history comm
   const runtime = await AgentRuntime.init({
     store,
     concurrency: 1,
+    resources: () => ["test.source", []],
     resolveModelStream: () => ({ kind: "unavailable", reason: "provider credentials are missing" }),
   });
   try {
@@ -123,22 +122,24 @@ test("unavailable durable model resolution fails before claimRun or history comm
   }
 });
 
-test("explicit snapshot stream takes precedence over the resolver", async () => {
-  let resolverCalls = 0;
+test("pinned model cannot be remapped to a different model on recovery", async () => {
+  const store = new InMemoryStore();
+  let calls = 0;
   const runtime = await AgentRuntime.init({
-    store: new InMemoryStore(),
+    store,
     concurrency: 1,
+    resources: () => ["test.source", []],
     resolveModelStream: () => {
-      resolverCalls += 1;
-      return { kind: "unavailable", reason: "resolver should not be used" };
+      calls += 1;
+      return { kind: "available", model: { provider: "resolved", id: "v1" }, stream: responseStream("ok") };
     },
   });
   try {
-    const agentConfig = await configFor(runtime, "explicit-snapshot-stream", { provider: "test", id: "model" }, responseStream("snapshot stream"));
-    const agentId = await runtime.createAgent(agentConfig, { idempotencyKey: "snapshot-stream-agent" });
-    const run = await runtime.run(agentId, "hello", { idempotencyKey: "snapshot-stream-run" });
+    const agentConfig = await configFor(runtime, "pinned-model", { provider: "test", id: "model" });
+    const agentId = await runtime.createAgent(agentConfig, { idempotencyKey: "pinned-model-agent" });
+    const run = await runtime.run(agentId, "hello", { idempotencyKey: "pinned-model-run" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
-    expect(resolverCalls).toBe(0);
+    expect(calls).toBe(1);
   } finally {
     await runtime.close();
   }
@@ -177,6 +178,7 @@ test("undefined durable and ephemeral resolutions fall back to the model catalog
   const runtime = await AgentRuntime.init({
     store: new InMemoryStore(),
     concurrency: 1,
+    resources: () => ["test.source", []],
     bootstrap: async (registry) => { await registry.loadExtensions([extension]); },
     resolveModelStream: (input) => {
       resolverEphemeralValues.push(input.ephemeral);
@@ -205,6 +207,7 @@ test("available ephemeral model resolution receives ephemeral true", async () =>
   const resolverEphemeralValues: boolean[] = [];
   const runtime = await AgentRuntime.init({
     store: new InMemoryStore(),
+    resources: () => ["test.source", []],
     resolveModelStream: (input) => {
       resolverEphemeralValues.push(input.ephemeral);
       return {
@@ -228,6 +231,7 @@ test("available ephemeral model resolution receives ephemeral true", async () =>
 test("unavailable ephemeral model resolution returns a configuration error", async () => {
   const runtime = await AgentRuntime.init({
     store: new InMemoryStore(),
+    resources: () => ["test.source", []],
     resolveModelStream: () => ({ kind: "unavailable", reason: "provider credentials are missing" }),
   });
   try {
@@ -249,6 +253,7 @@ test("cancelling a queued durable run aborts pending resolveModelStream", async 
   const runtime = await AgentRuntime.init({
     store: new InMemoryStore(),
     concurrency: 1,
+    resources: () => ["test.source", []],
     resolveModelStream: ({ signal }) => new Promise((_, reject) => {
       resolverSignal = signal;
       resolveStarted();
@@ -279,6 +284,7 @@ test("closing the runtime aborts pending durable resolveModelStream", async () =
   const runtime = await AgentRuntime.init({
     store: new InMemoryStore(),
     concurrency: 1,
+    resources: () => ["test.source", []],
     resolveModelStream: ({ signal }) => new Promise((_, reject) => {
       resolverSignal = signal;
       resolveStarted();

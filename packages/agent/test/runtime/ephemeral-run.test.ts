@@ -1,15 +1,14 @@
 import { expect, test } from "bun:test";
 import type { LlmRequest, ProviderCallContext, ProviderStreamFn, StreamFn } from "@mori-ai/models";
 import {
-  AgentRuntime,
   InMemoryStore,
   SqliteStore,
-  type AgentConfiguration,
+  type AgentConfig,
   type DurableStore,
 } from "@mori-ai/rowan-agent/runtime";
 import type { AgentId, EventCursor, RunEvent } from "../../src/runtime-events";
 import { loadExtensionFromFactory } from "../../src/extensions/loader";
-import { configuration, seedResources, testDefinition } from "../fixtures/configuration";
+import { configuration, initTestRuntime, registerTestStream, seedResources, testDefinition } from "../fixtures/configuration";
 import { stopResponse } from "./route-test-utils";
 
 const scope = [{ kind: "tenant", id: "ephemeral-run" }] as const;
@@ -30,15 +29,13 @@ async function persistedCounts(store: DurableStore): Promise<Readonly<{ agents: 
 function ephemeralConfig(
   identity: string,
   view: Awaited<ReturnType<typeof seedResources>>,
-  stream?: StreamFn,
-  model: AgentConfiguration["model"] = { provider: "test", id: "model" },
-): AgentConfiguration {
+  model: AgentConfig["model"] = { provider: "test", id: "model" },
+): AgentConfig {
   return configuration({
     identity,
     definition: "test",
     view,
     model,
-    ...(stream === undefined ? {} : { stream }),
   });
 }
 
@@ -49,7 +46,7 @@ test("ephemeral runtime.run runs end-to-end, streams events, returns messages & 
   ];
 
   for (const [name, store] of stores) {
-    const runtime = await AgentRuntime.init({ store });
+    const runtime = await initTestRuntime({ store });
     try {
       const definition = testDefinition();
       const view = await seedResources(runtime, { agents: [definition] });
@@ -76,9 +73,10 @@ test("ephemeral runtime.run runs end-to-end, streams events, returns messages & 
           },
         };
       };
+      registerTestStream(runtime, stream);
       const agentId = `agent_ephemeral_${name}` as AgentId;
-      const config: AgentConfiguration = {
-        ...ephemeralConfig(`ephemeral-${name}`, view, stream),
+      const config: AgentConfig = {
+        ...ephemeralConfig(`ephemeral-${name}`, view),
         generation: { temperature: 0.25, maxTokens: 128, providerOptions: { trace: "ephemeral" } },
       };
 
@@ -167,7 +165,7 @@ test("durable runs expose messages() and completed RunBoundary.usage on both sto
   ];
 
   for (const [name, store] of stores) {
-    const runtime = await AgentRuntime.init({ store });
+    const runtime = await initTestRuntime({ store });
     try {
       const view = await seedResources(runtime, { agents: [testDefinition()] });
       let call = 0;
@@ -201,7 +199,8 @@ test("durable runs expose messages() and completed RunBoundary.usage on both sto
           },
         };
       };
-      const agentId = await runtime.createAgent(ephemeralConfig(`durable-usage-${name}`, view, stream));
+      registerTestStream(runtime, stream);
+      const agentId = await runtime.createAgent(ephemeralConfig(`durable-usage-${name}`, view));
       const run1 = await runtime.run(agentId, "hi 1", { idempotencyKey: `u1-${name}` });
       const b1 = await run1.wait();
       expect(b1).toMatchObject({
@@ -244,8 +243,9 @@ test("ephemeral runtime.run cleanup completes strictly before wait() resolves an
     yield { type: "done", response: stopResponse("done") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
+    stream,
     bootstrap: async (registry) => {
       await registry.loadExtensions([extension]);
     },
@@ -253,7 +253,7 @@ test("ephemeral runtime.run cleanup completes strictly before wait() resolves an
 
   try {
     const view = await seedResources(runtime, { agents: [testDefinition()] });
-    const run = await runtime.run(ephemeralConfig("cleanup-order", view, stream), "go");
+    const run = await runtime.run(ephemeralConfig("cleanup-order", view), "go");
 
     const observePromise = (async () => {
       for await (const _event of run.observe()) {
@@ -297,10 +297,10 @@ test("ephemeral runtime.run handles timeoutMs, signal abort, cancel(), wait({ si
     yield { type: "done", response: stopResponse("never reached") };
   };
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore() });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), stream });
   try {
     const view = await seedResources(runtime, { agents: [testDefinition()] });
-    const config = ephemeralConfig("ephemeral-cancellation", view, stream);
+    const config = ephemeralConfig("ephemeral-cancellation", view);
 
     // timeoutMs -> failed with typed code: "timeout"
     const timeoutRun = await runtime.run(config, "hang until timeout", { timeoutMs: 25 });
@@ -398,7 +398,7 @@ test("ephemeral runtime.run dispatches registered custom providers and forwards 
     });
   }, process.cwd(), "<test:ephemeral-provider>");
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
     bootstrap: async (registry) => {
       await registry.loadExtensions([extension]);
@@ -409,7 +409,7 @@ test("ephemeral runtime.run dispatches registered custom providers and forwards 
     const view = await seedResources(runtime, { agents: [testDefinition()] });
     const agentId = "agent_custom_ephemeral" as AgentId;
     const run = await runtime.run(
-      ephemeralConfig("ephemeral-custom-provider", view, undefined, {
+      ephemeralConfig("ephemeral-custom-provider", view, {
         provider: "custom-ephemeral-provider",
         id: "custom-model",
       }),
@@ -430,10 +430,10 @@ test("ephemeral runtime.run fails cleanly on input_required", async () => {
     yield { type: "done", response: { content: "I need more information.", stopReason: "end_turn" } };
   };
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore() });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), stream });
   try {
     const view = await seedResources(runtime, { agents: [testDefinition()] });
-    const run = await runtime.run(ephemeralConfig("ephemeral-input-required", view, stream), "ask me");
+    const run = await runtime.run(ephemeralConfig("ephemeral-input-required", view), "ask me");
     await expect(run.wait()).resolves.toMatchObject({
       type: "failed",
       failure: { code: "execution_failed", message: expect.stringMatching(/input_required/) },
@@ -449,10 +449,10 @@ test("ephemeral runtime.run rejects out-of-range timeouts and unsafe agentIds", 
     yield { type: "done", response: { content: "ok", stopReason: "end_turn" } };
   };
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore() });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), stream });
   try {
     const view = await seedResources(runtime, { agents: [testDefinition()] });
-    const config = ephemeralConfig("ephemeral-validation", view, stream);
+    const config = ephemeralConfig("ephemeral-validation", view);
     await expect(runtime.run(config, "too long", { timeoutMs: 2_147_483_648 })).rejects.toBeInstanceOf(RangeError);
     for (const agentId of ["", "../escape", "a/b"]) {
       await expect(runtime.run(config, "unsafe id", { agentId: agentId as AgentId })).rejects.toThrow(/agentId/);
@@ -469,10 +469,10 @@ test("runtime.run rejects malformed 2-arg control phase calls with TypeError", a
     yield { type: "done", response: stopResponse("ok") };
   };
 
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore() });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), stream });
   try {
     const view = await seedResources(runtime, { agents: [testDefinition()] });
-    const agentId = await runtime.createAgent(ephemeralConfig("invalid-2arg", view, stream));
+    const agentId = await runtime.createAgent(ephemeralConfig("invalid-2arg", view));
     await expect(async () => runtime.run(agentId, "hi" as never)).toThrow(TypeError);
     await expect(async () => runtime.run(agentId, {} as never)).toThrow(TypeError);
     await expect(async () => runtime.run(agentId, { phase: "   " } as never)).toThrow(TypeError);
@@ -505,15 +505,16 @@ test("runtime.close awaits in-flight ephemeral run teardown before resolving", a
     yield { type: "done", response: stopResponse("unreachable") };
   };
 
-  const runtime = await AgentRuntime.init({
+  const runtime = await initTestRuntime({
     store: new InMemoryStore(),
+    stream,
     bootstrap: async (registry) => {
       await registry.loadExtensions([extension]);
     },
   });
 
   const view = await seedResources(runtime, { agents: [testDefinition()] });
-  const run = await runtime.run(ephemeralConfig("close-teardown", view, stream), "wait");
+  const run = await runtime.run(ephemeralConfig("close-teardown", view), "wait");
   await started;
   await runtime.close();
   events.push("runtime_close_resolved");

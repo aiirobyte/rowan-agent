@@ -4,13 +4,13 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { StreamFn } from "@mori-ai/models";
-import { AgentRuntime, InMemoryConfigProvider, InMemoryStore, RunInteractionCancelledError, SqliteStore } from "../../src/runtime/index";
+import { type AgentRuntime, InMemoryStore, RunInteractionCancelledError, SqliteStore } from "../../src/runtime/index";
 import type { DurableStore } from "../../src/runtime/index";
 import type { OwnedStore } from "../../src/runtime/contracts";
 import { loadExtensionFromFactory } from "../../src/extensions/loader";
-import type { Phase, PhaseExecution } from "../../src/index";
+import type { PhaseExecution } from "../../src/index";
 import type { AgentId, Message, RunId } from "../../src/runtime-events";
-import { configuration, seedResources, TEST_SOURCE, testDefinition } from "../fixtures/configuration";
+import { configuration, initTestRuntime, seedResources, TEST_SOURCE, testDefinition, toPhaseRegistration, type TestPhase as Phase } from "../fixtures/configuration";
 import { routeResponse, stopResponse } from "./route-test-utils";
 
 type Delegated = Awaited<ReturnType<PhaseExecution["agents"]["delegate"]>>;
@@ -50,11 +50,18 @@ async function setup(options: {
   script?: (execution: PhaseExecution, input: string, runtime: AgentRuntime) => Promise<unknown>;
 }) {
   const store = options.store ?? new InMemoryStore();
-  const configs = new InMemoryConfigProvider();
-  const runtime = await AgentRuntime.init({
+  let parentId!: AgentId;
+  const parentStream = options.parentStream ?? textStream("parent done");
+  const childStream = options.childStream ?? textStream("child done");
+  const resolveModelStream = ({ agentId, model }: { agentId: AgentId; model: { provider: string; id: string } }) => ({
+    kind: "available" as const,
+    model,
+    stream: agentId === parentId ? parentStream : childStream,
+  });
+  const runtime = await initTestRuntime({
     store,
-    configs,
     concurrency: 4,
+    resolveModelStream,
     ...(options.extensions ? { bootstrap: async (registry) => { await registry.loadExtensions(options.extensions!); } } : {}),
   });
   const childPhases = options.childPhases ?? [];
@@ -82,14 +89,12 @@ async function setup(options: {
     definition: "child",
     view,
     model: { provider: "test", id: "model" },
-    stream: options.childStream ?? textStream("child done"),
   });
-  const parentId = await runtime.createAgent(configuration({
+  parentId = await runtime.createAgent(configuration({
     identity: "parent-v1",
     definition: "parent",
     view,
     model: { provider: "test", id: "model" },
-    stream: options.parentStream ?? textStream("parent done"),
   }), { idempotencyKey: "parent-agent" });
   let sequence = 0;
   /** Starts a parent Run; its Phase result is the script's return value. */
@@ -98,14 +103,14 @@ async function setup(options: {
     const boundary = await run.wait();
     return { run, boundary };
   };
-  const restart = () => AgentRuntime.init({
+  const restart = () => initTestRuntime({
     store,
-    configs,
     concurrency: 4,
+    resolveModelStream,
     bootstrap: async (registry) => {
       if (options.extensions) await registry.loadExtensions(options.extensions);
       await registry.load({ kind: "agent", sourceId: TEST_SOURCE, values: definitions });
-      await registry.load({ kind: "phase", sourceId: TEST_SOURCE, values: [launch, ...childPhases] });
+      await registry.load({ kind: "phase", sourceId: TEST_SOURCE, values: [launch, ...childPhases].map(toPhaseRegistration) });
     },
   });
   return { runtime, store, parentId, childConfiguration, parentRun, view, restart };
@@ -405,7 +410,7 @@ test("the outcome is delivered once even when the consumer replays the whole log
     database.close();
 
     const store = new SqliteStore(filename);
-    const runtime = await AgentRuntime.init({ store, concurrency: 4 });
+    const runtime = await initTestRuntime({ store, concurrency: 4 });
     try {
       await settle(400);
       const reports = reportsOf(await userMessages(runtime, parentId), "rowan.child-outcome");
@@ -426,6 +431,7 @@ function permissionExtension() {
     api.tools.register({
       name: "file_writer",
       description: "Write a file",
+      version: "1",
       parameters: { type: "object", properties: { path: { type: "string" } } },
       execute: async () => ({ content: [{ type: "text", text: "written" }] }),
     });
@@ -505,7 +511,11 @@ test("owner loss during a held child Tool Call reports the failure to its parent
   let recovered: AgentRuntime | undefined;
   try {
     const owned = (fixture.runtime as unknown as { owned: OwnedStore }).owned;
-    const child = await owned.createAgentWithConfiguration({ idempotencyKey: "held-child", parentAgentId: fixture.parentId });
+    const child = await owned.createAgentWithConfiguration({
+      idempotencyKey: "held-child",
+      parentAgentId: fixture.parentId,
+      configuration: { definition: "child", model: { provider: "test", id: "model" } },
+    });
     const childRun = await owned.createRun({ agentId: child.id, input: "write it", idempotencyKey: "held-child-run" });
     const claimed = await owned.claimRun({ runId: childRun.id, expectedRevision: childRun.revision });
     const reserved = await owned.reserveToolCall({
@@ -581,8 +591,9 @@ test("a child's parentAgentId persists in both durable stores", async () => {
   try {
     for (const store of [new InMemoryStore(), new SqliteStore(join(directory, "runtime.sqlite"))]) {
       const first = await store.openOwner({ ownerId: "owner-1", leaseMs: 10_000 });
-      const parent = await first.createAgentWithConfiguration({ idempotencyKey: "parent" });
-      const child = await first.createAgentWithConfiguration({ idempotencyKey: "child", parentAgentId: parent.id });
+      const defaultCfg = { definition: "test", model: { provider: "test", id: "model" } } as const;
+      const parent = await first.createAgentWithConfiguration({ idempotencyKey: "parent", configuration: defaultCfg });
+      const child = await first.createAgentWithConfiguration({ idempotencyKey: "child", parentAgentId: parent.id, configuration: defaultCfg });
       expect(child.parentAgentId).toBe(parent.id);
       await first.sealAndReleaseOwner();
 
@@ -590,7 +601,7 @@ test("a child's parentAgentId persists in both durable stores", async () => {
       const agents = await second.listAgents();
       expect(agents.find(({ id }) => id === child.id)?.parentAgentId).toBe(parent.id);
       expect(agents.find(({ id }) => id === parent.id)?.parentAgentId).toBeUndefined();
-      await expect(second.createAgentWithConfiguration({ idempotencyKey: "child", parentAgentId: parent.id })).resolves.toMatchObject({ id: child.id, parentAgentId: parent.id });
+      await expect(second.createAgentWithConfiguration({ idempotencyKey: "child", parentAgentId: parent.id, configuration: defaultCfg })).resolves.toMatchObject({ id: child.id, parentAgentId: parent.id });
       await second.sealAndReleaseOwner();
       if (store instanceof SqliteStore) store.close();
     }

@@ -5,12 +5,12 @@ import {
   RunInteractionCancelledError,
   createRunInteractionDriver,
 } from "../../src/harness/phases/interactions";
-import type { Phase } from "../../src/harness/phases/types";
+import type { TestPhase as Phase } from "../fixtures/configuration";
 import type { ExecutionState } from "../../src/loop/types";
 import type { Message } from "../../src/runtime-events";
 import { renderInteractionText } from "../../src/runtime/model-context";
 import { conversationMessages } from "../../src/harness/context/prompt-builder";
-import { createPhaseAgent } from "../fixtures/configuration";
+import { createPhaseAgent, initTestRuntime } from "../fixtures/configuration";
 
 function agent(
   runtime: AgentRuntime,
@@ -48,7 +48,7 @@ test("a Phase can suspend on multiple interactions and resume after each answer"
       };
     },
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await agent(
       runtime,
@@ -111,7 +111,7 @@ test("an auto-identified interaction keeps its identity across resume", async ()
       };
     },
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await agent(
       runtime,
@@ -235,7 +235,7 @@ test("one of two interactions answered keeps waiting and cancelling the second r
       };
     },
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await agent(
       runtime,
@@ -293,7 +293,7 @@ test("new Agent Input marks all pending interactions replied, commits user messa
       };
     },
   };
-  const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
+  const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const agentId = await agent(
       runtime,

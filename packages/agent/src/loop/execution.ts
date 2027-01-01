@@ -9,8 +9,7 @@ import type {
 import type { AssistantContent, Message, ToolMessageContent, ToolResultRecord } from "../runtime-events";
 import type { PhaseOutput, PhaseContext, PhaseStatus } from "../harness/phases/types";
 import type { RunInteractionDriver } from "../harness/phases/interactions";
-import type { AgentConfiguration } from "../runtime/configuration-snapshot";
-import type { UserInput } from "../runtime/contracts";
+import type { AgentConfig, UserInput } from "../runtime/contracts";
 import type { AgentId, JsonObject, RunId } from "../runtime-events";
 
 export type { PhaseOutput };
@@ -87,7 +86,7 @@ export type DelegateOptions = Readonly<{
   /** A child to continue; omitted, a new child is created. */
   agentId?: AgentId;
   /** Builds the new child's configuration; called only when creating. */
-  create: () => AgentConfiguration | Promise<AgentConfiguration>;
+  create: () => AgentConfig | Promise<AgentConfig>;
   input: UserInput;
   /** Agent metadata and the first Run's metadata when creating; Run metadata when continuing. */
   metadata?: JsonObject;

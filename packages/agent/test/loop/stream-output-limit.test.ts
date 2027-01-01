@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import type { StreamFn } from "@mori-ai/models";
 import { invokeModel, type ModelInvokerInput } from "../../src/loop/stream-collector";
 import type { PhaseMessageManager } from "../../src/loop/execution";
-import type { AgentConfig } from "../../src/loop/types";
+import type { LoopConfig } from "../../src/loop/types";
 
 // These streams never read their provider context.
 const callContext = {} as ModelInvokerInput["callContext"];
@@ -34,7 +34,7 @@ test("model collection rejects an unbounded streamed response before it exhausts
     stream,
     context: { systemPrompt: "Test", messages: [], tools: [], skills: [] },
     execution: { agentId: "agt_test", runId: "run_test", executionId: "exec_test" },
-  } as AgentConfig;
+  } as LoopConfig;
 
   await expect(invokeModel({
     config,
@@ -83,7 +83,7 @@ test("model collection persists a thinking-only response", async () => {
     stream,
     context: { systemPrompt: "Test", messages: [], tools: [], skills: [] },
     execution: { agentId: "agt_test", runId: "run_test", executionId: "exec_test" },
-  } as AgentConfig;
+  } as LoopConfig;
 
   const result = await invokeModel({
     config,

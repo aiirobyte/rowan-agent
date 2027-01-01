@@ -1,5 +1,5 @@
 import { contentBlocksToMessageContent } from "./messages";
-import type { AgentConfig } from "./types";
+import type { LoopConfig } from "./types";
 import type {
   AssistantMessagePartial,
   LlmRequest,
@@ -21,7 +21,7 @@ import type { RunId } from "../runtime-events";
 const MAX_STREAMED_OUTPUT_CHARACTERS = 1024 * 1024;
 
 export type ModelInvokerInput = {
-  config: AgentConfig;
+  config: LoopConfig;
   message: PhaseMessageManager;
   request: LlmRequest;
   phaseId: string;
@@ -102,7 +102,7 @@ type StreamCollectionResult = ModelInvokeOutput & {
 };
 
 async function collectStreamResult(input: {
-  config: AgentConfig;
+  config: LoopConfig;
   message: PhaseMessageManager;
   events: AsyncIterable<LlmStreamEvent>;
   metadataPhase: string;

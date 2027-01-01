@@ -7,10 +7,10 @@ import type { ExtensionAPI } from "@mori-ai/rowan-agent";
 
 export default async function reviewPhase(api: ExtensionAPI) {
   // The path is resolved relative to this extension file's directory.
-  await api.phase.register("./quick-review");
+  await api.phases.register("./quick-review");
 
   // ── Hook into phase lifecycle ──────────────────────────────────────────
-  api.on("before_phase", (event) => {
+  api.hooks.on("before_phase", (event) => {
     if (event.phaseId === "quick-review") {
       console.log("[review-phase] starting quick review");
     }

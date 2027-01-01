@@ -92,7 +92,7 @@ export interface PhaseContext {
   /** Durable Run identity for cross-store integrations and idempotent commands. */
   readonly execution: PhaseExecutionIdentity;
   /** Additional guideline bullets appended to the system prompt */
-  promptGuidelines?: string[];
+  promptGuidelines?: readonly string[];
   /** Text to append after the system prompt */
   appendSystemPrompt?: string;
 }
@@ -208,33 +208,21 @@ export interface PhaseFrontmatter {
   disableImplicitInvocation?: boolean;
 }
 
-/**
- * Phase static configuration — describes what a phase is, not how it runs.
- */
-export interface PhaseConfig {
-  name: string;
-  description: string;
-  tools?: string[];
-  target?: string;
-  promptGuidelines?: string[];
-  filePath?: string;
-  baseDir?: string;
-  content: string;
-  input?: PhaseInput;
-  disableAutoInvocation?: boolean;
-  disableImplicitInvocation?: boolean;
-  metadata?: Readonly<Record<string, JsonValue>>;
-}
-
 export type PhaseRunHandler = (
   context: PhaseContext,
   execution: PhaseExecution,
 ) => Promise<PhaseOutput | void> | PhaseOutput | void;
 
+/** Executor selected for one Phase declaration at Run time. */
+export type PhaseExecutor =
+  | Readonly<{ kind: "model" }>
+  | Readonly<{ kind: "handler"; run: PhaseRunHandler }>;
+
 /**
- * Loaded Phase object
+ * Pure Phase declaration. Contains data only — executable behaviour is bound
+ * by the Runtime through a three-field binding reference.
  */
-export interface Phase {
+export type PhaseDefinition = Readonly<{
   /** Unique phase identity and display name. */
   name: string;
   /** Rowan-owned built-in Phase; built-ins are never filtered or disabled. */
@@ -242,13 +230,13 @@ export interface Phase {
   /** Description */
   description: string;
   /** Restricted tools (undefined = all tools available) */
-  tools?: string[];
-  /** Skills bundled directly inside this phase directory. Inline phases may omit this (equivalent to []). */
-  skills?: Skill[];
+  tools?: readonly string[];
+  /** Skills bundled inside this phase's `skills/<id>/SKILL.md` container. */
+  bundledSkills?: readonly Skill[];
   /** Forced next phase */
   target?: string;
   /** Additional system-prompt guidance while this Phase is in the auto route catalog. */
-  promptGuidelines?: string[];
+  promptGuidelines?: readonly string[];
   /** Structural JSON-safe input defaults */
   input?: PhaseInput;
   /** If true, phase gets a fresh context when executed in parallel */
@@ -266,18 +254,4 @@ export interface Phase {
   /** Do not expose this Phase to direct user invocation. */
   disableImplicitInvocation?: boolean;
   metadata?: Readonly<Record<string, JsonValue>>;
-  /** Extension factory function used for Extension Phase execution. */
-  extensionFactory?: import("../../extensions/api").ExtensionFactory;
-  /** Direct run function */
-  run?: PhaseRunHandler;
-}
-
-/**
- * Phase registry containing all loaded phases
- */
-export interface PhaseRegistry {
-  /** Map of phase name to Phase object */
-  phases: Map<string, Phase>;
-  /** Resolved entry Phase name, or null when no Phase machine is entered. */
-  entryPhaseId: string | null;
-}
+}>;
