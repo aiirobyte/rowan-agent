@@ -396,7 +396,7 @@ test("SqliteStore rehydrates phase.run across cold restart", async () => {
     const snapshot = firstRuntime.resolveConfiguration({
       identity: "cold-restart-phase-v1",
       prompt: "Use custom phase.",
-      phases: { entryPhaseId: "custom_phase", phaseIds: ["custom_phase"] },
+      phases: { entry: "custom_phase", select: ["custom_phase"] },
       resourceView: { phases: ["custom-phases"] },
       model: { provider: "test", id: "model" },
     });

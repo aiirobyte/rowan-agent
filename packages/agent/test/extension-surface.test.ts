@@ -321,8 +321,8 @@ export default function(api) {
       phases: [phase],
       definition: {
         phases: {
-          entryPhaseId: "ext-phase",
-          phaseIds: ["ext-phase"],
+          entry: "ext-phase",
+          select: ["ext-phase"],
         },
       },
       options: { idempotencyKey: "agent-ext-phase-idempotent" },
@@ -411,7 +411,7 @@ test("Extension Phase with no execute handler runs as model Phase", async () => 
       identity: "agent-fallback",
       stream,
       phases: [phase],
-      definition: { phases: { entryPhaseId: "model-fallback-phase", phaseIds: ["model-fallback-phase"] } },
+      definition: { phases: { entry: "model-fallback-phase", select: ["model-fallback-phase"] } },
       options: { idempotencyKey: "agent-fallback-key" },
     });
 
@@ -472,7 +472,7 @@ test("Simple run Phase still works", async () => {
       identity: "agent-simple",
       stream: async function* () { yield { type: "done" }; },
       phases: [phase],
-      definition: { phases: { entryPhaseId: "simple-run-phase", phaseIds: ["simple-run-phase"] } },
+      definition: { phases: { entry: "simple-run-phase", select: ["simple-run-phase"] } },
       options: { idempotencyKey: "agent-simple-key" },
     });
 
@@ -576,8 +576,8 @@ test("Extension Phase registered in a non-Global Scope resolves handler when Run
     // Create agent with resourceView pointing to the scoped extension source
     const def = testDefinition({
       phases: {
-        entryPhaseId: "scoped-ext-phase",
-        phaseIds: ["scoped-ext-phase"],
+        entry: "scoped-ext-phase",
+        select: ["scoped-ext-phase"],
       },
     });
     await runtime.load({ kind: "agent", sourceId: "test-agents", values: [def] });

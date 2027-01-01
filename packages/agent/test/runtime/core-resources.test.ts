@@ -127,7 +127,7 @@ test("host Core resources survive Phase-local filters and enter the automatic ro
         description: "Core phase local filtering",
         prompt: "Run work.",
         tools: [],
-        phases: { entryPhaseId: "work", phaseIds: ["work"] },
+        phases: { entry: "work", select: ["work"] },
       },
       tools: [{
         name: "host_core_tool",
@@ -199,7 +199,7 @@ test("Resolved resources preserve authored and Core Phase invocation policies", 
       name: "test",
       description: "Test",
       prompt: "Test",
-      phases: { entryPhaseId: null, phaseIds: ["review"] },
+      phases: { entry: null, select: ["review"] },
     };
     const view = await seedResources(runtime, {
       agents: [definition],

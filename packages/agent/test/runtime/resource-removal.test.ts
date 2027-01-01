@@ -120,7 +120,7 @@ test("Skill, Context, and Phase selections use the same Core-retaining rule", as
         prompt: "Shared selection.",
         skills: selection.skills,
         contexts: selection.contexts,
-        phases: { entryPhaseId: null, phaseIds: selection.phaseIds },
+        phases: { entry: null, select: selection.phaseIds },
       };
       const view = await seedResources(runtime, {
         agents: [definition],
@@ -194,7 +194,7 @@ test("Definition Layer can remove inherited resources but cannot restore or wide
       prompt: "Layered.",
       tools: ["keeper"],
       skills: ["alpha"],
-      phases: { entryPhaseId: null, phaseIds: [] },
+      phases: { entry: null, select: [] },
     };
     const view = await seedResources(runtime, {
       agents: [definition],
@@ -223,7 +223,7 @@ test("Definition Layer can remove inherited resources but cannot restore or wide
         layer: {
           tools: ["-keeper"],
           skills: ["-alpha"],
-          phases: { entryPhaseId: null, phaseIds: ["-compact"] },
+          phases: { entry: null, select: ["-compact"] },
         },
       },
     };
@@ -307,7 +307,7 @@ test("A Phase can remove Tools but cannot add back an Agent-removed Tool", async
         description: "Phase removal",
         prompt: "Run.",
         tools: ["-read"],
-        phases: { entryPhaseId: "review", phaseIds: ["review"] },
+        phases: { entry: "review", select: ["review"] },
       },
       phases: [review],
       tools: [tool("kept")],

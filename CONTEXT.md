@@ -35,11 +35,18 @@ _Avoid_: Agent Options, Agent Binding, serialized Agent
 
 **Agent Definition**:
 A reusable declarative description containing an Agent's identity, authored
-prompt, optional model, and named Tool, Skill, PhaseRegistry, and Context
-Candidate selections. A host may also attach concrete `bundledSkills` as
-private, parent-wide guidance; those values remain active after Scope Skill
-selection and replace same-name Scope values. It contains no host business
-scope, lifecycle operation, or executable resource closure.
+prompt, optional model, and named Tool, Skill, Phase, and Context Candidate
+selections. `description` defaults to `name` when omitted (an explicit empty
+`description` is still invalid). `phases` accepts a Resource Selection list
+(such as `["review", "-default"]`) or `{ entry, select }`; the normalized
+Definition holds `{ entry?, select? }`. Loading an `AGENT.md` directory also
+loads direct child `skills/<name>/SKILL.md` values (sorted by Skill name) into
+`bundledSkills` as private, parent-wide guidance; a missing, empty, or regular-file
+`skills/` leaves `bundledSkills` unset (a regular-file `skills/` records a skipped
+diagnostic), while sibling `page/`, `phases/`, and `assets/` are ignored. A host
+may also attach concrete `bundledSkills` directly; those values remain active
+after Scope Skill selection and replace same-name Scope values. It contains no
+host business scope, lifecycle operation, or executable resource closure.
 _Avoid_: Agent Context, Capability Allowlist, Agent Configuration
 
 **Definition Metadata**:
@@ -58,8 +65,11 @@ _Avoid_: Catalog, Project Source, Resource Scope
 
 **Resource View**:
 The explicit Source IDs from which Rowan may resolve non-Extension resources
-for one Agent Configuration. Rowan interprets only source visibility; it does
-not know why the host selected those sources.
+for one Agent Configuration. Sources resolve in Resource View order: when two
+Sources contribute the same name, the first Source wins for both values and
+refs (duplicates within one Source still fail with `resource_collision`), and
+`rowan.core` resolves last. Rowan interprets source visibility and this Source
+order; it does not know why the host selected those sources.
 _Avoid_: Host Scope, Candidate Bag, Global Catalog
 
 **Resource Candidate**:
@@ -99,8 +109,11 @@ _Avoid_: Nested Resource Registry, Workflow Bundle, Phase Dependency Graph
 **Definition Layer**:
 An optional declarative layer supplied with a Definition reference that may
 replace the authored prompt or model and narrow Tool, Skill, and Phase selections
-through Resource Selection. It cannot add a Resource Source, Context Candidate,
-executable handler, or a value removed by its parent.
+through Resource Selection. Layer `phases` accepts a Resource Selection list or
+`{ entry, select }`; a list without `entry` keeps the parent's entry, while
+`{ entry: null }` clears it back to default entry resolution. It cannot add a
+Resource Source, Context Candidate, executable handler, or a value removed by
+its parent.
 _Avoid_: Workflow, Child Definition, Capability Grant
 
 **Context Candidate**:

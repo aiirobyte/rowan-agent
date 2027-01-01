@@ -65,11 +65,11 @@ async function setup(options: {
     return { message: "launched", route: "stop", payload: (result ?? null) as never };
   });
   const definitions = [
-    testDefinition({ name: "parent", phases: { entryPhaseId: "launch", phaseIds: ["launch"] } }),
+    testDefinition({ name: "parent", phases: { entry: "launch", select: ["launch"] } }),
     testDefinition({
       name: "child",
       ...(childPhases.length > 0
-        ? { phases: { entryPhaseId: childPhases[0]!.name, phaseIds: childPhases.map(({ name }) => name) } }
+        ? { phases: { entry: childPhases[0]!.name, select: childPhases.map(({ name }) => name) } }
         : {}),
     }),
   ];

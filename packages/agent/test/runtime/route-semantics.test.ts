@@ -24,7 +24,7 @@ function routeAgent(
     ...(phases ? {
       phases: values,
       definition: {
-        phases: { entryPhaseId: phases.entryPhaseId, phaseIds: values.map(({ name }) => name) },
+        phases: { entry: phases.entryPhaseId, select: values.map(({ name }) => name) },
       },
     } : {}),
     ...(tools.length > 0 ? { tools } : {}),
@@ -314,7 +314,7 @@ test("durable runtime rejects configured Phase named previous", async () => {
         name: "test",
         prompt: "test",
         description: "test",
-        phases: { entryPhaseId: "previous", phaseIds: ["previous"] },
+        phases: { entry: "previous", select: ["previous"] },
       },
       resourceView: { agents: [], tools: [], skills: [], phases: [] },
       model: { provider: "test", id: "model" },
@@ -378,8 +378,8 @@ test("auto-invocable Phase guidelines join Tool guidelines once", async () => {
       tools: [guidanceTool],
       definition: {
         phases: {
-          entryPhaseId: "work",
-          phaseIds: ["work", "selectable", "hidden"],
+          entry: "work",
+          select: ["work", "selectable", "hidden"],
         },
       },
       options: { idempotencyKey: "phase-guidelines-agent" },

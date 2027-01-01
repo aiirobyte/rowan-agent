@@ -245,7 +245,7 @@ test("Phase restrictions use the shared warning-aware resolver", async () => {
         name: "reviewer",
         description: "Review the current change.",
         prompt: "Review.",
-        phases: { entryPhaseId: "review", phaseIds: ["review"] },
+        phases: { entry: "review", select: ["review"] },
       },
       phases: [phase],
       tools: [
@@ -279,7 +279,7 @@ test("Definition may explicitly select Rowan's built-in default Phase", async ()
     name: "default-agent",
     description: "Use Rowan's default Phase.",
     prompt: "Respond normally.",
-    phases: { entryPhaseId: "default", phaseIds: [] },
+    phases: { entry: "default", select: [] },
   };
   const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
   try {
@@ -314,7 +314,7 @@ test("Runtime warns and falls back when selected resources and entry Phase names
     description: "Fall back after missing references.",
     prompt: "Use Rowan's default Phase.",
     tools: ["missing-tool"],
-    phases: { entryPhaseId: "missing-entry", phaseIds: [] },
+    phases: { entry: "missing-entry", select: [] },
   };
   const runtime = await AgentRuntime.init({ store: new InMemoryStore(), concurrency: 1 });
   try {
@@ -364,12 +364,12 @@ test("Runtime rejects duplicate executable Tool candidates at registration", asy
   }
 });
 
-test("Runtime rejects a Phase name contributed by both the host and an Extension", async () => {
-  let modelCalls = 0;
+test("Runtime resolves a Phase name contributed by both the host and an Extension from the first Source", async () => {
+  let promptText = "";
   const phase: Phase = {
     name: "review",
     description: "Host review Phase.",
-    content: "Review.",
+    content: "Host review body.",
     filePath: "<test>",
     baseDir: "<test>",
   };
@@ -391,24 +391,19 @@ test("Runtime rejects a Phase name contributed by both the host and an Extension
         name: "duplicate-phase-agent",
         description: "Reject ambiguous Phases.",
         prompt: "Do not invoke the model.",
-        phases: { entryPhaseId: "review", phaseIds: ["review"] },
+        phases: { entry: "review", select: ["review"] },
       },
       phases: [phase],
-      stream: async function* () {
-        modelCalls += 1;
-        yield { type: "done" as const };
+      stream: async function* (request) {
+        promptText = JSON.stringify(request.messages);
+        yield { type: "done" as const, response: stopResponse("done") };
       },
       options: { idempotencyKey: "definition-duplicate-phase-agent" },
     });
     const run = await runtime.run(agentId, "hello", { idempotencyKey: "definition-duplicate-phase-run" });
-    await expect(run.wait()).resolves.toMatchObject({
-      type: "failed",
-      failure: {
-        code: "configuration_unavailable",
-        message: 'Duplicate Phase resource "review" in Resource View.',
-      },
-    });
-    expect(modelCalls).toBe(0);
+    await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
+    expect(promptText).toContain("Host review body.");
+    expect(promptText).not.toContain("Review.\n");
   } finally {
     await runtime.close();
   }
@@ -441,7 +436,7 @@ test("an Input Request continuation remains pinned after the Agent Configuration
         description: "Keep a Run on one snapshot.",
         prompt: `configuration-${revision}`,
         contexts: ["revision_context"],
-        phases: { entryPhaseId: "question", phaseIds: ["question"] },
+        phases: { entry: "question", select: ["question"] },
       }],
       phases: [phase],
     });

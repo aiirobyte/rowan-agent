@@ -44,7 +44,8 @@ export type {
 } from "./runtime/configuration-snapshot";
 export type {
   AgentDefinition,
-  PhaseRegistrySelection,
+  PhaseSelection,
+  PhaseSelectionInput,
 } from "./harness/definitions";
 export type {
   AgentRecord,

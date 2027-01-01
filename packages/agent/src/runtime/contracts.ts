@@ -68,8 +68,8 @@ import type {
 import type { Skill } from "../protocol";
 import type { PhaseRegistry } from "../harness/phases/types";
 import type { RunInteraction, RunInteractionDriver, RunInteractionKind, RunInteractionRequest } from "../harness/phases/interactions";
-import type { PhaseRegistrySelection } from "../harness/definitions";
-import { normalizeInlineAgentFields } from "../harness/definitions";
+import type { PhaseSelectionInput } from "../harness/definitions";
+import { normalizeInlineAgentFields, optionalPhaseSelection } from "../harness/definitions";
 import { normalizeSelectionEntries } from "../harness/resource-selection";
 import {
   normalizeResourceView,
@@ -996,7 +996,7 @@ function normalizeDefinitionLayer(value: unknown): DefinitionLayer {
     model?: ModelRef;
     tools?: readonly string[];
     skills?: readonly string[];
-    phases?: PhaseRegistrySelection;
+    phases?: PhaseSelectionInput;
   } = {};
   for (const field of ["description", "prompt"] as const) {
     const item = value[field];
@@ -1027,19 +1027,8 @@ function normalizeDefinitionLayer(value: unknown): DefinitionLayer {
     layer[field] = normalized.map(({ name, remove }) => remove ? `-${name}` : name);
   }
   if (value.phases !== undefined) {
-    if (!isRecord(value.phases) || !Array.isArray(value.phases.phaseIds)) {
-      throw new TypeError("config.definition.layer.phases must include phaseIds");
-    }
-    if (value.phases.entryPhaseId !== null
-      && (typeof value.phases.entryPhaseId !== "string" || value.phases.entryPhaseId.trim() === "")) {
-      throw new TypeError("config.definition.layer.phases.entryPhaseId must be non-empty or null");
-    }
-    const phaseIds = normalizeSelectionEntries(value.phases.phaseIds, "Phase")
-      .map(({ name, remove }) => remove ? `-${name}` : name);
-    layer.phases = {
-      entryPhaseId: value.phases.entryPhaseId === null ? null : value.phases.entryPhaseId.trim(),
-      phaseIds,
-    };
+    const phases = optionalPhaseSelection(value.phases, "config.definition.layer.phases");
+    if (phases !== undefined) layer.phases = phases;
   }
   return layer;
 }

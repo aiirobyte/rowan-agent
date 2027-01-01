@@ -98,14 +98,14 @@ Phase body.
   }
 });
 
-test("Phases with missing descriptions are skipped by batch loading", async () => {
+test("Phase descriptions default to the Phase name", async () => {
   const root = await createResourceDir("rowan-phase-description-", "PHASE.md", "missing-description");
   try {
     const phasePath = join(root, "missing-description", "PHASE.md");
     await writeFile(phasePath, "---\nname: missing-description\n---\nPhase body.");
 
-    await expect(loadPhase(phasePath)).rejects.toThrow("description is required");
-    expect((await loadPhases(root)).phases.size).toBe(0);
+    expect((await loadPhase(phasePath)).description).toBe("missing-description");
+    expect((await loadPhases(root)).phases.get("missing-description")?.description).toBe("missing-description");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

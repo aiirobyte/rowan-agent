@@ -11,7 +11,7 @@ import {
   type DefinitionLayer,
   type NormalizedAgentConfiguration,
 } from "./configuration-snapshot";
-import type { AgentDefinition } from "../harness/definitions";
+import type { AgentDefinition, PhaseSelection, PhaseSelectionInput } from "../harness/definitions";
 import type { AgentId, ConfigToken, JsonObject } from "../runtime-events";
 import { assertConfigIdentity } from "./config-identity";
 import { CONFIG_TOKEN_BYTES } from "./idempotency";
@@ -183,8 +183,13 @@ function freezeContexts(contexts: readonly { name: string; value: JsonValue }[])
   return Object.freeze(contexts.map((c) => Object.freeze({ name: c.name, value: snapshotJsonValue(c.value) })));
 }
 
-function freezePhasesSelection(phases: { entryPhaseId: string | null; phaseIds: readonly string[] }) {
-  return Object.freeze({ entryPhaseId: phases.entryPhaseId, phaseIds: Object.freeze([...phases.phaseIds]) });
+function freezePhasesSelection(phases: PhaseSelectionInput): PhaseSelectionInput {
+  if (Array.isArray(phases)) return Object.freeze([...phases]);
+  const selection = phases as PhaseSelection;
+  return Object.freeze({
+    ...(selection.entry === undefined ? {} : { entry: selection.entry }),
+    ...(selection.select === undefined ? {} : { select: Object.freeze([...selection.select]) }),
+  });
 }
 
 function freezeSkills(skills: readonly import("../protocol").Skill[]) {

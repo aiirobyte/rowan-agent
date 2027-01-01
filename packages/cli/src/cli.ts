@@ -553,7 +553,7 @@ async function createConfiguredAgent(
     ].join("\n"),
     ...(resources.phases.entryPhaseId === null || phaseIds.length === 0
       ? {}
-      : { phases: { entryPhaseId: resources.phases.entryPhaseId, phaseIds } }),
+      : { phases: { entry: resources.phases.entryPhaseId, select: phaseIds } }),
   };
   const view: ResourceView = {
     agents: [CLI_SOURCE],

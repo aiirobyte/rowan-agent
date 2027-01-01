@@ -528,7 +528,7 @@ test("after restart a turn boundary reply uses the new configuration", async () 
       const created = await createAgent(firstRuntime, {
         identity: "boundary-restart",
         stream: streamA,
-        definition: { phases: { entryPhaseId: "plan", phaseIds: ["plan"] } },
+        definition: { phases: { entry: "plan", select: ["plan"] } },
         phases: [plan],
       });
       definition = created.definition;
@@ -620,7 +620,7 @@ test("a removed current Phase restarts the Turn at the entry Phase", async () =>
     const { agentId } = await createAgent(runtime, {
       identity: "phase-removed",
       stream,
-      definition: { phases: { entryPhaseId: "p", phaseIds: ["p"] } },
+      definition: { phases: { entry: "p", select: ["p"] } },
       phases: [phase("p", "P phase content")],
     });
     await expect((await runtime.run(agentId, "hello", { idempotencyKey: "run-1" })).wait())
@@ -650,7 +650,7 @@ test("a Run suspended in the Phase-less entry Loop starts a new entry Phase", as
     const { agentId, config, definition } = await createAgent(runtime, {
       identity: "entry-loop-gains-entry",
       stream,
-      definition: { phases: { entryPhaseId: null, phaseIds: ["-default"] } },
+      definition: { phases: { entry: null, select: ["-default"] } },
       phases: [phase("p", "P phase content")],
     });
     const first = await runtime.run(agentId, "hello", { idempotencyKey: "entry-r1" });
@@ -659,7 +659,7 @@ test("a Run suspended in the Phase-less entry Loop starts a new entry Phase", as
     await runtime.load({
       kind: "agent",
       sourceId: TEST_SOURCE,
-      values: [{ ...definition, phases: { entryPhaseId: "p", phaseIds: ["-default"] } }],
+      values: [{ ...definition, phases: { entry: "p", select: ["-default"] } }],
     });
     await runtime.updateAgentConfig(agentId, configuration({
       identity: config.identity,
@@ -693,7 +693,7 @@ test("answering a turn-boundary interaction starts a new Turn with the notice", 
     const { agentId, config } = await createAgent(runtime, {
       identity: "answer-turn",
       stream: streamA,
-      definition: { phases: { entryPhaseId: "plan", phaseIds: ["plan"] } },
+      definition: { phases: { entry: "plan", select: ["plan"] } },
       phases: [phase("plan", "Plan phase")],
     });
     const run = await runtime.run(agentId, "hello", { idempotencyKey: "run-1" });

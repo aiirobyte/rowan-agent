@@ -29,7 +29,7 @@ function observeAgent(
     ...(input.tools ? { tools: input.tools } : {}),
     ...(input.phases ? {
       definition: {
-        phases: { entryPhaseId: input.entryPhaseId ?? null, phaseIds: phases.map(({ name }) => name) },
+        phases: { entry: input.entryPhaseId ?? null, select: phases.map(({ name }) => name) },
       },
     } : {}),
     options,

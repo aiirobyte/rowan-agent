@@ -138,6 +138,7 @@ test("SQL-native batched compact prunes 5,000+ consumed events, orphan snapshots
         insertBlob.run("orphan_hash_1", orphanBytes.byteLength, orphanBytes, oldTs);
         // Backdate completed run and existing snapshots so retention cutoff matches.
         rawDb.run("UPDATE runs SET updated_at = ? WHERE id = ?", [oldTs, completedRun.id]);
+        rawDb.run("UPDATE runs SET payload_json = json_set(payload_json, '$.updatedAt', ?) WHERE id = ?", [oldTs, completedRun.id]);
         rawDb.run("UPDATE config_snapshots SET created_at = ?", [oldTs]);
         rawDb.run("UPDATE run_events SET created_at = ?", [oldTs]);
       })();

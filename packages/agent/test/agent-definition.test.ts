@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { parseAgentDefinition } from "../src/runtime";
-import { assertAgentDefinition } from "../src/harness/definitions";
+import { assertAgentDefinition, normalizeAgentDefinition, optionalPhaseSelection } from "../src/harness/definitions";
 
 test("parseAgentDefinition parses the shared declarative fields", () => {
   expect(() => parseAgentDefinition(`---
@@ -9,8 +9,8 @@ description: Review the current change.
 tools: [read, read, bash]
 skills: [testing]
 phases:
-  entryPhaseId: verify
-  phaseIds: [verify, verify]
+  entry: verify
+  select: [verify, verify]
 extensions: [quality]
 contexts: [project_context]
 model: openai/gpt-5
@@ -30,8 +30,8 @@ description: Review the current change.
 tools: [read, read, bash]
 skills: [testing]
 phases:
-  entryPhaseId: verify
-  phaseIds: [verify, verify]
+  entry: verify
+  select: [verify, verify]
 contexts: [project_context]
 model: openai/gpt-5
 ---
@@ -43,7 +43,7 @@ Review the change and report concrete findings.
     prompt: "Review the change and report concrete findings.",
     tools: ["read", "bash"],
     skills: ["testing"],
-    phases: { entryPhaseId: "verify", phaseIds: ["verify"] },
+    phases: { entry: "verify", select: ["verify"] },
     contexts: ["project_context"],
     model: { provider: "openai", id: "gpt-5" },
   });
@@ -67,8 +67,8 @@ description: Select no candidates.
 tools: []
 skills: []
 phases:
-  entryPhaseId: null
-  phaseIds: []
+  entry: null
+  select: []
 contexts: []
 ---
 Use no candidates.
@@ -78,7 +78,7 @@ Use no candidates.
     prompt: "Use no candidates.",
     tools: [],
     skills: [],
-    phases: { entryPhaseId: null, phaseIds: [] },
+    phases: { entry: null, select: [] },
     contexts: [],
   });
 });
@@ -100,11 +100,19 @@ Content.
 `)).toThrow(/valid model reference/i);
   expect(() => parseAgentDefinition(`---
 name: legacy-phases
-description: Legacy phase lists are rejected.
-phases: [verify]
+description: Legacy Phase selection keys are rejected.
+phases:
+  entryPhaseId: verify
 ---
 Content.
-`)).toThrow(/phases/i);
+`)).toThrow(/unknown key "entryPhaseId"/i);
+  expect(() => parseAgentDefinition(`---
+name: empty-phases
+description: Empty Phase selection objects are rejected.
+phases: {}
+---
+Content.
+`)).toThrow(/must not be empty/i);
   expect(() => parseAgentDefinition(`---
 description: Missing name.
 ---
@@ -121,4 +129,36 @@ description: [
 ---
 Content.
 `)).toThrow();
+});
+
+test("optionalPhaseSelection normalizes shorthand lists and object selections", () => {
+  expect(optionalPhaseSelection(["review", "-default"], "phases")).toEqual({ select: ["review", "-default"] });
+  expect(optionalPhaseSelection([], "phases")).toEqual({ select: [] });
+  expect(optionalPhaseSelection({ entry: "review" }, "phases")).toEqual({ entry: "review" });
+  expect(optionalPhaseSelection({ entry: "review", select: ["review"] }, "phases"))
+    .toEqual({ entry: "review", select: ["review"] });
+  expect(optionalPhaseSelection({ entry: null }, "phases")).toEqual({ entry: null });
+  expect(optionalPhaseSelection(undefined, "phases")).toBeUndefined();
+
+  expect(() => optionalPhaseSelection({}, "phases")).toThrow(/must not be empty/);
+  expect(() => optionalPhaseSelection({ entryPhaseId: "review" }, "phases"))
+    .toThrow(/unknown key "entryPhaseId"/);
+  expect(() => optionalPhaseSelection({ phaseIds: ["review"] }, "phases"))
+    .toThrow(/unknown key "phaseIds"/);
+  expect(() => optionalPhaseSelection("review", "phases"))
+    .toThrow(/must be an array or an object/);
+});
+
+test("normalizeAgentDefinition defaults an omitted description to the name", () => {
+  expect(normalizeAgentDefinition({ name: "reviewer" }, "Review the change."))
+    .toEqual({ name: "reviewer", description: "reviewer", prompt: "Review the change." });
+  expect(parseAgentDefinition(`---
+name: reviewer
+---
+Review the change.
+`)).toEqual({ name: "reviewer", description: "reviewer", prompt: "Review the change." });
+  expect(() => normalizeAgentDefinition({ name: "reviewer", description: "" }, "Prompt."))
+    .toThrow(/description/);
+  expect(() => normalizeAgentDefinition({ name: "reviewer", description: "   " }, "Prompt."))
+    .toThrow(/description/);
 });

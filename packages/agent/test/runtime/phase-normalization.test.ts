@@ -28,7 +28,7 @@ function phaseAgent(
     ...(input.skills ? { skills: input.skills } : {}),
     ...(map ? {
       definition: {
-        phases: { entryPhaseId: entry, phaseIds: values.map(({ name }) => name) },
+        phases: { entry: entry, select: values.map(({ name }) => name) },
       },
     } : {}),
     ...(input.options === undefined ? {} : { options: input.options }),

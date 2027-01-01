@@ -153,7 +153,7 @@ export function createPhaseAgent(
     identity: input.identity,
     stream: input.stream,
     phases: values,
-    definition: { phases: { entryPhaseId: input.phases.entryPhaseId, phaseIds: values.map(({ name }) => name) } },
+    definition: { phases: { entry: input.phases.entryPhaseId, select: values.map(({ name }) => name) } },
     ...(input.maxAttempts === undefined ? {} : { maxAttempts: input.maxAttempts }),
     ...(input.options === undefined ? {} : { options: input.options }),
   });

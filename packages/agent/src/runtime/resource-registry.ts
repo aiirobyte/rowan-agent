@@ -1,5 +1,5 @@
 import { stat, readdir } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { AgentDefinition } from "../harness/definitions";
 import { assertAgentDefinition, normalizeAgentDefinition } from "../harness/definitions";
 import { FrontmatterParseError, inferResourceName, loadMarkdown } from "../harness/loader";
@@ -315,15 +315,10 @@ export class ResourceRegistry {
     const values: RegistryValue[] = [];
     for (const source of this.sourcesFor(kind, sourceIds)) {
       for (const value of source.values) {
-        if (names.has(value.name)) {
-          if (source.sourceId === "rowan.core") {
-            continue;
-          }
-          throw new ResourceRegistryError(
-            "resource_collision",
-            `Duplicate ${capitalize(kind)} resource "${value.name}" in Resource View.`,
-          );
-        }
+        // Sources resolve in Resource View order; the first source that
+        // contributes a name wins and later sources, including rowan.core,
+        // only fill in names nothing earlier provided.
+        if (names.has(value.name)) continue;
         names.add(value.name);
         values.push(value);
       }
@@ -340,12 +335,7 @@ export class ResourceRegistry {
     const refs: ResourceRef[] = [];
     for (const source of this.sourcesFor(kind, sourceIds)) {
       for (const value of source.values) {
-        if (seenNames.has(value.name)) {
-          if (source.sourceId === "rowan.core") {
-            continue;
-          }
-          throw new ResourceRegistryError("resource_collision", `Duplicate ${capitalize(kind)} resource "${value.name}" in Resource View.`);
-        }
+        if (seenNames.has(value.name)) continue;
         seenNames.add(value.name);
         refs.push({ kind, sourceId: source.sourceId, name: value.name });
       }
@@ -530,11 +520,13 @@ async function loadDirectoryValue<T extends RegistryValue>(kind: ResourceKind, t
         }
         throw error;
       }
-      return normalizeAgentDefinition(
+      const definition = normalizeAgentDefinition(
         loaded.frontmatter,
         loaded.body,
         { fallbackName: inferResourceName(target, "AGENT.md") },
-      ) as T;
+      );
+      const bundledSkills = await loadBundledSkills(target);
+      return (bundledSkills === undefined ? definition : { ...definition, bundledSkills }) as T;
     }
     case "skill":
       return await loadSkill(target) as T;
@@ -546,6 +538,47 @@ async function loadDirectoryValue<T extends RegistryValue>(kind: ResourceKind, t
         "Tool sources accept inline values only.",
       );
   }
+}
+
+/**
+ * Load the direct child Skill directories of one Agent directory's `skills/`
+ * sibling. Sibling directories other than `skills/` are never inspected, and
+ * a missing or empty `skills/` leaves `bundledSkills` unset.
+ */
+async function loadBundledSkills(target: string): Promise<readonly Skill[] | undefined> {
+  if (basename(target).toLowerCase() !== "agent.md") return undefined;
+  const skillsDir = join(dirname(target), "skills");
+  let info;
+  try {
+    info = await stat(skillsDir);
+  } catch (error) {
+    if (isMissingPath(error)) return undefined;
+    throw error;
+  }
+  if (!info.isDirectory()) {
+    throw new TypeError(`Agent Skills path "${skillsDir}" must be a directory.`);
+  }
+
+  const entries = await readdir(skillsDir, { withFileTypes: true });
+  const skills: Skill[] = [];
+  const names = new Set<string>();
+  for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
+    if (!entry.isDirectory()) continue;
+    const skillFile = join(skillsDir, entry.name, "SKILL.md");
+    try {
+      if (!(await stat(skillFile)).isFile()) continue;
+    } catch (error) {
+      if (isMissingPath(error)) continue;
+      throw error;
+    }
+    const skill = await loadSkill(skillFile);
+    if (names.has(skill.name)) {
+      throw new TypeError(`Duplicate bundled Skill "${skill.name}" in "${skillsDir}".`);
+    }
+    names.add(skill.name);
+    skills.push(skill);
+  }
+  return skills.length === 0 ? undefined : skills;
 }
 
 function markerFor(kind: ResourceKind): string {

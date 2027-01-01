@@ -6,9 +6,16 @@ import { isJsonValue } from "../runtime/json";
 import { normalizeDefinitionMetadata } from "./definition-metadata";
 import { normalizeSelectionEntries, type ResourceSelectionKind } from "./resource-selection";
 
-export type PhaseRegistrySelection = Readonly<{
-  entryPhaseId: string | null;
-  phaseIds: readonly string[];
+export type PhaseSelectionInput =
+  | readonly string[]
+  | Readonly<{
+      entry?: string | null;
+      select?: readonly string[];
+    }>;
+
+export type PhaseSelection = Readonly<{
+  entry?: string | null;
+  select?: readonly string[];
 }>;
 
 export type AgentDefinition = Readonly<{
@@ -19,7 +26,7 @@ export type AgentDefinition = Readonly<{
   skills?: readonly string[];
   /** Host-supplied Skills private to this Agent Definition/Bundle. */
   bundledSkills?: readonly Skill[];
-  phases?: PhaseRegistrySelection;
+  phases?: PhaseSelection;
   contexts?: readonly string[];
   model?: ModelRef;
   /** Host-defined values from unrecognized definition frontmatter. */
@@ -42,7 +49,7 @@ export function normalizeInlineAgentFields(value: unknown): Readonly<{
   tools?: readonly string[];
   skills?: readonly string[];
   bundledSkills?: readonly Skill[];
-  phases?: PhaseRegistrySelection;
+  phases?: PhaseSelection;
 }> {
   if (!isRecord(value)) throw new TypeError("config must be an object");
   const name = value.name === undefined ? "inline" : requiredString(value.name, "config.name");
@@ -53,7 +60,7 @@ export function normalizeInlineAgentFields(value: unknown): Readonly<{
   const tools = optionalResourceSelectionList(value.tools, "config.tools", "Tool");
   const skills = optionalResourceSelectionList(value.skills, "config.skills", "Skill");
   const bundledSkills = optionalBundledSkills(value.bundledSkills, "config.bundledSkills");
-  const phases = optionalPhaseRegistrySelection(value.phases, "config.phases");
+  const phases = optionalPhaseSelection(value.phases, "config.phases");
   return {
     name,
     description,
@@ -72,7 +79,7 @@ function normalizeDefinitionResources(
   const tools = optionalResourceSelectionList(value.tools, `${field}.tools`, "Tool");
   const skills = optionalResourceSelectionList(value.skills, `${field}.skills`, "Skill");
   const bundledSkills = optionalBundledSkills(value.bundledSkills, `${field}.bundledSkills`);
-  const phases = optionalPhaseRegistrySelection(value.phases, `${field}.phases`);
+  const phases = optionalPhaseSelection(value.phases, `${field}.phases`);
   const contexts = optionalResourceSelectionList(value.contexts, `${field}.contexts`, "Context");
   if (value.metadata !== undefined && (!isRecord(value.metadata) || !isJsonValue(value.metadata))) {
     throw new TypeError(`${field}.metadata must be a JSON object`);
@@ -107,11 +114,13 @@ export function normalizeAgentDefinition(
   const name = fields.name === undefined && options.fallbackName
     ? options.fallbackName
     : requiredString(fields.name, "name");
-  const description = requiredString(fields.description, "description");
+  const description = fields.description === undefined
+    ? name
+    : requiredString(fields.description, "description");
   const normalizedPrompt = requiredString(prompt, "prompt");
   const tools = optionalResourceSelectionList(fields.tools, "tools", "Tool");
   const skills = optionalResourceSelectionList(fields.skills, "skills", "Skill");
-  const phases = optionalPhaseRegistrySelection(fields.phases, "phases");
+  const phases = optionalPhaseSelection(fields.phases, "phases");
   const contexts = optionalResourceSelectionList(fields.contexts, "contexts", "Context");
   const model = optionalModel(fields.model);
 
@@ -197,23 +206,38 @@ function optionalBundledSkills(value: unknown, field: string): readonly Skill[] 
   return value as readonly Skill[];
 }
 
-function optionalPhaseRegistrySelection(
+/** Normalize one Phase selection written as a shorthand list or an object. */
+export function optionalPhaseSelection(
   value: unknown,
   field: string,
-): PhaseRegistrySelection | undefined {
+): PhaseSelection | undefined {
   if (value === undefined) return undefined;
-  if (!isRecord(value)) throw new TypeError(`${field} must be an object`);
-  if (!("phaseIds" in value)) throw new TypeError(`${field}.phaseIds is required`);
-  const entryPhaseId = value.entryPhaseId ?? null;
-  if (entryPhaseId !== null && (typeof entryPhaseId !== "string" || entryPhaseId.trim() === "")) {
-    throw new TypeError(`${field}.entryPhaseId must be a non-empty string or null`);
+  if (Array.isArray(value)) {
+    const select = optionalResourceSelectionList(value, field, "Phase");
+    return select === undefined ? {} : { select };
   }
-  const phaseIds = optionalResourceSelectionList(value.phaseIds, `${field}.phaseIds`, "Phase");
-  if (!phaseIds) throw new TypeError(`${field}.phaseIds is required`);
-  return {
-    entryPhaseId: entryPhaseId === null ? null : entryPhaseId.trim(),
-    phaseIds,
-  };
+  if (!isRecord(value)) throw new TypeError(`${field} must be an array or an object`);
+  const keys = Object.keys(value);
+  const unknown = keys.find((key) => key !== "entry" && key !== "select");
+  if (unknown !== undefined) {
+    throw new TypeError(`${field} has an unknown key "${unknown}"; expected "entry" or "select"`);
+  }
+  if (keys.length === 0) {
+    throw new TypeError(`${field} must not be empty; expected "entry" or "select"`);
+  }
+  const selection: { entry?: string | null; select?: readonly string[] } = {};
+  if (Object.hasOwn(value, "entry")) {
+    const entry = value.entry;
+    if (entry !== null && (typeof entry !== "string" || entry.trim() === "")) {
+      throw new TypeError(`${field}.entry must be a non-empty string or null`);
+    }
+    selection.entry = entry === null ? null : entry.trim();
+  }
+  if (Object.hasOwn(value, "select")) {
+    const select = optionalResourceSelectionList(value.select, `${field}.select`, "Phase");
+    if (select !== undefined) selection.select = select;
+  }
+  return selection;
 }
 
 function optionalModel(value: unknown): ModelRef | undefined {

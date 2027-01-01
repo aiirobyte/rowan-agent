@@ -113,7 +113,7 @@ test("resolveConfigurationSnapshot normalizes inline definitions and partial res
     prompt: "Custom inline.",
     tools: ["project-tools"],
     skills: ["project-skills"],
-    phases: { entryPhaseId: null, phaseIds: [] },
+    phases: { entry: null, select: [] },
     contexts: [{ name: "project-context", value: { id: "project-context" } }],
     resourceView: { tools: ["project-tools"] },
     model,
@@ -142,7 +142,7 @@ test("resolveConfigurationSnapshot normalizes inline definitions and partial res
   })).toThrow(/tools/);
   expect(() => resolveConfigurationSnapshot(registry, {
     prompt: "Invalid phases",
-    phases: { entryPhaseId: 4, phaseIds: [] } as never,
+    phases: { entry: 4, select: [] } as never,
     model,
   })).toThrow(/phase/);
 });

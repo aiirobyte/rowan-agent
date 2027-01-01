@@ -93,15 +93,16 @@ test("replacing one source atomically removes stale resources", async () => {
   expect(registry.resolveView(emptyView(["project-a"])).tools.map(({ name }) => name)).toEqual(["new"]);
 });
 
-test("same-kind names may coexist in separate sources but collide in one view", async () => {
+test("same-kind names may coexist in separate sources and resolve first-source-wins", async () => {
   const registry = new ResourceRegistry();
   await registry.load({ kind: "tool", sourceId: "project-a", values: [tool("review")] });
   await registry.load({ kind: "tool", sourceId: "project-b", values: [tool("review")] });
 
   expect(registry.resolveView(emptyView(["project-a"])).tools.map(({ name }) => name)).toEqual(["review"]);
   expect(registry.resolveView(emptyView(["project-b"])).tools.map(({ name }) => name)).toEqual(["review"]);
-  expect(() => registry.resolveView(emptyView(["project-a", "project-b"])))
-    .toThrow(/Duplicate Tool resource "review"/);
+  const resolved = registry.resolveView(emptyView(["project-a", "project-b"]));
+  expect(resolved.tools.map(({ name }) => name)).toEqual(["review"]);
+  expect(resolved.refs.tool).toEqual([{ kind: "tool", sourceId: "project-a", name: "review" }]);
 });
 
 test("unload removes one complete source and leaves unrelated sources intact", async () => {
@@ -149,6 +150,215 @@ test("directory and inline values commit as one source and skip only invalid sib
   }
 });
 
+test("agent source directory auto-loads sibling skills sorted into bundledSkills and ignores other siblings", async () => {
+  const root = await mkdtemp(join(tmpdir(), "rowan-agent-bundle-"));
+  try {
+    await writeFile(join(root, "AGENT.md"), "---\nname: bundle\ndescription: Bundle agent.\n---\nBundle prompt.\n");
+    await mkdir(join(root, "skills", "zeta"), { recursive: true });
+    await writeFile(
+      join(root, "skills", "zeta", "SKILL.md"),
+      "---\nname: zeta\ndescription: Zeta skill.\n---\nZeta body.\n",
+    );
+    await mkdir(join(root, "skills", "alpha"), { recursive: true });
+    await writeFile(
+      join(root, "skills", "alpha", "SKILL.md"),
+      "---\nname: alpha\ndescription: Alpha skill.\n---\nAlpha body.\n",
+    );
+    for (const sibling of ["page", "phases", "assets"]) {
+      await mkdir(join(root, sibling));
+      await writeFile(join(root, sibling, "SKILL.md"), "not frontmatter\n");
+      await writeFile(join(root, sibling, "AGENT.md"), "not frontmatter\n");
+    }
+
+    const registry = new ResourceRegistry();
+    const result = await registry.load({ kind: "agent", sourceId: "bundle-source", directory: root });
+    expect(result.skipped).toEqual([]);
+    const agent = result.registered.length === 1
+      ? registry.resolveView({ agents: ["bundle-source"], tools: [], skills: [], phases: [] }).agents[0]!
+      : undefined;
+    expect(agent?.bundledSkills?.map(({ name }) => name)).toEqual(["alpha", "zeta"]);
+    expect(agent?.bundledSkills?.map(({ content }) => content.trim())).toEqual(["Alpha body.", "Zeta body."]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("agent source directory leaves bundledSkills unset when skills/ is missing or empty", async () => {
+  const root = await mkdtemp(join(tmpdir(), "rowan-agent-no-skills-"));
+  try {
+    const missingDir = join(root, "missing-skills");
+    const emptyDir = join(root, "empty-skills");
+    await mkdir(missingDir);
+    await writeFile(join(missingDir, "AGENT.md"), "---\nname: missing\n---\nPrompt without skills.\n");
+    await mkdir(join(emptyDir, "skills"), { recursive: true });
+    await writeFile(join(emptyDir, "AGENT.md"), "---\nname: empty\n---\nPrompt with empty skills.\n");
+
+    const registry = new ResourceRegistry();
+    const missingResult = await registry.load({ kind: "agent", sourceId: "missing", directory: missingDir });
+    const emptyResult = await registry.load({ kind: "agent", sourceId: "empty", directory: emptyDir });
+    expect(missingResult.skipped).toEqual([]);
+    expect(emptyResult.skipped).toEqual([]);
+    const view = registry.resolveView({ agents: ["missing", "empty"], tools: [], skills: [], phases: [] });
+    expect(view.agents.map(({ name, description, bundledSkills }) => ({ name, description, bundledSkills }))).toEqual([
+      { name: "missing", description: "missing", bundledSkills: undefined },
+      { name: "empty", description: "empty", bundledSkills: undefined },
+    ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("agent source directory skips a regular-file skills/ and malformed or duplicate bundled skills with diagnostics", async () => {
+  const root = await mkdtemp(join(tmpdir(), "rowan-agent-skill-diag-"));
+  try {
+    const fileSkills = join(root, "file-skills");
+    await mkdir(fileSkills);
+    await writeFile(join(fileSkills, "AGENT.md"), "---\nname: file-skills\ndescription: File skills.\n---\nPrompt.\n");
+    await writeFile(join(fileSkills, "skills"), "not a directory");
+
+    const dupSkills = join(root, "dup-skills");
+    await mkdir(join(dupSkills, "skills", "a-dir"), { recursive: true });
+    await mkdir(join(dupSkills, "skills", "b-dir"), { recursive: true });
+    await writeFile(
+      join(dupSkills, "AGENT.md"),
+      "---\nname: dup-skills\ndescription: Duplicate skills.\n---\nPrompt.\n",
+    );
+    await writeFile(
+      join(dupSkills, "skills", "a-dir", "SKILL.md"),
+      "---\nname: dup\ndescription: First dup.\n---\nDup body.\n",
+    );
+    await writeFile(
+      join(dupSkills, "skills", "b-dir", "SKILL.md"),
+      "---\nname: dup\ndescription: Second dup.\n---\nSecond dup body.\n",
+    );
+
+    const registry = new ResourceRegistry();
+    const fileResult = await registry.load({ kind: "agent", sourceId: "file-skills", directory: fileSkills });
+    expect(fileResult.skipped).toHaveLength(1);
+    expect(fileResult.skipped[0]).toMatchObject({
+      kind: "invalid",
+      sourceId: "file-skills",
+      path: join(fileSkills, "AGENT.md"),
+    });
+    expect(fileResult.skipped[0]!.message).toContain("must be a directory");
+
+    const dupResult = await registry.load({ kind: "agent", sourceId: "dup-skills", directory: dupSkills });
+    expect(dupResult.skipped).toHaveLength(1);
+    expect(dupResult.skipped[0]).toMatchObject({
+      kind: "invalid",
+      sourceId: "dup-skills",
+      path: join(dupSkills, "AGENT.md"),
+    });
+    expect(dupResult.skipped[0]!.message).toContain('Duplicate bundled Skill "dup"');
+    expect(registry.resolveView({ agents: ["dup-skills"], tools: [], skills: [], phases: [] }).agents).toEqual([]);
+
+    // A malformed child SKILL.md fails bundled loading for the Agent with an invalid diagnostic.
+    const malformedSkills = join(root, "malformed-skills");
+    await mkdir(join(malformedSkills, "skills", "no-desc"), { recursive: true });
+    await writeFile(
+      join(malformedSkills, "AGENT.md"),
+      "---\nname: malformed-skills\ndescription: Malformed.\n---\nPrompt.\n",
+    );
+    await writeFile(
+      join(malformedSkills, "skills", "no-desc", "SKILL.md"),
+      "---\nname: no-desc\n---\nNo description.\n",
+    );
+    const malformedResult = await registry.load({
+      kind: "agent",
+      sourceId: "malformed-skills",
+      directory: malformedSkills,
+    });
+    expect(malformedResult.skipped).toHaveLength(1);
+    expect(malformedResult.skipped[0]).toMatchObject({
+      kind: "invalid",
+      sourceId: "malformed-skills",
+      path: join(malformedSkills, "AGENT.md"),
+    });
+    expect(malformedResult.skipped[0]!.message).toContain("description is required");
+    expect(registry.resolveView({ agents: ["malformed-skills"], tools: [], skills: [], phases: [] }).agents).toEqual([]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("AGENT.md without description defaults to name while an explicit empty description fails directory loading", async () => {
+  const root = await mkdtemp(join(tmpdir(), "rowan-agent-description-"));
+  try {
+    const okDir = join(root, "ok");
+    const badDir = join(root, "bad");
+    await mkdir(okDir);
+    await mkdir(badDir);
+    await writeFile(join(okDir, "AGENT.md"), "---\nname: reviewer\n---\nReview body.\n");
+    await writeFile(join(badDir, "AGENT.md"), "---\nname: broken\ndescription: ''\n---\nBroken body.\n");
+
+    const registry = new ResourceRegistry();
+    const ok = await registry.load({ kind: "agent", sourceId: "ok", directory: okDir });
+    expect(ok.skipped).toEqual([]);
+    expect(registry.resolveView({ agents: ["ok"], tools: [], skills: [], phases: [] }).agents[0])
+      .toMatchObject({ name: "reviewer", description: "reviewer" });
+
+    const bad = await registry.load({ kind: "agent", sourceId: "bad", directory: badDir });
+    expect(bad.skipped).toHaveLength(1);
+    expect(bad.skipped[0]).toMatchObject({ kind: "invalid", sourceId: "bad" });
+    expect(bad.skipped[0]!.message).toMatch(/description/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("resolveView gives first Source precedence for values and refs while rowan.core stays last", async () => {
+  const registry = new ResourceRegistry();
+  await registry.load({
+    kind: "skill",
+    sourceId: "rowan.core",
+    values: [{ name: "core-skill", description: "Core", filePath: "core", baseDir: ".", content: "core body" }],
+  });
+  await registry.load({
+    kind: "skill",
+    sourceId: "first-source",
+    values: [
+      { name: "shared", description: "First", filePath: "first", baseDir: ".", content: "first" },
+      { name: "first-only", description: "FirstOnly", filePath: "first-only", baseDir: ".", content: "first-only" },
+    ],
+  });
+  await registry.load({
+    kind: "skill",
+    sourceId: "second-source",
+    values: [
+      { name: "shared", description: "Second", filePath: "second", baseDir: ".", content: "second" },
+      { name: "second-only", description: "SecondOnly", filePath: "second-only", baseDir: ".", content: "second-only" },
+    ],
+  });
+
+  const view = (skills: string[]): ResourceView => ({ agents: [], tools: [], skills, phases: [] });
+  const forward = registry.resolveView(view(["first-source", "second-source", "rowan.core"]));
+  expect(forward.skills.map(({ name, description }) => [name, description])).toEqual([
+    ["shared", "First"],
+    ["first-only", "FirstOnly"],
+    ["second-only", "SecondOnly"],
+    ["core-skill", "Core"],
+  ]);
+  expect(forward.refs.skill.map(({ sourceId, name }) => [sourceId, name])).toEqual([
+    ["first-source", "shared"],
+    ["first-source", "first-only"],
+    ["second-source", "second-only"],
+    ["rowan.core", "core-skill"],
+  ]);
+
+  const reverse = registry.resolveView(view(["second-source", "first-source", "rowan.core"]));
+  expect(reverse.skills.find(({ name }) => name === "shared")?.description).toBe("Second");
+  expect(reverse.refs.skill.find(({ name }) => name === "shared")?.sourceId).toBe("second-source");
+
+  // Same-source duplicate names are still rejected with resource_collision on load.
+  await expect(registry.load({
+    kind: "skill",
+    sourceId: "first-source",
+    values: [
+      { name: "same", description: "A", filePath: "a", baseDir: ".", content: "a" },
+      { name: "same", description: "B", filePath: "b", baseDir: ".", content: "b" },
+    ],
+  })).rejects.toMatchObject({ code: "resource_collision" });
+});
 test("phase directory loads through the discriminated ResourceRegistry API", async () => {
   const root = await mkdtemp(join(tmpdir(), "rowan-phase-registry-"));
   try {

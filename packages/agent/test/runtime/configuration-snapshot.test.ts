@@ -18,6 +18,7 @@ import {
   type AgentConfiguration,
   type ConfigurationSnapshot,
 } from "../../src/runtime/configuration-snapshot";
+import { parseAgentDefinition } from "../../src/harness/definitions";
 
 const view: ResourceView = {
   agents: ["definitions"],
@@ -54,7 +55,7 @@ test("snapshot resolution applies Definition, Layer, and Phase narrowing monoton
           content: "Bundle Review",
           disableModelInvocation: false,
         }],
-        phases: { entryPhaseId: "review", phaseIds: ["review", "build"] },
+        phases: { entry: "review", select: ["review", "build"] },
         contexts: ["project"],
       }],
     });
@@ -84,7 +85,7 @@ test("snapshot resolution applies Definition, Layer, and Phase narrowing monoton
           prompt: "Workflow body.",
           tools: ["keep", "phase-only"],
           skills: ["review"],
-          phases: { entryPhaseId: "review", phaseIds: ["review"] },
+          phases: { entry: "review", select: ["review"] },
         },
       },
       resourceView: view,
@@ -190,14 +191,14 @@ test("host-declared Core Tools and Phases survive empty selections and Definitio
           description: "Empty selections",
           prompt: "Prompt",
           tools: [],
-          phases: { entryPhaseId: null, phaseIds: [] },
+          phases: { entry: null, select: [] },
         },
         {
           name: "narrowed",
           description: "Layer-narrowed selections",
           prompt: "Prompt",
           tools: ["ordinary"],
-          phases: { entryPhaseId: "ordinary-phase", phaseIds: ["ordinary-phase"] },
+          phases: { entry: "ordinary-phase", select: ["ordinary-phase"] },
         },
       ],
     });
@@ -237,7 +238,7 @@ test("host-declared Core Tools and Phases survive empty selections and Definitio
         name: "narrowed",
         layer: {
           tools: [],
-          phases: { entryPhaseId: null, phaseIds: [] },
+          phases: { entry: null, select: [] },
         },
       },
       resourceView: view,
@@ -260,7 +261,7 @@ test("a default entry is absent when the core Phase source resolved no Phase", a
       name: "base",
       description: "Base",
       prompt: "Base",
-      phases: { entryPhaseId: "default", phaseIds: [] },
+      phases: { entry: "default", select: [] },
     }] });
     await registry.load({ kind: "tool", sourceId: "project-tools", values: [] });
     await registry.load({ kind: "skill", sourceId: "project-skills", values: [] });
@@ -371,4 +372,98 @@ test("deserializeConfigurationSnapshot validates snapshots and configs and rejec
   const corruptGenerationSnapshot = JSON.parse(serializeConfigurationSnapshot(snapshot)) as Record<string, unknown>;
   corruptGenerationSnapshot.generation = { temperature: "hot" };
   expect(() => deserializeConfigurationSnapshot(JSON.stringify(corruptGenerationSnapshot))).toThrow(/config\.generation\.temperature/i);
+});
+
+test("Phase selection shorthand and object forms resolve entry and selected Phases", async () => {
+  const warnings = spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    const registry = new ResourceRegistry();
+    const phase = (name: string) => ({
+      name,
+      description: `${name} phase`,
+      content: `${name} body`,
+      filePath: `<test-${name}>`,
+      baseDir: "<test>",
+    });
+    await registry.load({
+      kind: "phase",
+      sourceId: "project-phases",
+      values: [phase("default"), phase("review"), phase("build")],
+    });
+    const fromMarkdown = [
+      parseAgentDefinition("---\nname: array-removal\nphases: [review, -default]\n---\nP"),
+      parseAgentDefinition("---\nname: empty-array\nphases: []\n---\nP"),
+      parseAgentDefinition("---\nname: entry-only\nphases:\n  entry: review\n---\nP"),
+      parseAgentDefinition("---\nname: entry-select\nphases:\n  entry: review\n  select: [review]\n---\nP"),
+      parseAgentDefinition("---\nname: null-entry\nphases:\n  entry: null\n---\nP"),
+      parseAgentDefinition("---\nname: parent-entry\nphases:\n  entry: build\n  select: [review, build]\n---\nP"),
+    ];
+    expect(fromMarkdown.map(({ name, description, phases }) => ({ name, description, phases }))).toEqual([
+      { name: "array-removal", description: "array-removal", phases: { select: ["review", "-default"] } },
+      { name: "empty-array", description: "empty-array", phases: { select: [] } },
+      { name: "entry-only", description: "entry-only", phases: { entry: "review" } },
+      { name: "entry-select", description: "entry-select", phases: { entry: "review", select: ["review"] } },
+      { name: "null-entry", description: "null-entry", phases: { entry: null } },
+      { name: "parent-entry", description: "parent-entry", phases: { entry: "build", select: ["review", "build"] } },
+    ]);
+    await registry.load({ kind: "agent", sourceId: "definitions", values: fromMarkdown });
+
+    const model = { provider: "test", id: "model" };
+    const resourceView: ResourceView = { agents: ["definitions"], tools: [], skills: [], phases: ["project-phases"] };
+    const resolve = (name: string, layerPhases?: AgentConfiguration["phases"]) =>
+      resolveConfigurationSnapshot(registry, {
+        identity: `phases-${name}-${JSON.stringify(layerPhases ?? null)}`,
+        definition: { name, ...(layerPhases === undefined ? {} : { layer: { phases: layerPhases } }) },
+        resourceView,
+        model,
+      });
+
+    const arrayRemoval = resolve("array-removal");
+    expect(arrayRemoval.resources.phases!.phases.has("review")).toBe(true);
+    expect(arrayRemoval.resources.phases!.phases.has("default")).toBe(false);
+    expect(arrayRemoval.definition.phases?.select).not.toContain("default");
+
+    const emptyArray = resolve("empty-array");
+    expect(emptyArray.resources.phases!.phases.has("default")).toBe(true);
+    expect(emptyArray.resources.phases!.phases.has("review")).toBe(false);
+    expect(emptyArray.resources.phases!.entryPhaseId).toBe("default");
+
+    const entryOnly = resolve("entry-only");
+    expect(entryOnly.resources.phases!.phases.has("review")).toBe(true);
+    expect(entryOnly.resources.phases!.phases.has("build")).toBe(true);
+    expect(entryOnly.resources.phases!.entryPhaseId).toBe("review");
+
+    const entrySelect = resolve("entry-select");
+    expect(entrySelect.resources.phases!.phases.has("review")).toBe(true);
+    expect(entrySelect.resources.phases!.phases.has("build")).toBe(false);
+    expect(entrySelect.resources.phases!.entryPhaseId).toBe("review");
+
+    const nullEntry = resolve("null-entry");
+    expect(nullEntry.resources.phases!.phases.has("review")).toBe(true);
+    expect(nullEntry.resources.phases!.entryPhaseId).toBe("default");
+
+    // DefinitionLayer array shorthand preserves the parent entry.
+    const arrayLayer = resolve("parent-entry", ["review", "build"]);
+    expect(arrayLayer.resources.phases!.entryPhaseId).toBe("build");
+    expect(arrayLayer.resources.phases!.phases.has("review")).toBe(true);
+
+    // DefinitionLayer `{ entry: null }` explicitly clears the parent entry.
+    expect(resolve("parent-entry").resources.phases!.entryPhaseId).toBe("build");
+    const clearedLayer = resolve("parent-entry", { entry: null });
+    expect(clearedLayer.resources.phases!.entryPhaseId).not.toBe("build");
+    expect(clearedLayer.resources.phases!.entryPhaseId).toBe("default");
+
+    // InlineAgentConfiguration accepts shorthand and object forms.
+    const inline = resolveConfigurationSnapshot(registry, {
+      identity: "inline-array-phases",
+      prompt: "Inline",
+      phases: ["review"],
+      resourceView: { agents: [], tools: [], skills: [], phases: ["project-phases"] },
+      model,
+    });
+    expect(inline.resources.phases!.phases.has("review")).toBe(true);
+    expect(inline.resources.phases!.phases.has("build")).toBe(false);
+  } finally {
+    warnings.mockRestore();
+  }
 });

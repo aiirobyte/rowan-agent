@@ -346,7 +346,7 @@ test("A host Phase named stop replaces the built-in stop Phase instead of throwi
         name: "stop-agent",
         description: "Stop agent",
         prompt: "Run and stop",
-        phases: { entryPhaseId: "stop", phaseIds: ["stop"] },
+        phases: { entry: "stop", select: ["stop"] },
       },
       phases: [customStop],
       stream,
@@ -497,7 +497,7 @@ test("When a host replaces read, the compact Phase's summarizer is offered and e
         name: "compact-host-read-agent",
         description: "Compact agent with host read",
         prompt: "Summarize conversation",
-        phases: { entryPhaseId: "compact", phaseIds: ["compact"] },
+        phases: { entry: "compact", select: ["compact"] },
       },
       tools: [hostReadTool],
       stream,
@@ -516,7 +516,7 @@ test("When a host replaces read, the compact Phase's summarizer is offered and e
   }
 });
 
-test("Existing Scope override behaviour for non-core resources is unchanged: peer host sources collide", async () => {
+test("Existing Scope override behaviour for non-core resources is unchanged: the first source wins", async () => {
   const tool = (name: string) => ({
     name,
     description: `${name} tool`,
@@ -528,9 +528,9 @@ test("Existing Scope override behaviour for non-core resources is unchanged: pee
   await registry.load({ kind: "tool", sourceId: "scope-a", values: [tool("shared_tool")] });
   await registry.load({ kind: "tool", sourceId: "scope-b", values: [tool("shared_tool")] });
 
-  // Resolving a view with two peer host sources containing the same non-core tool collides
-  expect(() => registry.resolveView({ agents: [], tools: ["scope-a", "scope-b"], skills: [], phases: [] }))
-    .toThrow(/Duplicate Tool resource "shared_tool"/);
+  const resolved = registry.resolveView({ agents: [], tools: ["scope-a", "scope-b"], skills: [], phases: [] });
+  expect(resolved.tools.map(({ name }) => name)).toEqual(["shared_tool"]);
+  expect(resolved.refs.tool).toEqual([{ kind: "tool", sourceId: "scope-a", name: "shared_tool" }]);
 });
 
 test("Regression: with no host replacement, system prompt contains built-in Core Tools snippets, guidelines, and Extension tool promptSnippet", async () => {

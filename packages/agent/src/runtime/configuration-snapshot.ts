@@ -8,7 +8,8 @@ import {
   type ModelRef,
   type StreamFn,
 } from "@mori-ai/models";
-import type { AgentDefinition, PhaseRegistrySelection } from "../harness/definitions";
+import type { AgentDefinition, PhaseSelection, PhaseSelectionInput } from "../harness/definitions";
+import { optionalPhaseSelection } from "../harness/definitions";
 import { mergeSkills, selectResources, type ResourceSelection } from "../harness/resource-selection";
 import type { Phase, PhaseRegistry } from "../harness/phases/types";
 import {
@@ -36,7 +37,7 @@ export type DefinitionLayer = Readonly<{
   model?: ModelRef;
   tools?: readonly string[];
   skills?: readonly string[];
-  phases?: PhaseRegistrySelection;
+  phases?: PhaseSelectionInput;
 }>;
 
 export type AgentGenerationOptions = ModelGenerationOptions & Readonly<{
@@ -63,7 +64,7 @@ export type InlineAgentConfiguration = AgentConfigurationBase & Readonly<{
   tools?: readonly string[];
   skills?: readonly string[];
   bundledSkills?: readonly import("../protocol").Skill[];
-  phases?: PhaseRegistrySelection;
+  phases?: PhaseSelectionInput;
   definition?: never;
 }>;
 
@@ -129,6 +130,9 @@ export function resolveConfigurationSnapshot(
   let layer: DefinitionLayer | undefined;
   const inline = config.definition === undefined;
   if (inline) {
+    const inlinePhases = config.phases === undefined
+      ? undefined
+      : optionalPhaseSelection(config.phases, "config.phases");
     base = {
       name: config.name ?? "inline",
       description: config.description ?? config.name ?? "inline",
@@ -136,7 +140,7 @@ export function resolveConfigurationSnapshot(
       ...(config.tools === undefined ? {} : { tools: config.tools }),
       ...(config.skills === undefined ? {} : { skills: config.skills }),
       ...(config.bundledSkills === undefined ? {} : { bundledSkills: config.bundledSkills }),
-      ...(config.phases === undefined ? {} : { phases: config.phases }),
+      ...(inlinePhases === undefined ? {} : { phases: inlinePhases }),
     };
   } else {
     const request = config.definition;
@@ -190,8 +194,8 @@ export function resolveConfigurationSnapshot(
     tools: [...toolSelection.names],
     skills: [...skillSelection.names],
     phases: {
-      entryPhaseId: phases.entryPhaseId,
-      phaseIds: [...phases.names],
+      entry: phases.entryPhaseId,
+      select: [...phases.names],
     },
     contexts: selectedContextNames,
   };
@@ -256,6 +260,14 @@ export function sha256Hex(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
+/** Copy one normalized Phase selection into a portable, JSON-safe value. */
+function portablePhaseSelection(phases: PhaseSelection): PhaseSelection {
+  return {
+    ...(phases.entry === undefined ? {} : { entry: phases.entry }),
+    ...(phases.select === undefined ? {} : { select: [...phases.select] }),
+  };
+}
+
 /**
  * Derive a portable, JSON-serializable {@link AgentConfiguration} by stripping
  * machine-local `cwd` and non-serializable `stream` callbacks.
@@ -275,7 +287,7 @@ export function portableAgentConfiguration(
       ...(def.tools !== undefined ? { tools: [...def.tools] } : {}),
       ...(def.skills !== undefined ? { skills: [...def.skills] } : {}),
       ...(def.bundledSkills !== undefined ? { bundledSkills: [...def.bundledSkills] } : {}),
-      ...(def.phases !== undefined ? { phases: { entryPhaseId: def.phases.entryPhaseId, phaseIds: [...def.phases.phaseIds] } } : {}),
+      ...(def.phases !== undefined ? { phases: portablePhaseSelection(def.phases) } : {}),
       ...(config.contexts.length > 0 ? { contexts: [...config.contexts] } : {}),
       ...(config.additionalContexts.length > 0 ? { additionalContexts: [...config.additionalContexts] } : {}),
       ...(config.maxAttempts !== undefined ? { maxAttempts: config.maxAttempts } : {}),
@@ -553,11 +565,15 @@ function resolvePhases(
 }> {
   const coreCandidates = candidates.map((phase) =>
     CORE_PHASE_NAMES.has(phase.name) ? { ...phase, core: true } : phase);
+  const baseSelection = base.phases;
+  const layerSelection = layer?.phases === undefined
+    ? undefined
+    : optionalPhaseSelection(layer.phases, "config.definition.layer.phases");
   const narrowed = resolveLayeredSelection(
     "Phase",
     coreCandidates,
-    base.phases?.phaseIds,
-    layer?.phases?.phaseIds,
+    baseSelection?.select,
+    layerSelection?.select,
   );
   const byName = new Map(narrowed.selected.map((phase) => [phase.name, phase]));
   const selectedValues = [
@@ -567,9 +583,11 @@ function resolvePhases(
     }),
     ...narrowed.selected.filter(({ name }) => !CORE_PHASE_NAMES.has(name)),
   ];
-  const requestedEntry = layer?.phases
-    ? layer.phases.entryPhaseId
-    : base.phases?.entryPhaseId ?? null;
+  const requestedEntry = layerSelection !== undefined
+    && Object.hasOwn(layerSelection, "entry")
+    && layerSelection.entry !== undefined
+    ? layerSelection.entry
+    : baseSelection?.entry ?? null;
   const warnings = [...narrowed.warnings];
   const entryPhaseId = resolveEntryPhase(requestedEntry, narrowed.names, selectedValues, warnings);
   return {
