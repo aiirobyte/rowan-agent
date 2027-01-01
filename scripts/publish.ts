@@ -140,12 +140,20 @@ async function main() {
   // 确保已登录 npm
   await ensureNpmAuth();
 
+  const target = process.env.PUBLISH_TARGET || "all";
+  if (!["all", "models", "agent"].includes(target)) {
+    throw new Error(`Unknown PUBLISH_TARGET: ${target}`);
+  }
+
   // Publish in dependency order: models first, then agent
+  const publishDirs = packageDirs.filter(
+    (dir) => target === "all" || dir === `packages/${target}`
+  );
+
   let publishedCount = 0;
-  const modelsPublished = await publishPackage("packages/models", packages);
-  if (modelsPublished) publishedCount++;
-  const agentPublished = await publishPackage("packages/agent", packages);
-  if (agentPublished) publishedCount++;
+  for (const dir of publishDirs) {
+    if (await publishPackage(dir, packages)) publishedCount++;
+  }
 
   if (publishedCount > 0) {
     console.log(`✅ Done! Published ${publishedCount} package(s)`);

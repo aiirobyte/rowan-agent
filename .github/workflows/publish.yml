@@ -5,6 +5,15 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      packages:
+        description: Which packages to publish
+        type: choice
+        options:
+          - all
+          - models
+          - agent
+        default: all
 
 permissions:
   contents: write
@@ -13,6 +22,7 @@ permissions:
 jobs:
   # Build all platform binaries from a single Linux runner (cross-compilation)
   build-binaries:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -70,6 +80,7 @@ jobs:
   # Generate checksums
   checksums:
     needs: build-binaries
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
@@ -95,6 +106,7 @@ jobs:
   # Create GitHub Release with all artifacts
   create-release:
     needs: [build-binaries, checksums]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -123,7 +135,8 @@ jobs:
 
   # Publish to npm
   publish-npm:
-    needs: create-release
+    needs: [create-release]
+    if: ${{ always() && (github.event_name == 'workflow_dispatch' || needs.create-release.result == 'success') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -144,3 +157,5 @@ jobs:
 
       - name: Publish packages
         run: bun run publish:packages
+        env:
+          PUBLISH_TARGET: ${{ inputs.packages || 'all' }}
