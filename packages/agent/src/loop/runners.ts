@@ -425,7 +425,14 @@ function createMessageManager(
       }
       emitStart(active);
       activeMessages.delete(messageId);
-      finalized = { ...finalized, sequenceWithinRun: nextSequence++ };
+      finalized = {
+        ...finalized,
+        sequenceWithinRun: Math.max(
+          nextSequence,
+          context.messages.reduce((max, message) => Math.max(max, message.sequenceWithinRun + 1), 0),
+        ),
+      };
+      nextSequence = finalized.sequenceWithinRun + 1;
       context.messages.push(finalized);
       await onMessage?.(finalized);
     },
@@ -487,6 +494,14 @@ function createRouteToolResultContent(
   ];
 }
 
+async function drainSteeredMessages(ctx: PhaseRuntime): Promise<number> {
+  if (!ctx.config.runtime?.drainSteering) return 0;
+  const steered = await ctx.config.runtime.drainSteering();
+  if (steered.length === 0) return 0;
+  for (const message of steered) ctx.config.context.messages.push(message);
+  return steered.length;
+}
+
 async function executePhaseWithModel(ctx: PhaseRuntime): Promise<PhaseOutput> {
   const routing = ctx.routing ?? true;
   let output: PhaseOutput = {
@@ -496,12 +511,6 @@ async function executePhaseWithModel(ctx: PhaseRuntime): Promise<PhaseOutput> {
   };
 
   while (true) {
-    // Pass PhaseContext with fresh messages to invokeModel
-    const roundContext: PhaseContext = {
-      ...ctx.context,
-      messages: ctx.messageManager.visible(),
-    };
-
     let executableToolCalls: readonly LlmToolCall[];
     let roundContentBlocks: readonly StreamBlock[] | undefined;
     let collected: ModelInvokeOutput | undefined;
@@ -521,6 +530,12 @@ async function executePhaseWithModel(ctx: PhaseRuntime): Promise<PhaseOutput> {
         toolCalls: [...toolSuspension.toolCalls],
       };
     } else {
+      await drainSteeredMessages(ctx);
+      // Pass PhaseContext with fresh messages to invokeModel
+      const roundContext: PhaseContext = {
+        ...ctx.context,
+        messages: ctx.messageManager.visible(),
+      };
       collected = await ctx.execution.invokeModel(roundContext);
 
       output = {
@@ -562,10 +577,15 @@ async function executePhaseWithModel(ctx: PhaseRuntime): Promise<PhaseOutput> {
       executableToolCalls = modelToolCalls(collected.toolCalls, routing);
       roundContentBlocks = collected.contentBlocks;
       if (executableToolCalls.length === 0) {
+        if ((await drainSteeredMessages(ctx)) > 0) continue;
         return output;
       }
     }
 
+    const roundContext: PhaseContext = {
+      ...ctx.context,
+      messages: ctx.messageManager.visible(),
+    };
     const currentModel = ctx.phase.model ?? ctx.config.model;
     const results = await ctx.execution.executeTools(
       roundContext,
@@ -1318,16 +1338,24 @@ interface PhaseRuntime {
 
 /** Execute phase code — run (PhaseContext) or LLM-driven. */
 async function executePhase(ctx: PhaseRuntime): Promise<PhaseOutput> {
-  const { phase, config, execution, registry, context } = ctx;
+  const { phase, execution, context } = ctx;
 
   const run = phaseHandler(phase);
   if (run) {
-    const output = resolvePhaseOutput(await run(context, execution));
-    output.phase = phase.name;
-    if (output.message === "Phase completed.") {
-      output.message = `${phase.name} phase completed.`;
+    while (true) {
+      const output = resolvePhaseOutput(await run(
+        { ...context, messages: ctx.messageManager.visible() },
+        execution,
+      ));
+      output.phase = phase.name;
+      if (output.message === "Phase completed.") {
+        output.message = `${phase.name} phase completed.`;
+      }
+      const steered = await drainSteeredMessages(ctx);
+      const wouldStop = !ctx.routing || output.route === undefined || output.route === "stop" || phase.name === STOP_PHASE_ID;
+      if (steered > 0 && wouldStop) continue;
+      return output;
     }
-    return output;
   }
 
   // LLM-driven fallback
@@ -1372,6 +1400,7 @@ async function executeToolCall(input: {
       ...(input.phase !== undefined ? { phase: input.phase } : {}),
     });
   } else {
+    const askHandler = input.config.runtime?.ask ?? input.config.interact;
     const toolInvocationContext: ToolInvocationContext = {
       agentId: input.config.execution.agentId as AgentId,
       runId: input.config.execution.runId as RunId,
@@ -1379,6 +1408,7 @@ async function executeToolCall(input: {
       providerToolCallId: input.toolCall.id,
       reportProgress: () => {},
       interaction: input.driver ?? inertRunInteraction(input.config.signal),
+      ...(askHandler === undefined ? {} : { ask: askHandler }),
       ...(input.phase !== undefined ? { phase: input.phase } : {}),
     };
     result = await executeRuntimeToolCall({
@@ -1485,8 +1515,10 @@ function createPhaseExecution(
   // second call in the same execution each get their own.
   const visit = state.metrics.phaseTransitions.length;
   let delegations = 0;
+  const askHandler = config.runtime?.ask ?? config.interact;
   const execution: PhaseExecution = {
     interaction,
+    ...(askHandler === undefined ? {} : { ask: askHandler }),
     agents: {
       delegate(options) {
         if (!config.runtime?.delegate) throw new Error("Child Agents are not supported in this runtime.");
@@ -1543,11 +1575,10 @@ function createPhaseExecution(
         },
         ...(options.output === "internal" ? { internal: true } : {}),
         interact: async (interactionReq: RunInteractionRequest) => {
-          const handler = config.runtime?.interact ?? config.interact;
-          if (!handler) {
+          if (!askHandler) {
             throw new Error("Run interactions are not supported in this runtime.");
           }
-          return handler(interactionReq);
+          return askHandler(interactionReq);
         },
         tools: {
           list: () => {

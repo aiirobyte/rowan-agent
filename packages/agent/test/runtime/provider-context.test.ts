@@ -235,7 +235,7 @@ test("provider interact resolves when answered and live interaction is visible o
     expect(interactionId).toBeDefined();
 
     // Respond to the live interaction
-    await run.respondInteraction({
+    await run.respond({
       interactionId: interactionId!,
       input: "confirmed_by_user",
     });
@@ -1025,7 +1025,7 @@ test("provider tools.call whose before_tool_call hook asks a permission: the dur
     await consumer.caughtUp;
     const firstBoundary = await run.wait();
     if (firstBoundary.type !== "input_required") throw new Error("Expected held input.");
-    await run.respondInteraction({ interactionId: firstBoundary.interactions[0]!.id, input: "allow" });
+    await run.respond({ interactionId: firstBoundary.interactions[0]!.id, input: "allow" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     consumer.stop();
 
@@ -1099,7 +1099,7 @@ test("declining a provider tool interaction fails that call and leaves the Run a
     });
 
     const interactionId = await waitForLiveInteraction(run);
-    await run.respondInteraction({ interactionId, cancel: true });
+    await run.respond({ interactionId, cancel: true });
 
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(firstOutcome).toEqual({
@@ -1172,7 +1172,7 @@ test("after an answered call, a later tools.call in the same execution gets its 
     });
 
     const interactionId = await waitForLiveInteraction(run);
-    await run.respondInteraction({ interactionId, input: "allow" });
+    await run.respond({ interactionId, input: "allow" });
 
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(firstOutcome).toMatchObject({ ok: true });
@@ -1300,7 +1300,7 @@ test("Tool that asks from execute re-runs with its answer", async () => {
 
     const interactionId = await waitForLiveInteraction(run);
     expect(await run.snapshot()).toMatchObject({ state: "input_required" });
-    await run.respondInteraction({ interactionId, input: "yes" });
+    await run.respond({ interactionId, input: "yes" });
 
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(executions).toEqual([undefined, "yes"]);
@@ -1372,7 +1372,7 @@ test("two consecutive provider tools.call to a permission-gated tool both requir
     expect(executions).toBe(0);
 
     // Approve the first call
-    await run.respondInteraction({ interactionId: firstInteractionId, input: "allow" });
+    await run.respond({ interactionId: firstInteractionId, input: "allow" });
 
     // 2. Second interaction must open and wait! (It must NOT run without asking!)
     const secondInteractionId = await waitForLiveInteraction(run);
@@ -1385,7 +1385,7 @@ test("two consecutive provider tools.call to a permission-gated tool both requir
     expect(executions).toBe(1); // Only the first tool has executed so far!
 
     // Approve the second call
-    await run.respondInteraction({ interactionId: secondInteractionId, input: "allow" });
+    await run.respond({ interactionId: secondInteractionId, input: "allow" });
 
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(executions).toBe(2);
@@ -1445,7 +1445,7 @@ test("declined first provider tool call does not auto-decline a subsequent provi
 
     // 1. First interaction opens -> decline it (cancel: true)
     const firstInteractionId = await waitForLiveInteraction(run);
-    await run.respondInteraction({ interactionId: firstInteractionId, cancel: true });
+    await run.respond({ interactionId: firstInteractionId, cancel: true });
 
     // 2. Second interaction MUST open and wait! It must not auto-decline or fail.
     const secondInteractionId = await waitForLiveInteraction(run);
@@ -1453,7 +1453,7 @@ test("declined first provider tool call does not auto-decline a subsequent provi
     expect(executions).toBe(0);
 
     // Approve the second call
-    await run.respondInteraction({ interactionId: secondInteractionId, input: "allow" });
+    await run.respond({ interactionId: secondInteractionId, input: "allow" });
 
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(executions).toBe(1);

@@ -313,9 +313,16 @@ export function materializeHistorySeed(agentId: AgentId, source: readonly Messag
   const toolIds = new Map<ToolCallId, ToolCallId>();
   return source.map((message, sequenceWithinRun) => {
     const base = { ...clone(message), id: createId("msg") as MessageId, agentId, runId: seedRunId, sequenceWithinRun, createdAt: createTimestamp() };
-    return (message.role === "interaction"
-      ? base
-      : { ...base, content: remapSeedContent(message.content, toolIds), messageRevision: message.messageRevision ?? 0 }) as Message;
+    if (message.role === "interaction") {
+      if (message.toolCallId === undefined) return base as Message;
+      let toolCallId = toolIds.get(message.toolCallId);
+      if (toolCallId === undefined) {
+        toolCallId = createId("tool") as ToolCallId;
+        toolIds.set(message.toolCallId, toolCallId);
+      }
+      return { ...base, toolCallId } as Message;
+    }
+    return { ...base, content: remapSeedContent(message.content, toolIds), messageRevision: message.messageRevision ?? 0 } as Message;
   });
 }
 
@@ -1405,6 +1412,19 @@ export class DurableStoreCore implements DurableStore {
     });
   }
 
+  commitUserMessage(lease: OwnerLease, input: Parameters<OwnedStore["commitUserMessage"]>[0]): { run: RunRecord; message: UserMessage } {
+    const key = `user_message:${input.message.id}`;
+    const payload = canonicalJson([input.runId, input.execution.executionId, input.expectedRevision, input.message] as never);
+    return this.withExecOp(lease, key, payload, input.runId, input.expectedRevision, input.execution, ["running", "input_required"], (existing) => {
+      if (this.repo.hasMessage(input.message.id)) throw runConflict(existing);
+      const run = clone(existing);
+      const message: UserMessage = { ...clone(input.message), agentId: run.agentId, runId: run.id, role: "user", sequenceWithinRun: this.repo.nextMessageSequence(run.id) };
+      this.bumpRun(run);
+      this.emitMessage(run, message);
+      return { run: clone(run), message: clone(message) };
+    });
+  }
+
   commitInputRequired(lease: OwnerLease, input: Parameters<OwnedStore["commitInputRequired"]>[0]): RunRecord {
     if (typeof input.phase !== "string" || input.phase.length === 0) throw new TypeError("phase must be non-empty");
     const interactions = input.interactions ?? [];
@@ -1455,7 +1475,7 @@ export class DurableStoreCore implements DurableStore {
 
   answerInteraction(lease: OwnerLease, input: Parameters<OwnedStore["answerInteraction"]>[0]): RunRecord {
     if (input.interactionId.trim().length === 0) throw new TypeError("interactionId must be non-empty");
-    if (!input.cancel && input.input === undefined) throw new TypeError("respondInteraction requires input or cancel: true");
+    if (!input.cancel && input.input === undefined) throw new TypeError("respond requires input or cancel: true");
     const key = `interaction_answer:${input.runId}:${input.interactionId}`;
     const payload = canonicalJson([input.input ?? null, input.cancel ?? false, input.metadata ?? null, input.turn?.turnContexts ?? null] as never);
     return this.withRunOp(lease, key, payload, input.runId, input.expectedRevision, ["input_required"], (existing) => {
@@ -1684,7 +1704,7 @@ export class DurableStoreCore implements DurableStore {
   cancelRun(lease: OwnerLease, input: Parameters<OwnedStore["cancelRun"]>[0]): RunRecord {
     return this.withWrite(lease, () => {
       const key = `cancel:${input.runId}:${input.expectedRevision ?? "current"}`;
-      const payload = canonicalJson([input.reason ?? null, input.output ?? null] as never);
+      const payload = canonicalJson([input.reason ?? null, input.output ?? null, input.failure ?? null] as never);
       const replay = this.replayOperation(key, payload);
       if (replay) return replay as RunRecord;
       const existing = this.requireRun(input.runId);
@@ -1716,7 +1736,9 @@ export class DurableStoreCore implements DurableStore {
       for (const tc of activeToolCalls) this.interruptToolCall(run, tc, input.reason ?? "The Run was cancelled.", sequence++);
       if (input.output && input.output.content.length > 0) this.emitMessage(run, { ...clone(input.output), sequenceWithinRun: sequence++ });
       this.cancelOpenInteractions(run, sequence);
-      if (indeterminateIds.length > 0) {
+      if (input.failure) {
+        this.failRun(run, from, clone(input.failure), priorExecution);
+      } else if (indeterminateIds.length > 0) {
         this.failRun(run, from, {
           code: "tool_indeterminate",
           message: input.reason ?? "The Run was cancelled while a Tool effect was in flight.",
@@ -1949,6 +1971,7 @@ class OwnedStoreHandle implements OwnedStore {
   async failQueuedRun(input: Parameters<OwnedStore["failQueuedRun"]>[0]) { return this.core.failQueuedRun(this.lease, input); }
   async commitPhaseEntered(input: Parameters<OwnedStore["commitPhaseEntered"]>[0]) { return this.core.commitPhaseEntered(this.lease, input); }
   async commitPhaseOutput(input: Parameters<OwnedStore["commitPhaseOutput"]>[0]) { return this.core.commitPhaseOutput(this.lease, input); }
+  async commitUserMessage(input: Parameters<OwnedStore["commitUserMessage"]>[0]) { return this.core.commitUserMessage(this.lease, input); }
   async commitInputRequired(input: Parameters<OwnedStore["commitInputRequired"]>[0]) { return this.core.commitInputRequired(this.lease, input); }
   async raiseInteraction(input: Parameters<OwnedStore["raiseInteraction"]>[0]) { return this.core.raiseInteraction(this.lease, input); }
   async answerInteraction(input: Parameters<OwnedStore["answerInteraction"]>[0]) { return this.core.answerInteraction(this.lease, input); }

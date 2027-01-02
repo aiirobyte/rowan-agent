@@ -1295,7 +1295,7 @@ test("AgentRuntime resumes an input-required Run without replaying its original 
     expect(first.type).toBe("input_required");
     if (first.type !== "input_required") return;
     const before = await run.snapshot();
-    await run.respondInteraction({ interactionId: first.interactions[0]!.id, input: "production" });
+    await run.respond({ interactionId: first.interactions[0]!.id, input: "production" });
     const second = await run.wait();
     expect(second.type).toBe("input_required");
     expect(requests[1]?.messages

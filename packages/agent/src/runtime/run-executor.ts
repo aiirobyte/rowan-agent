@@ -8,49 +8,33 @@ import type {
   AssistantMessage,
   ConfigToken,
   ContextCandidate,
-  EventCursor,
-  EventId,
   ExecutionId,
   JsonObject,
   JsonValue,
   Message,
   MessageId,
-  RunEvent,
   RunFailure,
   RunId,
   ToolCallId,
+  UserMessage,
 } from "../runtime-events";
 import {
-  assertMetadata,
-  assertStartOptions,
-  normalizeContextCandidates,
-  normalizeScopeRef,
   normalizeUserInput,
   providerOptionsFromUserInput,
   thinkingLevelFromUserInput,
-  type AgentConfig,
   type AgentRecord,
-  type AgentRun,
-  type AgentRuntimeOptions,
   type ContextCompactionRecord,
   type EntryPhaseSpec,
-  type EphemeralRunOptions,
   type ExecutionToken,
   type OwnedStore,
   type PreparedTurn,
   type ResolvedAgentContext,
-  type ResourceGrantEntry,
-  type RunBoundary,
   type RunClaim,
   type RunRecord,
-  type RunSnapshot,
   type Tool as DurableTool,
   type UserInput,
 } from "./contracts";
 import {
-  parseAgentConfig,
-  resolveConfigurationSnapshot,
-  resolveTurnContexts,
   type AgentGenerationOptions,
   type ConfigurationSnapshot,
 } from "./configuration-snapshot";
@@ -90,13 +74,23 @@ import { resolveCatalogModelStream } from "./model-stream";
 import { createMergedToolCall, DurableToolExecutor, toolCallArgs, type ExecutionToolConfig } from "./durable-tool-executor";
 import { hasUserInput } from "./durable-store";
 import type { TransientRunEvent, TransientRunEventHub } from "./transient-run-events";
-import { createId, createTimestamp, deferred, withAbort } from "../utils";
+import { createId } from "../utils";
 
 const DEFAULT_POLL_MS = 25;
-const MAX_TIMEOUT_MS = 2_147_483_647;
+export const MAX_TIMEOUT_MS = 2_147_483_647;
 const MAX_AGENT_ID_LENGTH = 128;
 const MAX_CLAIM_RETRIES = 4;
 const OWNERSHIP_OR_STATE_CONFLICT = new Set(["run_state_conflict", "runtime_ownership_lost", "run_not_found"]);
+
+export type ExecuteRunOptions = Readonly<{
+  store?: OwnedStore;
+  ephemeral?: boolean;
+  timeoutMs?: number;
+  timedOut?: () => Error | undefined;
+  cancelReason?: () => string | undefined;
+  onTransientEvent?: (event: TransientRunEvent) => void;
+  markSettling?: () => void;
+}>;
 
 export type ActiveExecution = Readonly<{
   controller: AbortController;
@@ -136,10 +130,11 @@ export type DurableRunExecutorHost = Readonly<{
     needsContextConfig: boolean;
     resolveModelStream: boolean;
     allowDeferred: boolean;
+    ephemeral?: boolean;
     signal: AbortSignal;
   }>): Promise<TurnPreparationResult>;
   registerPreparationController(runId: RunId, controller: AbortController): () => void;
-  archiveDirFor(agentId: AgentId): string | undefined;
+  archiveDirFor(agentId: AgentId, runId?: RunId): string | undefined;
   cancelLiveInteractions(runId: RunId, reason: string): void;
   handleRunEnd(runId: RunId, agentId: AgentId, outcome: unknown): Promise<void>;
   liveInteract(
@@ -151,40 +146,10 @@ export type DurableRunExecutorHost = Readonly<{
     onRevision: (revision: number) => void,
   ): Promise<JsonValue>;
   delegate(parentAgentId: AgentId, options: DelegateOptions & { idempotencyKey: string }): Promise<DelegateResult>;
-  start(
-    agentId: AgentId,
-    input: UserInput,
-    options: { idempotencyKey: string; metadata?: JsonObject },
-  ): Promise<AgentRun>;
+  drainSteering(runId: RunId): readonly UserInput[];
   pump(): Promise<void>;
-  failQueued(run: RunRecord, message: string): Promise<void>;
+  failQueued(run: RunRecord, message: string, store?: OwnedStore): Promise<void>;
   tools: DurableToolExecutor;
-}>;
-
-export type EphemeralRunHost = Readonly<{
-  resources: RuntimeBootstrapRegistry;
-  defaultModel?: ModelRef;
-  resolveModelStream?: AgentRuntimeOptions["resolveModelStream"];
-  grantsFor(input: Readonly<{ agentId: AgentId; agentMetadata?: JsonObject; scope: ScopeRef }>): readonly ResourceGrantEntry[];
-  resolveStreamsForSnapshot(input: Readonly<{
-    snapshot: ConfigurationSnapshot;
-    agentId: AgentId;
-    agentMetadata?: JsonObject;
-    runId: RunId;
-    scope: ScopeRef;
-    ephemeral: boolean;
-    pinned: boolean;
-    allowDeferred: boolean;
-    signal: AbortSignal;
-  }>): Promise<
-    | { kind: "available"; snapshot: ConfigurationSnapshot; model: ModelRef; stream: StreamFn; contextWindow?: number }
-    | { kind: "deferred"; retryAfterMs?: number }
-    | { kind: "unavailable"; reason: string }
-  >;
-  assertOpen(): void;
-  isClosed(): boolean;
-  registerController(controller: AbortController): () => void;
-  registerTask(task: Promise<void>): () => void;
 }>;
 
 type ExecutionMode = "single" | "phase";
@@ -214,8 +179,6 @@ type RunTurnLifecycle = Readonly<{
   buildContext(): Promise<AgentContext> | AgentContext;
   beforeExecute?(): Promise<void> | void;
   turnOptions(context: AgentContext): Omit<ExecuteTurnLifecycle, "context">;
-  abortSignal?: AbortSignal;
-  abortOnSignal?: boolean;
   recoverFromFailure?(
     result: Extract<OneShotExecutionResult, { type: "failed" }>,
     context: AgentContext,
@@ -231,11 +194,11 @@ type RunTurnLifecycle = Readonly<{
   cleanup?(): Promise<void> | void;
 }>;
 
-function ephemeralArchiveDir(runId: RunId): string {
+export function ephemeralArchiveDir(runId: RunId): string {
   return join(tmpdir(), "rowan-tool-results", "ephemeral", runId);
 }
 
-function assertEphemeralAgentId(agentId: unknown): asserts agentId is AgentId {
+export function assertEphemeralAgentId(agentId: unknown): asserts agentId is AgentId {
   if (
     typeof agentId !== "string"
     || agentId.length === 0
@@ -255,10 +218,6 @@ export function abortError(message = "Operation aborted."): Error {
   const error = new Error(message);
   error.name = "AbortError";
   return error;
-}
-
-function abortReason(signal?: AbortSignal): unknown {
-  return signal?.reason !== undefined ? signal.reason : abortError("Ephemeral run aborted.");
 }
 
 function errorMessage(error: unknown, fallback = "Execution failed."): string {
@@ -508,20 +467,13 @@ async function runTurn(plan: ResolvedTurnPlan, lifecycle: RunTurnLifecycle): Pro
   try {
     let context = await lifecycle.buildContext();
     await lifecycle.beforeExecute?.();
-    const invoke = async (targetContext: AgentContext): Promise<OneShotExecutionResult> => {
-      const promise = executeTurn(plan, { context: targetContext, ...lifecycle.turnOptions(targetContext) });
-      if (!lifecycle.abortOnSignal || !lifecycle.abortSignal) return promise;
-      void promise.catch(() => undefined);
-      return withAbort(promise, lifecycle.abortSignal);
-    };
+    const invoke = (targetContext: AgentContext): Promise<OneShotExecutionResult> =>
+      executeTurn(plan, { context: targetContext, ...lifecycle.turnOptions(targetContext) });
     let result = await invoke(context);
     if (result.type === "failed" && lifecycle.recoverFromFailure) {
       const recovered = await lifecycle.recoverFromFailure(result, context, invoke);
       result = recovered.result;
       context = recovered.context;
-    }
-    if (lifecycle.abortOnSignal && lifecycle.abortSignal?.aborted) {
-      throw lifecycle.abortSignal.reason ?? abortReason();
     }
     await lifecycle.beforeSettle?.(result);
     if (lifecycle.isCancelled()) {
@@ -552,11 +504,6 @@ export function computeRunUsage(messages: readonly Message[]): LlmTokenUsage | u
     }
   }
   return usage;
-}
-
-function countToolUses(message: Message): number {
-  if (message.role !== "assistant" || !Array.isArray(message.content)) return 0;
-  return message.content.filter((part) => part.type === "tool_use").length;
 }
 
 function rowanPhaseMetadata(run: RunRecord): Record<string, unknown> | undefined {
@@ -641,17 +588,17 @@ function hasVisibleAssistantText(message: AssistantMessage): boolean {
 }
 
 async function prefixContextFor(
-  host: DurableRunExecutorHost,
+  store: OwnedStore,
   input: Readonly<{ messages: readonly Message[]; agentId: AgentId; turnToken: ConfigToken }>,
 ): Promise<ResolvedAgentContext | undefined> {
   const prefix = prefixContextConfiguration(input.messages);
   if (prefix === undefined || prefix.token === input.turnToken) return undefined;
-  const snapshot = await host.owned.getSnapshot(input.agentId, prefix.token);
+  const snapshot = await store.getSnapshot(input.agentId, prefix.token);
   return snapshot ? projectSnapshotContext(snapshot) : undefined;
 }
 
-async function cancelQueuedBeforeClaim(host: DurableRunExecutorHost, run: RunRecord): Promise<void> {
-  await host.owned.cancelRun({
+async function cancelQueuedBeforeClaim(store: OwnedStore, host: DurableRunExecutorHost, run: RunRecord): Promise<void> {
+  await store.cancelRun({
     runId: run.id,
     expectedRevision: run.revision,
     reason: host.cancellationReasons.get(run.id) ?? "Agent run stopped.",
@@ -660,380 +607,17 @@ async function cancelQueuedBeforeClaim(host: DurableRunExecutorHost, run: RunRec
   });
 }
 
-export async function startEphemeralRun(
-  host: EphemeralRunHost,
-  config: AgentConfig,
-  input: UserInput,
-  options: EphemeralRunOptions = {},
-): Promise<AgentRun> {
-  host.assertOpen();
-  if (
-    options.timeoutMs !== undefined
-    && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0 || options.timeoutMs > MAX_TIMEOUT_MS)
-  ) {
-    throw new RangeError(`timeoutMs must be a positive finite number no greater than ${MAX_TIMEOUT_MS}`);
-  }
-  assertStartOptions(options);
-  if (options.agentId !== undefined) assertEphemeralAgentId(options.agentId);
-  if (options.metadata !== undefined) assertMetadata(options.metadata, "metadata");
-  if (options.signal?.aborted) throw abortReason(options.signal);
-  if (options.signal != null && typeof options.signal.addEventListener !== "function") {
-    throw new TypeError("options.signal must be an AbortSignal");
-  }
-
-  const parsedConfig = parseAgentConfig(config);
-  const normalizedInput = normalizeUserInput(input);
-  const scope: ScopeRef = options.scope === undefined ? [] : normalizeScopeRef(options.scope, "options.scope");
-  const inputTurnContexts = normalizeContextCandidates(options.turnContexts, "options.turnContexts");
-  const agentId = options.agentId ?? (createId("agent") as AgentId);
-  const runId = createId("run") as RunId;
-  const executionId = createId("exec") as ExecutionId;
-  const grants = host.grantsFor({
-    agentId,
-    ...(options.metadata === undefined ? {} : { agentMetadata: options.metadata }),
-    scope,
-  });
-  const initialSnapshot = resolveConfigurationSnapshot(host.resources, parsedConfig, {
-    grants,
-    defaultModel: host.defaultModel,
-  }).snapshot;
-  const effectiveTurnContexts = resolveTurnContexts(
-    initialSnapshot.contexts,
-    parsedConfig.turnContexts,
-    inputTurnContexts,
-  );
-  const createdAt = createTimestamp();
-  let updatedAt = createdAt;
-  let revision = 1;
-  let eventSequence = 0;
-  let terminalBoundary: RunBoundary | undefined;
-  let terminalEmitted = false;
-  let toolCallCount = 0;
-  let lastOutput: AssistantMessage | undefined;
-
-  const messages: Message[] = [];
-  const emittedMessageIds = new Set<string>();
-  const eventLog: RunEvent[] = [];
-  const waiters = new Set<() => void>();
-  const doneDeferred = deferred<RunBoundary>();
-  const controller = new AbortController();
-  let lastCursor = `ephemeral:${runId}:0` as EventCursor;
-
-  const notifyWaiters = (): void => {
-    for (const wake of [...waiters]) {
-      waiters.delete(wake);
-      wake();
-    }
+export async function executeRun(
+  host: DurableRunExecutorHost,
+  run: RunRecord,
+  options: ExecuteRunOptions = {},
+): Promise<void> {
+  const store = options.store ?? host.owned;
+  const isEphemeral = options.ephemeral === true;
+  const archiveDir = isEphemeral ? ephemeralArchiveDir(run.id) : host.archiveDirFor(run.agentId, run.id);
+  const cleanupEphemeralArchive = async () => {
+    if (isEphemeral && archiveDir) await rm(archiveDir, { recursive: true, force: true }).catch(() => undefined);
   };
-  const pushEvent = (event: RunEvent): void => {
-    eventLog.push(event);
-    notifyWaiters();
-  };
-  const emitDurableLike = (payload: Record<string, unknown>): void => {
-    const cursor = `ephemeral:${runId}:${++eventSequence}` as EventCursor;
-    lastCursor = cursor;
-    pushEvent({
-      id: createId("evt") as EventId,
-      schemaVersion: 1,
-      cursor,
-      durability: "durable",
-      agentId,
-      runId,
-      runRevision: revision,
-      ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
-      createdAt: createTimestamp(),
-      ...payload,
-    } as unknown as RunEvent);
-  };
-  const commitMessage = (message: Message): void => {
-    if (emittedMessageIds.has(message.id)) return;
-    emittedMessageIds.add(message.id);
-    messages.push(message);
-    if (message.role === "assistant") {
-      lastOutput = message;
-      toolCallCount += countToolUses(message);
-    }
-    emitDurableLike({ kind: "message_committed", message });
-  };
-  const buildSnapshot = (): RunSnapshot => {
-    const base = {
-      runId,
-      agentId,
-      agentSequence: 0,
-      revision,
-      input: normalizedInput,
-      scope,
-      ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
-      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-      ...(options.phasePayload === undefined ? {} : { phasePayload: options.phasePayload }),
-      ...(options.entryPhases === undefined ? {} : { entryPhases: options.entryPhases }),
-      messageCount: messages.length,
-      toolCallCount,
-      createdAt,
-      updatedAt,
-      cursor: lastCursor,
-    };
-    if (terminalBoundary?.type === "completed") {
-      return { ...base, state: "completed", outcome: terminalBoundary.outcome, ...(terminalBoundary.output === undefined ? {} : { output: terminalBoundary.output }) };
-    }
-    if (terminalBoundary?.type === "failed") return { ...base, state: "failed", failure: terminalBoundary.failure };
-    if (terminalBoundary?.type === "cancelled") {
-      return { ...base, state: "cancelled", ...(terminalBoundary.reason === undefined ? {} : { reason: terminalBoundary.reason }) };
-    }
-    return { ...base, state: "running" };
-  };
-
-  if (hasUserInput(normalizedInput)) {
-    const inputObject = typeof normalizedInput === "string" ? { content: normalizedInput } : normalizedInput;
-    commitMessage({
-      id: createId("msg") as MessageId,
-      agentId,
-      runId,
-      role: "user",
-      content: inputObject.content,
-      ...(inputObject.metadata ? { metadata: inputObject.metadata } : {}),
-      ...(effectiveTurnContexts.length > 0 ? { contexts: effectiveTurnContexts } : {}),
-      sequenceWithinRun: 0,
-      createdAt,
-    });
-  }
-  const initialHistory = [...messages];
-  emitDurableLike({ kind: "run_state_changed", from: null, to: "running" });
-
-  let callerCancelled = false;
-  let cancelReason: string | undefined;
-  let timeoutError: Error | undefined;
-  let started = false;
-  let endOutcome: unknown;
-  let archiveDir: string | undefined;
-  let finalBoundary: RunBoundary | undefined;
-  let ephemeralAssembly: ExtensionAssembly | undefined;
-
-  const setFailed = (failure: RunFailure): void => {
-    endOutcome = failureOutcome(failure.message, "failed");
-    finalBoundary = { type: "failed", failure };
-  };
-
-  const onCallerAbort = () => {
-    if (!controller.signal.aborted) controller.abort(abortReason(options.signal));
-  };
-  const callerAbortListenerAttached = options.signal != null;
-  if (callerAbortListenerAttached) options.signal!.addEventListener("abort", onCallerAbort, { once: true });
-  const cleanupController = host.registerController(controller);
-  const timer = options.timeoutMs === undefined ? undefined : setTimeout(() => {
-    if (controller.signal.aborted) return;
-    timeoutError = new Error(`Ephemeral run timed out after ${options.timeoutMs}ms.`);
-    timeoutError.name = "TimeoutError";
-    controller.abort(timeoutError);
-  }, options.timeoutMs);
-
-  const transientHandlers = createTransientEventHandlers(
-    runId,
-    executionId,
-    (event) => pushEvent(event as unknown as RunEvent),
-    () => !controller.signal.aborted,
-  );
-
-  const cleanupAndSettle = async (): Promise<void> => {
-    if (timer !== undefined) clearTimeout(timer);
-    if (callerAbortListenerAttached) options.signal?.removeEventListener?.("abort", onCallerAbort);
-    cleanupController();
-    if (started) {
-      await host.resources.extensionRunner.emitRunEnd({ runId, agentId, outcome: endOutcome }).catch(() => undefined);
-    }
-    await ephemeralAssembly?.dispose().catch(() => undefined);
-    host.resources.extensionRunner.dropRunState(runId);
-    if (archiveDir) await rm(archiveDir, { recursive: true, force: true }).catch(() => undefined);
-
-    const settled: RunBoundary = finalBoundary ?? {
-      type: "failed",
-      failure: { code: "execution_failed", message: "Ephemeral run ended unexpectedly." },
-    };
-    revision += 1;
-    updatedAt = createTimestamp();
-    terminalBoundary = settled;
-    if (settled.type === "completed") {
-      emitDurableLike({ kind: "run_state_changed", from: "running", to: "completed", outcome: settled.outcome, ...(settled.output === undefined ? {} : { output: settled.output }) });
-    } else if (settled.type === "failed") {
-      emitDurableLike({ kind: "run_state_changed", from: "running", to: "failed", failure: settled.failure });
-    } else if (settled.type === "cancelled") {
-      emitDurableLike({ kind: "run_state_changed", from: "running", to: "cancelled", ...(settled.reason === undefined ? {} : { reason: settled.reason }) });
-    }
-    terminalEmitted = true;
-    notifyWaiters();
-    doneDeferred.resolve(settled);
-  };
-
-  const settleError = (error: unknown): void => {
-    const msg = errorMessage(error);
-    if (timeoutError !== undefined && options.timeoutMs !== undefined) {
-      setFailed({ code: "timeout", message: timeoutError.message, timeoutMs: options.timeoutMs });
-    } else if (callerCancelled || controller.signal.aborted) {
-      const reason = cancelReason ?? (controller.signal.reason instanceof Error ? controller.signal.reason.message : msg);
-      endOutcome = failureOutcome(reason, "cancelled");
-      finalBoundary = { type: "cancelled", reason };
-    } else if (error instanceof RuntimeError && error.code === "configuration_unavailable") {
-      const message = typeof error.details?.reason === "string" && error.details.reason.length > 0 ? error.details.reason : error.message;
-      setFailed({ code: "configuration_unavailable", message });
-    } else {
-      setFailed({
-        code: "execution_failed",
-        message: msg,
-        ...(error instanceof PhaseBindingError ? { details: { code: error.code } } : {}),
-      });
-    }
-  };
-
-  const runBackground = async (): Promise<void> => {
-    let plan: ResolvedTurnPlan;
-    try {
-      if (host.isClosed()) throw new RuntimeError("runtime_closed", null);
-      archiveDir = ephemeralArchiveDir(runId);
-      const modelRes = await host.resolveStreamsForSnapshot({
-        snapshot: initialSnapshot,
-        agentId,
-        ...(options.metadata === undefined ? {} : { agentMetadata: options.metadata }),
-        runId,
-        scope,
-        ephemeral: true,
-        pinned: false,
-        allowDeferred: false,
-        signal: controller.signal,
-      });
-      if (modelRes.kind === "unavailable") {
-        throw new RuntimeError("configuration_unavailable", { agentId, runId, retryable: false, reason: modelRes.reason });
-      }
-      if (modelRes.kind === "deferred") {
-        throw new RuntimeError("configuration_unavailable", {
-          agentId,
-          runId,
-          retryable: true,
-          reason: `Model stream resolution deferred${modelRes.retryAfterMs === undefined ? "" : ` for ${modelRes.retryAfterMs}ms`}.`,
-        });
-      }
-      plan = await prepareTurn({
-        snapshot: modelRes.snapshot,
-        extensionRunner: host.resources.extensionRunner,
-        userInput: normalizedInput,
-        ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-        toolArchiveDir: archiveDir,
-        agentId,
-        scope,
-        phaseBindings: host.resources.phaseBindings,
-        resolveTool: (ref, origin) => host.resources.resolveToolBinding(ref, origin),
-        signal: controller.signal,
-        resolvedModelStream: {
-          model: modelRes.model,
-          stream: modelRes.stream,
-          ...(modelRes.contextWindow === undefined ? {} : { contextWindow: modelRes.contextWindow }),
-        },
-        ...(options.phasePayload === undefined ? {} : { initialPhasePayload: options.phasePayload }),
-        ...(options.entryPhases === undefined ? {} : { entryPhases: options.entryPhases }),
-      });
-      ephemeralAssembly = plan.assembly;
-    } catch (error) {
-      settleError(error);
-      await cleanupAndSettle();
-      return;
-    }
-
-    await runTurn(plan, {
-      buildContext: () => buildExecutionModelContext({
-        assembly: plan.assembly,
-        mode: plan.mode,
-        ...(plan.phaseRegistry === undefined ? {} : { phaseRegistry: plan.phaseRegistry }),
-        messages: initialHistory,
-      }).context,
-      beforeExecute: async () => {
-        if (controller.signal.aborted) throw controller.signal.reason ?? abortReason();
-        if (host.isClosed()) throw new RuntimeError("runtime_closed", null);
-        await emitRunStartEvent(host.resources.extensionRunner, runId, agentId, input, options.metadata);
-        started = true;
-      },
-      turnOptions: () => ({
-        execution: {
-          agentId,
-          runId,
-          executionId,
-          input: typeof normalizedInput === "string" ? normalizedInput : normalizedInput.content,
-          ...(options.metadata === undefined ? {} : { runMetadata: options.metadata }),
-          scope,
-          ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-        },
-        ...(plan.snapshot.maxAttempts === undefined ? {} : { maxAttempts: plan.snapshot.maxAttempts }),
-        signal: controller.signal,
-        onMessage: async (message) => { commitMessage(message); },
-        ...transientHandlers,
-      }),
-      abortSignal: controller.signal,
-      abortOnSignal: true,
-      isCancelled: () => controller.signal.aborted,
-      settleCancelled: () => { throw controller.signal.reason ?? abortReason(); },
-      settleInputRequired: () => setFailed({ code: "execution_failed", message: "Ephemeral run cannot suspend for input_required; use a durable Run instead." }),
-      settleCompleted: (result) => {
-        for (const message of result.messages.slice(initialHistory.length)) commitMessage(message);
-        const usage = computeRunUsage(messages);
-        endOutcome = result.outcome;
-        finalBoundary = {
-          type: "completed",
-          outcome: result.outcome,
-          ...(lastOutput === undefined ? {} : { output: lastOutput }),
-          ...(usage === undefined ? {} : { usage }),
-        };
-      },
-      settleFailed: (result) => settleError(result.error),
-      settleError,
-      cleanup: cleanupAndSettle,
-    });
-  };
-
-  const backgroundTask = runBackground();
-  const cleanupTask = host.registerTask(backgroundTask);
-  void backgroundTask.finally(cleanupTask);
-
-  const waitForChange = (signal?: AbortSignal): Promise<void> =>
-    new Promise<void>((resolve, reject) => {
-      if (signal?.aborted) { reject(abortError()); return; }
-      const wake = () => { signal?.removeEventListener("abort", onAbort); resolve(); };
-      const onAbort = () => { waiters.delete(wake); reject(abortError()); };
-      waiters.add(wake);
-      signal?.addEventListener("abort", onAbort, { once: true });
-    });
-
-  return {
-    id: runId,
-    async snapshot(): Promise<RunSnapshot> { return structuredClone(buildSnapshot()); },
-    async messages(): Promise<readonly Message[]> { return structuredClone(messages); },
-    async *observe(observeOptions?: { after?: EventCursor; signal?: AbortSignal }): AsyncIterable<RunEvent> {
-      if (observeOptions?.after !== undefined) {
-        throw new TypeError("Ephemeral runs do not support durable observe cursors (options.after).");
-      }
-      let index = 0;
-      while (true) {
-        if (index < eventLog.length) { yield structuredClone(eventLog[index++]!); continue; }
-        if (terminalEmitted) return;
-        if (observeOptions?.signal?.aborted) throw abortError();
-        await waitForChange(observeOptions?.signal);
-      }
-    },
-    async wait(waitOptions?: { signal?: AbortSignal }): Promise<RunBoundary> {
-      if (waitOptions?.signal?.aborted) throw abortError();
-      return structuredClone(waitOptions?.signal ? await withAbort(doneDeferred.promise, waitOptions.signal) : await doneDeferred.promise);
-    },
-    async respondInteraction(interactionInput: { interactionId: string; input?: JsonValue; cancel?: boolean; metadata?: JsonObject; turnContexts?: readonly ContextCandidate[] }): Promise<void> {
-      throw new RuntimeError("input_request_conflict", { runId, interactionId: interactionInput.interactionId, reason: "not_found" });
-    },
-    async cancel(reason?: string): Promise<RunBoundary> {
-      if (terminalEmitted && terminalBoundary) return structuredClone(terminalBoundary);
-      callerCancelled = true;
-      cancelReason = reason ?? "Agent run stopped.";
-      if (!controller.signal.aborted) controller.abort(abortError(cancelReason));
-      return structuredClone(await doneDeferred.promise);
-    },
-  };
-}
-
-export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRecord): Promise<void> {
   let claim: RunClaim | undefined;
   let currentAssembly: ExtensionAssembly | undefined;
   let executionRevision = run.revision;
@@ -1046,25 +630,68 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
     toolQueue = task.then(() => undefined, () => undefined);
     return task;
   };
+  const timeoutFailure = (): RunFailure | undefined => {
+    const timedOut = options.timedOut?.();
+    if (!timedOut || options.timeoutMs === undefined) return undefined;
+    return { code: "timeout", message: timedOut.message, timeoutMs: options.timeoutMs };
+  };
+  const commitTerminal = async (
+    executionId: ExecutionId,
+    endOutcome: unknown,
+    commit: () => Promise<unknown>,
+    preserveTransient = false,
+  ): Promise<void> => {
+    options.markSettling?.();
+    if (isEphemeral) {
+      await host.handleRunEnd(run.id, run.agentId, endOutcome);
+      await cleanupEphemeralArchive();
+    }
+    await commit();
+    host.transientEvents.clear(run.id, executionId, preserveTransient);
+    if (!isEphemeral) await host.handleRunEnd(run.id, run.agentId, endOutcome);
+  };
+  const failBeforeClaimIfTimedOut = async (): Promise<boolean> => {
+    const timedOut = timeoutFailure();
+    if (!timedOut) return false;
+    await cleanupEphemeralArchive();
+    const claimed = await store.claimRun({ runId: run.id, expectedRevision: run.revision }).catch(() => undefined);
+    if (claimed) {
+      await store.commitOutcome({ runId: run.id, execution: claimed.execution, expectedRevision: claimed.run.revision, failure: timedOut }).catch(() => undefined);
+    }
+    return true;
+  };
   const settleOuterError = async (error: unknown): Promise<void> => {
-    if (!claim && error instanceof RuntimeError && OWNERSHIP_OR_STATE_CONFLICT.has(error.code)) return;
     if (!claim) {
-      if (!host.isClosed()) {
+      await cleanupEphemeralArchive();
+      if (!(error instanceof RuntimeError && OWNERSHIP_OR_STATE_CONFLICT.has(error.code)) && !host.isClosed()) {
         const message = error instanceof PhaseBindingError
           ? `${error.code}: ${error.message}`
           : error instanceof RuntimeError && error.code === "configuration_unavailable"
             ? error.details.reason
             : errorMessage(error);
-        await host.failQueued(run, message);
+        await host.failQueued(run, message, store);
       }
       return;
     }
     host.cancelLiveInteractions(run.id, errorMessage(error));
     await toolQueue;
+    const activeClaim = claim;
+    const timedOut = timeoutFailure();
+    if (timedOut) {
+      await commitTerminal(
+        activeClaim.execution.executionId,
+        { ...failureOutcome(timedOut.message, "failed"), error: timedOut },
+        () => store.commitOutcome({ runId: run.id, execution: activeClaim.execution, expectedRevision: executionRevision, failure: timedOut }).catch(() => undefined),
+      );
+      return;
+    }
     if (host.cancellationRequested.has(run.id)) {
-      const reason = host.cancellationReasons.get(run.id) ?? "Agent run stopped.";
-      await host.owned.cancelRun({ runId: run.id, expectedRevision: executionRevision, reason }).catch(() => undefined);
-      await host.handleRunEnd(run.id, run.agentId, failureOutcome(reason, "cancelled"));
+      const reason = options.cancelReason?.() ?? host.cancellationReasons.get(run.id) ?? "Agent run stopped.";
+      await commitTerminal(
+        activeClaim.execution.executionId,
+        failureOutcome(reason, "cancelled"),
+        () => store.cancelRun({ runId: run.id, expectedRevision: executionRevision, reason }).catch(() => undefined),
+      );
       return;
     }
     const failure: RunFailure = {
@@ -1072,19 +699,13 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
       message: errorMessage(error),
       ...(error instanceof PhaseBindingError ? { details: { code: error.code } } : {}),
     };
-    const committed = await host.owned.commitOutcome({
-      runId: run.id,
-      execution: claim.execution,
-      expectedRevision: executionRevision,
-      failure,
-    }).catch(async (commitError) => {
-      await host.owned.cancelRun({
-        runId: run.id,
-        reason: commitError instanceof Error ? commitError.message : "Run failure could not be committed.",
-      }).catch(() => undefined);
-      return undefined;
-    });
-    await host.handleRunEnd(run.id, run.agentId, { ...failureOutcome(failure.message, "failed"), error: committed?.failure ?? failure });
+    await commitTerminal(
+      activeClaim.execution.executionId,
+      { ...failureOutcome(failure.message, "failed"), error: failure },
+      () => store.commitOutcome({ runId: run.id, execution: activeClaim.execution, expectedRevision: executionRevision, failure }).catch(async (commitError) => {
+        await store.cancelRun({ runId: run.id, reason: commitError instanceof Error ? commitError.message : "Run failure could not be committed." }).catch(() => undefined);
+      }),
+    );
   };
 
   try {
@@ -1102,7 +723,7 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
       agent = await host.requireAgent(run.agentId);
       const preparationController = new AbortController();
       const unregisterPreparation = host.registerPreparationController(run.id, preparationController);
-      if (host.isClosed() || host.cancellationRequested.has(run.id)) preparationController.abort();
+      if (host.isClosed() || host.cancellationRequested.has(run.id) || options.timedOut?.()) preparationController.abort();
 
       let prepared: TurnPreparationResult;
       try {
@@ -1114,12 +735,15 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
           ...(run.turnContexts === undefined ? {} : { inputTurnContexts: run.turnContexts }),
           needsContextConfig,
           resolveModelStream: true,
-          allowDeferred: true,
+          allowDeferred: !isEphemeral,
+          ...(isEphemeral ? { ephemeral: true } : {}),
           signal: preparationController.signal,
         });
       } catch (error) {
+        if (await failBeforeClaimIfTimedOut()) return;
         if (host.isClosed() || host.cancellationRequested.has(run.id)) {
-          if (host.cancellationRequested.has(run.id) && !host.isClosed()) await cancelQueuedBeforeClaim(host, run);
+          await cleanupEphemeralArchive();
+          if (host.cancellationRequested.has(run.id)) await cancelQueuedBeforeClaim(store, host, run);
           return;
         }
         throw error;
@@ -1127,8 +751,10 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
         unregisterPreparation();
       }
 
+      if (await failBeforeClaimIfTimedOut()) return;
       if (host.isClosed() || host.cancellationRequested.has(run.id)) {
-        if (host.cancellationRequested.has(run.id) && !host.isClosed()) await cancelQueuedBeforeClaim(host, run);
+        await cleanupEphemeralArchive();
+        if (host.cancellationRequested.has(run.id)) await cancelQueuedBeforeClaim(store, host, run);
         return;
       }
       if (prepared.kind === "stale") continue;
@@ -1137,19 +763,20 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
         return;
       }
       if (prepared.kind === "unavailable") {
-        await host.failQueued(run, prepared.reason);
+        await cleanupEphemeralArchive();
+        await host.failQueued(run, prepared.reason, store);
         return;
       }
 
       config = prepared.turn.snapshot;
       resolvedModelStream = prepared.resolvedModelStream;
 
-      if (!controlPhase && config.resources.phases.entries.some((snap) => snap.definition.name === COMPACT_PHASE_ID) && !host.autoCompactionRuns.has(run.id)) {
+      if (!isEphemeral && !controlPhase && config.resources.phases.entries.some((snap) => snap.definition.name === COMPACT_PHASE_ID) && !host.autoCompactionRuns.has(run.id)) {
         const contextWindow = resolvedModelStream?.contextWindow ?? await resolveContextWindowForModel(config.model);
-        const status = await host.owned.contextStatus(run.agentId, contextWindow);
+        const status = await store.contextStatus(run.agentId, contextWindow);
         if (status.thresholdTokens > 0 && status.tokens + estimateRunInputTokens(run.input) >= status.thresholdTokens) {
           host.autoCompactionRuns.add(run.id);
-          await host.owned.createRun({
+          await store.createRun({
             agentId: run.agentId,
             input: "",
             scope: run.scope,
@@ -1161,7 +788,6 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
         }
       }
 
-      const archiveDir = host.archiveDirFor(run.agentId);
       assembly = await assembleRegisteredExtensions(config, host.resources.extensionRunner, {
         ...(run.cwd === undefined ? {} : { cwd: run.cwd }),
         ...(archiveDir === undefined ? {} : { toolArchiveDir: archiveDir }),
@@ -1174,7 +800,7 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
       executionId = createId("exec") as ExecutionId;
 
       try {
-        claim = await host.owned.claimRun({
+        claim = await store.claimRun({
           runId: run.id,
           expectedRevision: run.revision,
           executionId,
@@ -1185,7 +811,7 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
         await assembly.dispose().catch(() => undefined);
         currentAssembly = undefined;
         if (error instanceof RuntimeError && error.code === "run_state_conflict" && attempt + 1 < MAX_CLAIM_RETRIES) {
-          const latestRun = (await host.owned.listRuns({ agentId: run.agentId })).find(({ id }) => id === run.id);
+          const latestRun = (await store.listRuns({ agentId: run.agentId })).find(({ id }) => id === run.id);
           if (latestRun && latestRun.state === "queued" && latestRun.revision === run.revision) {
             continue;
           }
@@ -1195,7 +821,8 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
     }
 
     if (!claim) {
-      await host.failQueued(run, "Turn preparation repeatedly raced with concurrent state changes.");
+      await cleanupEphemeralArchive();
+      await host.failQueued(run, "Turn preparation repeatedly raced with concurrent state changes.", store);
       return;
     }
 
@@ -1213,7 +840,7 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
       startedToolCalls: new Set(),
       providerToolCalls: new Map(),
     });
-    if (host.cancellationRequested.has(run.id)) controller.abort();
+    if (host.cancellationRequested.has(run.id) || options.timedOut?.()) controller.abort(options.timedOut?.());
     if (!host.startedRuns.has(run.id)) {
       host.startedRuns.add(run.id);
       await emitRunStartEvent(host.resources.extensionRunner, run.id, run.agentId, run.input, run.metadata);
@@ -1235,23 +862,26 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
     const { model, phaseRegistry } = plan;
     if (controlPhase && !phaseRegistry?.phases.has(controlPhase)) {
       await disposeAssembly();
+      await cleanupEphemeralArchive();
       const failure: RunFailure = { code: "execution_failed", message: `Phase "${controlPhase}" not found in Configuration Snapshot.` };
-      const committed = await host.owned.commitOutcome({ runId: run.id, execution: activeClaim.execution, expectedRevision: executionRevision, failure });
-      host.transientEvents.clear(run.id, activeClaim.execution.executionId);
-      await host.handleRunEnd(run.id, run.agentId, { ...failureOutcome(failure.message, "failed"), error: committed.failure ?? failure });
+      await commitTerminal(
+        activeClaim.execution.executionId,
+        { ...failureOutcome(failure.message, "failed"), error: failure },
+        () => store.commitOutcome({ runId: run.id, execution: activeClaim.execution, expectedRevision: executionRevision, failure }),
+      );
       return;
     }
 
     const turnDigest = configurationDigest(turnView);
     const isActiveExecution = () => host.executions.get(run.id)?.executionId === activeClaim.execution.executionId;
-    const canPublish = () => !host.isClosed() && !controller.signal.aborted && isActiveExecution();
+    const canPublish = () => (isEphemeral || !host.isClosed()) && !controller.signal.aborted && isActiveExecution();
     let executionTools: ExecutionToolConfig = {
       tools: assembly.context.tools,
       beforeToolCall: assembly.beforeToolCall,
       afterToolCall: assembly.afterToolCall,
     };
     const buildExecutionContext = async (messages: readonly Message[], phaseId?: string): Promise<AgentContext> => {
-      const prefix = await prefixContextFor(host, {
+      const prefix = await prefixContextFor(store, {
         messages,
         agentId: run.agentId,
         turnToken,
@@ -1268,18 +898,21 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
       executionTools = { tools: built.tools, beforeToolCall: assembly.beforeToolCall, afterToolCall: assembly.afterToolCall };
       return built.context;
     };
-    let phaseVisit = (await host.owned.listEvents()).filter((event) => event.runId === run.id && event.kind === "phase_entered").length;
+    let phaseVisit = (await store.listEvents()).filter((event) => event.runId === run.id && event.kind === "phase_entered").length;
 
     const transientHandlers = createTransientEventHandlers(
       run.id,
       activeClaim.execution.executionId,
-      (event) => host.transientEvents.publish(event),
+      (event) => {
+        options.onTransientEvent?.(event);
+        host.transientEvents.publish(event);
+      },
       canPublish,
       {
         shouldEmitPhaseStatus: isActiveExecution,
         onToolReportRecord: (event) => void queueToolWork(async () => {
           if (!canPublish()) return;
-          const recorded = await host.owned.recordToolCall({
+          const recorded = await store.recordToolCall({
             runId: run.id,
             execution: activeClaim.execution,
             update: event.update,
@@ -1319,14 +952,16 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
         model: input.model ?? model,
         usage: input.usage,
         phase: input.phase,
-        onRevision: (rev) => { executionRevision = rev; },
+        ask: runtimePort.ask,
+        getRevision: () => executionRevision,
+        onRevision: bumpRevision,
       });
       executionRevision = execution.revision;
       return execution.results;
     };
 
     const failToolCall = async (toolCallId: ToolCallId, name: string, error: string): Promise<void> => {
-      const committed = await host.owned.commitToolResult({
+      const committed = await store.commitToolResult({
         runId: run.id,
         execution: activeClaim.execution,
         expectedRevision: executionRevision,
@@ -1340,7 +975,36 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
     };
 
     const runtimePort: AgentRuntimePort = {
-      interact: (request) => host.liveInteract(run.id, request, controller.signal, activeClaim.execution, executionRevision, bumpRevision),
+      ask: (request) => host.liveInteract(run.id, request, controller.signal, activeClaim.execution, executionRevision, bumpRevision),
+      drainSteering: () => queueToolWork(async () => {
+        const queued = host.drainSteering(run.id);
+        if (queued.length === 0) return [];
+        const committed: Message[] = [];
+        for (const item of queued) {
+          const normalized = normalizeUserInput(item);
+          const content = typeof normalized === "string" ? normalized : normalized.content;
+          const metadata = typeof normalized === "string" ? undefined : normalized.metadata;
+          const message: UserMessage = {
+            id: createId("msg") as MessageId,
+            agentId: run.agentId,
+            runId: run.id,
+            role: "user",
+            content,
+            ...(metadata === undefined ? {} : { metadata }),
+            sequenceWithinRun: 0,
+            createdAt: new Date().toISOString(),
+          };
+          const res = await store.commitUserMessage({
+            runId: run.id,
+            execution: activeClaim.execution,
+            expectedRevision: executionRevision,
+            message,
+          });
+          executionRevision = res.run.revision;
+          committed.push(res.message);
+        }
+        return committed;
+      }),
       delegate: (options) => host.delegate(run.agentId, options),
       tools: ({ toolCall, contentBlocks, driver, options, providerInitiated, model: callModel, usage: callUsage, phase: callPhase }: ToolRunnerInput) =>
         queueToolWork(async () => {
@@ -1399,30 +1063,27 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
         queueToolWork(() => runBatch({ toolCalls, contentBlocks, driver, options, model: batchModel, usage: batchUsage, phase: batchPhase })),
     };
 
-    const commitOutcomeAndEnd = async (
+    const commitOutcomeAndEnd = (
       failure: RunFailure | undefined,
       outcome: Parameters<OwnedStore["commitOutcome"]>[0]["outcome"] | undefined,
       output: AssistantMessage | undefined,
       preserveTransient = false,
-    ): Promise<void> => {
-      const committed = await host.owned.commitOutcome({
+    ): Promise<void> => commitTerminal(
+      activeClaim.execution.executionId,
+      failure ? { ...failureOutcome(failure.message, "failed"), error: failure } : outcome,
+      () => store.commitOutcome({
         runId: run.id,
         execution: activeClaim.execution,
         expectedRevision: executionRevision,
         ...(failure === undefined ? {} : { failure }),
         ...(outcome === undefined ? {} : { outcome }),
         ...(output === undefined ? {} : { output }),
-      });
-      host.transientEvents.clear(run.id, activeClaim.execution.executionId, preserveTransient);
-      await host.handleRunEnd(
-        run.id,
-        run.agentId,
-        failure ? { ...failureOutcome(failure.message, "failed"), error: committed.failure ?? failure } : outcome,
-      );
-    };
+      }),
+      preserveTransient,
+    );
 
     await runTurn(plan, {
-      buildContext: async () => buildExecutionContext(await host.owned.contextMessages(run.agentId)),
+      buildContext: async () => buildExecutionContext(await store.contextMessages(run.agentId)),
       turnOptions: () => ({
         execution: {
           agentId: run.agentId,
@@ -1459,14 +1120,14 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
                 configuration: { token: turnToken, digest: turnDigest },
                 createdAt: new Date().toISOString(),
               };
-              await host.owned.commitContextCompaction(record);
+              await store.commitContextCompaction(record);
             }
           }
           return extAfter;
         },
         onPhaseEntered: async (phaseId) => {
           if (!isActiveExecution()) return;
-          const entered = await host.owned.commitPhaseEntered({
+          const entered = await store.commitPhaseEntered({
             runId: run.id,
             execution: activeClaim.execution,
             expectedRevision: executionRevision,
@@ -1477,7 +1138,7 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
         },
         onParallelPhaseOutput: (message, invocation) => queueToolWork(async () => {
           if (!canPublish()) return;
-          const committed = await host.owned.commitPhaseOutput({
+          const committed = await store.commitPhaseOutput({
             runId: run.id,
             execution: activeClaim.execution,
             expectedRevision: executionRevision,
@@ -1502,12 +1163,12 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
         if (controlPhase || !config.resources.phases.entries.some((snap) => snap.definition.name === COMPACT_PHASE_ID) || !isContextOverflowError(result.error)) {
           return { result, context };
         }
-        const compactContext = await buildExecutionContext(await host.owned.contextMessages(run.agentId), COMPACT_PHASE_ID);
+        const compactContext = await buildExecutionContext(await store.contextMessages(run.agentId), COMPACT_PHASE_ID);
         const compactResult = await rerun(compactContext);
         if (compactResult.type !== "completed" || !compactSummary(compactResult.outcome.payload)) {
           return { result, context };
         }
-        const nextContext = await buildExecutionContext(await host.owned.contextMessages(run.agentId));
+        const nextContext = await buildExecutionContext(await store.contextMessages(run.agentId));
         return { result: await rerun(nextContext), context: nextContext };
       },
       beforeSettle: async (result) => {
@@ -1517,18 +1178,20 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
         await toolQueue;
         await disposeAssembly();
       },
-      isCancelled: () => host.cancellationRequested.has(run.id) || controller.signal.aborted,
+      isCancelled: () => !options.timedOut?.() && (host.cancellationRequested.has(run.id) || controller.signal.aborted),
       settleCancelled: async (result, context) => {
         const output = latestAssistant(result.messages, context.messages.length, true);
-        const reason = host.cancellationReasons.get(run.id) ?? "Agent run stopped.";
-        await host.owned.cancelRun({
-          runId: run.id,
-          expectedRevision: executionRevision,
-          reason,
-          ...(output && hasVisibleAssistantText(output) ? { output } : {}),
-        });
-        host.transientEvents.clear(run.id, activeClaim.execution.executionId);
-        await host.handleRunEnd(run.id, run.agentId, failureOutcome(reason, "cancelled"));
+        const reason = options.cancelReason?.() ?? host.cancellationReasons.get(run.id) ?? "Agent run stopped.";
+        await commitTerminal(
+          activeClaim.execution.executionId,
+          failureOutcome(reason, "cancelled"),
+          () => store.cancelRun({
+            runId: run.id,
+            expectedRevision: executionRevision,
+            reason,
+            ...(output && hasVisibleAssistantText(output) ? { output } : {}),
+          }),
+        );
       },
       settleInputRequired: async (result, context) => {
         const cp = result.checkpoint.state.interactions?.checkpoint;
@@ -1542,7 +1205,7 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
         const prompt = isToolCallInteraction
           ? undefined
           : (output ?? (result.interactions[0]?.prompt ? promptMessage(run, result.interactions[0].prompt, result.messages.length) : undefined));
-        await host.owned.commitInputRequired({
+        await store.commitInputRequired({
           runId: run.id,
           execution: activeClaim.execution,
           expectedRevision: executionRevision,
@@ -1557,16 +1220,18 @@ export async function executeDurableRun(host: DurableRunExecutorHost, run: RunRe
       },
       settleCompleted: (result, context) =>
         commitOutcomeAndEnd(undefined, result.outcome, latestAssistant(result.messages, context.messages.length), true),
-      settleFailed: (result, context) =>
-        commitOutcomeAndEnd(
-          {
+      settleFailed: (result, context) => {
+        const timedOut = timeoutFailure();
+        return commitOutcomeAndEnd(
+          timedOut ?? {
             code: "execution_failed",
             message: errorMessage(result.error, "Execution failed."),
             ...(result.error instanceof PhaseBindingError ? { details: { code: result.error.code } } : {}),
           },
           undefined,
           latestAssistant(result.messages, context.messages.length),
-        ),
+        );
+      },
       settleError: settleOuterError,
     });
   } catch (error) {

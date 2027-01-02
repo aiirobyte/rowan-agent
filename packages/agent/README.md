@@ -82,7 +82,7 @@ await runtime.close();
    - `runtime.run(config, input, ephemeralOptions?)` executes an ephemeral Run without writing to the Durable Store.
 4. `getRun(runId)` returns a stateless Run handle for an existing Run.
 5. `observe()` follows display-oriented `RunEvent` values; `wait()` waits for an authoritative boundary.
-6. `respondInteraction()` continues an `input_required` Run; `cancel()` terminates an unfinished Run.
+6. `respond()` continues an `input_required` Run; `cancel()` terminates an unfinished Run.
 7. `close()` seals the Owner, aborts in-flight durable and ephemeral runs, and releases the Store.
 
 `AgentRuntime` does not expose process-local Agents, Sessions, Bindings,

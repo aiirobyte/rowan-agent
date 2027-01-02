@@ -181,7 +181,7 @@ test("tool call interaction suspends into input_required and resumes with allow"
     }
 
     // Answer allow
-    await run.respondInteraction({ interactionId: interaction.id, input: "allow" });
+    await run.respond({ interactionId: interaction.id, input: "allow" });
 
     const finalBoundary = await run.wait();
     expect(finalBoundary.type).toBe("completed");
@@ -296,7 +296,7 @@ test("tool call interaction suspends into input_required and answer deny produce
     expect(executionsCount).toBe(0);
 
     // Answer deny
-    await run.respondInteraction({ interactionId: boundary.interactions[0]!.id, input: "deny" });
+    await run.respond({ interactionId: boundary.interactions[0]!.id, input: "deny" });
 
     const finalBoundary = await run.wait();
     expect(finalBoundary.type).toBe("completed");
@@ -416,7 +416,7 @@ test("tool call interaction survives process restart/rehydrate while pending the
     }
 
     // Answer the interaction in the new process
-    await run2.respondInteraction({ interactionId, input: "yes" });
+    await run2.respond({ interactionId, input: "yes" });
 
     const finalBoundary = await run2.wait();
     expect(finalBoundary.type).toBe("completed");
@@ -659,7 +659,7 @@ test("multiple tool calls in one assistant turn: sequential suspension per call"
     expect(executed).toEqual([]);
 
     // Answer first tool
-    await run.respondInteraction({ interactionId: boundary1.interactions[0]!.id, input: "allow" });
+    await run.respond({ interactionId: boundary1.interactions[0]!.id, input: "allow" });
 
     // Second tool suspends
     const boundary2 = await run.wait();
@@ -671,7 +671,7 @@ test("multiple tool calls in one assistant turn: sequential suspension per call"
     expect(executed).toEqual(["tool_a:1"]);
 
     // Answer second tool
-    await run.respondInteraction({ interactionId: boundary2.interactions[0]!.id, input: "allow" });
+    await run.respond({ interactionId: boundary2.interactions[0]!.id, input: "allow" });
 
     // Both should now be complete
     const finalBoundary = await run.wait();
@@ -745,7 +745,7 @@ test("a Tool execute interaction resumes with its answer and checkpoint, while c
     expect(boundary.type).toBe("input_required");
     if (boundary.type !== "input_required") return;
     expect(boundary.interactions).toMatchObject([{ toolCallId: expect.any(String), kind: "elicitation" }]);
-    await run.respondInteraction({ interactionId: "tool_question", input: { choice: "blue" } });
+    await run.respond({ interactionId: "tool_question", input: { choice: "blue" } });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(executions).toEqual([
       { answer: undefined, checkpoint: undefined },

@@ -395,7 +395,7 @@ test("resume after suspension mid-run does not re-dispatch completed parallel en
       expect(snapshot.state).toBe("input_required");
 
       if (snapshot.state === "input_required") {
-        await resumed.respondInteraction({
+        await resumed.respond({
           interactionId: snapshot.interactions[0]!.id,
           input: "Approved!",
         });

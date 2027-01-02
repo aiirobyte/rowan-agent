@@ -211,6 +211,8 @@ export const runtimeTypeExports = [
   "RunOptions",
   "DurableRunOptions",
   "ControlPhaseRunOptions",
+  "CreateAgentOptions",
+  "EphemeralAgentRunOptions",
   "EphemeralRunOptions",
   "RuntimeBootstrapRegistry",
   "RuntimeErrorCode",

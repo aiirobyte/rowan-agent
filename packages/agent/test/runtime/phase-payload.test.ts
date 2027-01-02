@@ -179,7 +179,7 @@ test("entry Phase payload survives a Runtime restart while its Phase is suspende
       expect(waiting.state).toBe("input_required");
       expect(waiting.phasePayload).toEqual({ provider: "anthropic", options: { includeTests: true } });
       if (waiting.state !== "input_required") return;
-      await resumed.respondInteraction({ interactionId: waiting.interactions[0]!.id, input: true });
+      await resumed.respond({ interactionId: waiting.interactions[0]!.id, input: true });
       await expect(resumed.wait()).resolves.toMatchObject({ type: "completed" });
       expect(payloads).toEqual([
         { provider: "anthropic", options: { includeTests: true } },

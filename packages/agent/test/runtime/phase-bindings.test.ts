@@ -277,7 +277,7 @@ test("a removed pinned phase fails without selecting a same-name alternative or 
     await expect(run.wait()).resolves.toMatchObject({ type: "input_required" });
     expect(visits).toBe(1);
     await runtime.unload({ kind: "phase", sourceId: source.sourceId });
-    await run.respondInteraction({ interactionId: "hold", input: true });
+    await run.respond({ interactionId: "hold", input: true });
     expect(await run.wait()).toMatchObject({
       type: "failed", failure: { code: "configuration_unavailable", message: expect.stringContaining("phase_binding_unavailable") },
     });
@@ -326,7 +326,7 @@ test("pinned Tool failure is terminal rather than a model-visible Tool error", a
     expect(boundary.type).toBe("input_required");
     if (boundary.type !== "input_required") return;
     await runtime.unload({ kind: "tool", sourceId: "primary" });
-    await run.respondInteraction({ interactionId: boundary.interactions[0]!.id, input: "yes" });
+    await run.respond({ interactionId: boundary.interactions[0]!.id, input: "yes" });
     expect(await run.wait()).toMatchObject({
       type: "failed", failure: { code: "execution_failed", details: { code: "tool_binding_unavailable" } },
     });
@@ -452,7 +452,7 @@ test("bundled declarations win, round-trip as JSON and survive SQLite restart wi
       },
     });
     const resumed = runtime.getRun(initialRun.id);
-    await resumed.respondInteraction({ interactionId, input: "yes" });
+    await resumed.respond({ interactionId, input: "yes" });
     expect(await resumed.wait()).toMatchObject({ type: "completed" });
     expect(calls).toContain("present");
     expect(calls.filter((call) => call === "execute")).toEqual(["execute"]);

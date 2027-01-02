@@ -38,7 +38,7 @@ examples/
 
 `durable-runtime.ts` shows the public execution path:
 `AgentRuntime.init()` → `runtime.createAgent()` → `runtime.run()` →
-`run.wait()`. An `input_required` boundary is resumed with `run.respondInteraction()`.
+`run.wait()`. An `input_required` boundary is resumed with `run.respond()`.
 
 ### Config
 

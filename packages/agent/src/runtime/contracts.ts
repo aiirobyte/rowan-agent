@@ -205,6 +205,8 @@ export type ToolCallContext = Readonly<{
 }>;
 export type ToolInvocationContext = ToolCallContext & Readonly<{
   interaction: RunInteractionDriver;
+  /** Ask the host/user for input on this Run and wait for the answer without tearing down the Tool. */
+  ask?(request: RunInteractionRequest): Promise<JsonValue>;
 }>;
 export type {
   ToolCallPresentationInput,
@@ -467,8 +469,8 @@ export type RunBoundary =
       answers: Readonly<Record<string, JsonValue>>;
     }>
   | Readonly<{ type: "completed"; outcome: Outcome; output?: AssistantMessage; usage?: LlmTokenUsage }>
-  | Readonly<{ type: "failed"; failure: RunFailure }>
-  | Readonly<{ type: "cancelled"; reason?: string }>;
+  | Readonly<{ type: "failed"; failure: RunFailure; usage?: LlmTokenUsage }>
+  | Readonly<{ type: "cancelled"; reason?: string; usage?: LlmTokenUsage }>;
 
 export type ModelStreamResolution = Readonly<
   | { kind: "available"; model: ModelRef; stream: StreamFn; contextWindow?: number }
@@ -550,6 +552,7 @@ export interface OwnedStore {
   failQueuedRun(input: { runId: RunId; expectedRevision: number; failure: QueuedRunFailure }): Promise<RunRecord>;
   commitPhaseEntered(input: { runId: RunId; execution: ExecutionToken; expectedRevision: number; phaseId: string; visit: number }): Promise<RunRecord>;
   commitPhaseOutput(input: { runId: RunId; execution: ExecutionToken; expectedRevision: number; message: AssistantMessage }): Promise<RunRecord>;
+  commitUserMessage(input: { runId: RunId; execution: ExecutionToken; expectedRevision: number; message: UserMessage }): Promise<{ run: RunRecord; message: UserMessage }>;
   commitInputRequired(input: {
     runId: RunId;
     execution: ExecutionToken;
@@ -644,7 +647,7 @@ export interface OwnedStore {
     rawOutput?: JsonValue;
     _meta?: JsonObject;
   }): Promise<ToolCommit>;
-  cancelRun(input: { runId: RunId; expectedRevision?: number; reason?: string; output?: AssistantMessage }): Promise<RunRecord>;
+  cancelRun(input: { runId: RunId; expectedRevision?: number; reason?: string; output?: AssistantMessage; failure?: RunFailure }): Promise<RunRecord>;
   recordToolCall(input: {
     runId: RunId;
     execution?: ExecutionToken;
@@ -695,13 +698,15 @@ export interface AgentRun {
   messages(): Promise<readonly Message[]>;
   observe(options?: { after?: EventCursor; signal?: AbortSignal }): AsyncIterable<RunEvent>;
   wait(options?: { signal?: AbortSignal }): Promise<RunBoundary>;
-  respondInteraction(input: {
+  respond(input: {
     interactionId: string;
     input?: JsonValue;
     cancel?: boolean;
     metadata?: JsonObject;
     turnContexts?: readonly ContextCandidate[];
   }): Promise<void>;
+  /** Steer an active Run at the next step boundary, or continue a settled Run by returning a new Run handle. */
+  steer(input: UserInput): Promise<AgentRun>;
   cancel(reason?: string): Promise<RunBoundary>;
 }
 export type RunOptions = Readonly<{
@@ -727,6 +732,27 @@ export type EphemeralRunOptions = RunOptions &
   Readonly<{
     /** Optional caller-chosen AgentId (useful when an extension provider keys per-run resources by agentId). */
     agentId?: AgentId;
+    /** Optional owning parent AgentId when created as a child Agent. */
+    parentAgentId?: AgentId;
+    /** Retain the ephemeral Agent after completion so later turns can continue its history. */
+    keepAgent?: boolean;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }>;
+
+export type CreateAgentOptions = Readonly<{
+  idempotencyKey?: string;
+  metadata?: JsonObject;
+  historySeed?: HistorySeed;
+  ephemeral?: boolean;
+  agentId?: AgentId;
+  parentAgentId?: AgentId;
+}>;
+
+export type EphemeralAgentRunOptions = RunOptions &
+  Pick<DurableRunOptions, "phasePayload" | "entryPhases"> &
+  Readonly<{
+    idempotencyKey?: string;
     signal?: AbortSignal;
     timeoutMs?: number;
   }>;
@@ -735,7 +761,7 @@ export interface AgentRuntime {
   readonly host: import("../extensions").ExtensionHost;
   load(input: ResourceLoadInput): Promise<LoadResult>;
   unload(input: ResourceUnloadInput): Promise<LoadResult>;
-  createAgent(config: AgentConfig, options?: { idempotencyKey?: string; metadata?: JsonObject; historySeed?: HistorySeed }): Promise<AgentId>;
+  createAgent(config: AgentConfig, options?: CreateAgentOptions): Promise<AgentId>;
   updateAgentConfig(agentId: AgentId, config: AgentConfig, options: { idempotencyKey: string }): Promise<void>;
   deleteAgent(input: AgentDeletionRequest): Promise<void>;
   revise(agentId: AgentId, input: {
@@ -748,7 +774,8 @@ export interface AgentRuntime {
   compact(input?: { now?: string; retentionMs?: number; pruneConsumedEvents?: boolean; pruneOrphanSnapshots?: boolean }): Promise<RetentionResult>;
   exportWorkingSet(agentId: AgentId, options?: { anchor?: WorkingSetAnchor }): Promise<PortableWorkingSet>;
   hydrateWorkingSet(workingSet: PortableWorkingSet, options?: { idempotencyKey?: string; metadata?: JsonObject; expectedAnchor?: WorkingSetAnchor; expectedConfigDigest?: string }): Promise<AgentId>;
-  run(agentId: AgentId, input: UserInput, options: DurableRunOptions): Promise<AgentRun>;
+  run(agentId: AgentId, input: UserInput, options: DurableRunOptions | EphemeralAgentRunOptions): Promise<AgentRun>;
+  run(agentId: AgentId, input: UserInput): Promise<AgentRun>;
   run(agentId: AgentId, options: ControlPhaseRunOptions): Promise<AgentRun>;
   run(config: AgentConfig, input: UserInput, options?: EphemeralRunOptions): Promise<AgentRun>;
   getRun(runId: RunId): AgentRun;

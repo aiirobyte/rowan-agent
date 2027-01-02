@@ -210,7 +210,9 @@ export type ToolBatchRunner = (input: {
 export type AgentRuntimePort = {
   tools?: ToolRunner;
   toolsBatch?: ToolBatchRunner;
-  interact?: (request: import("@mori-ai/models").RunInteractionRequest) => Promise<import("../runtime-events").JsonValue>;
+  ask?: (request: import("@mori-ai/models").RunInteractionRequest) => Promise<import("../runtime-events").JsonValue>;
+  /** Drain and persist any mid-run steered user inputs at the current loop boundary. */
+  drainSteering?: () => Promise<readonly import("../runtime-events").Message[]>;
   /** Create or continue a child Agent of the Agent running the Phase; the key is always set. */
   delegate?: (options: DelegateOptions & { idempotencyKey: string }) => Promise<DelegateResult>;
 };

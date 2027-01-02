@@ -59,6 +59,8 @@ export type {
   RunRecord,
   DurableRunOptions,
   ControlPhaseRunOptions,
+  CreateAgentOptions,
+  EphemeralAgentRunOptions,
   EphemeralRunOptions,
   RunSnapshot,
   RunBoundary,

@@ -463,7 +463,7 @@ test("after restart a permission inside a Turn keeps its configuration", async (
       const resumed = secondRuntime.getRun(runId as never);
       const waiting = await resumed.snapshot();
       if (waiting.state !== "input_required") throw new Error("Expected input_required");
-      await resumed.respondInteraction({ interactionId: waiting.interactions[0]!.id, input: "allow" });
+      await resumed.respond({ interactionId: waiting.interactions[0]!.id, input: "allow" });
       await expect(resumed.wait()).resolves.toMatchObject({ type: "completed" });
       expect(requestsA).toHaveLength(2);
       expect(requestsA[1]?.model.id).toBe("model-a");
@@ -698,7 +698,7 @@ test("answering a turn-boundary interaction starts a new Turn with the notice", 
       definition: config.definition,
       model: { provider: "test", id: "model-b" },
     }), { idempotencyKey: "switch" });
-    await run.respondInteraction({ interactionId: boundary.interactions[0]!.id, input: "continue" });
+    await run.respond({ interactionId: boundary.interactions[0]!.id, input: "continue" });
     await expect(run.wait()).resolves.toMatchObject({ type: "input_required" });
 
     expect(requestsB).toHaveLength(1);

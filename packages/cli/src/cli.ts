@@ -843,7 +843,7 @@ async function runInteractiveCommand(args: CliArgs): Promise<void> {
     resetActiveRunReady();
     const interactionId = configured.pendingSnapshot.interactions[0]?.id;
     if (interactionId) {
-      await activeAgentRun.respondInteraction({ interactionId, input: prompt });
+      await activeAgentRun.respond({ interactionId, input: prompt });
     }
     activeRun = runPrompt(activeAgentRun!, {
       onInputWait: () => { waitingForInput = true; markActiveRunReady(); },

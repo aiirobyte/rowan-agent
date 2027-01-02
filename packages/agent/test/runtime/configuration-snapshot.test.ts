@@ -103,6 +103,29 @@ test("snapshot resolution applies Definition, overrides, and Phase narrowing mon
   }
 });
 
+test("inline AgentDefinition.contexts filters config.contexts identically to disk-loaded AGENT.md", async () => {
+  const registry = new ResourceRegistry();
+  const warnings = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const { snapshot } = resolveConfigurationSnapshot(registry, {
+      definition: {
+        name: "inline-ctx",
+        description: "Inline context filter",
+        prompt: "Use project context only.",
+        contexts: ["project"],
+      },
+      contexts: [
+        { name: "project", value: { id: "p1" } },
+        { name: "secret", value: { hidden: true } },
+      ],
+      model: { provider: "test", id: "model" },
+    }, { grants: [] });
+    expect(snapshot.contexts).toEqual([{ name: "project", value: { id: "p1" } }]);
+  } finally {
+    warnings.mockRestore();
+  }
+});
+
 test("resolveTurnContexts chooses invocation over config and lets stable contexts win", () => {
   const stable = [{ name: "project", value: { id: "p1" } }];
   const fromConfig: Array<{ name: string; value: Record<string, string> }> = [

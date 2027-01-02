@@ -428,7 +428,7 @@ test("a Phase-less entry Loop suspends and resumes inside a Tool call", async ()
     const run = await runtime.run(agentId, "go", { idempotencyKey: "phase-less-tool-resume-run" });
     const waiting = await run.wait();
     if (waiting.type !== "input_required") throw new Error("Expected an interaction boundary.");
-    await run.respondInteraction({
+    await run.respond({
       interactionId: waiting.interactions[0]!.id,
       input: true,
     });
@@ -522,7 +522,7 @@ test("a suspended Phase-less entry Loop resumes after Runtime restart", async ()
       const waiting = await resumed.snapshot();
       expect(waiting.state).toBe("input_required");
       if (waiting.state !== "input_required") return;
-      await resumed.respondInteraction({
+      await resumed.respond({
         interactionId: waiting.interactions[0]!.id,
         input: true,
       });

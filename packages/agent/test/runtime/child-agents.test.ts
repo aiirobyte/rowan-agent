@@ -308,7 +308,97 @@ test("an agentId that is not a child of the current Agent is refused", async () 
   }
 });
 
-test("the parent receives exactly one outcome input per settled child Run", async () => {
+test("delegate({ ephemeral: true }) creates and continues an ephemeral child with zero external store writes and no implicit child reports", async () => {
+  const seen: string[] = [];
+  let first: Delegated | undefined;
+  let second: Delegated | undefined;
+  const store = new SqliteStore(":memory:");
+  const fixture = await setup({
+    store,
+    childStream: textStream("ephemeral child done", seen),
+    script: async (execution, input) => {
+      if (input === "go") {
+        first = await execution.agents.delegate({
+          ephemeral: true,
+          create: () => fixture.childConfiguration("child-eph"),
+          input: "eph-turn-1",
+        });
+      } else if (input === "again") {
+        second = await execution.agents.delegate({
+          agentId: first!.agentId,
+          create: () => { throw new Error("unused"); },
+          input: "eph-turn-2",
+        });
+      }
+      return null;
+    },
+  });
+  try {
+    await fixture.parentRun("go");
+    expect(first).toMatchObject({ created: true });
+    await expect(fixture.runtime.getRun(first!.runId).wait()).resolves.toMatchObject({
+      type: "completed",
+      outcome: { message: "ephemeral child done" },
+    });
+    // Ephemeral child does not appear in durable listAgents.
+    expect((await fixture.runtime.listAgents()).items.map((a) => a.id)).toEqual([fixture.parentId]);
+
+    await fixture.parentRun("again");
+    expect(second).toMatchObject({ agentId: first!.agentId, created: false });
+    await expect(fixture.runtime.getRun(second!.runId).wait()).resolves.toMatchObject({ type: "completed" });
+    expect(seen.at(-1)).toContain("eph-turn-1");
+    expect(seen.at(-1)).toContain("eph-turn-2");
+
+    await settle();
+    expect(reportsOf(await userMessages(fixture.runtime, fixture.parentId), "rowan.child-outcome")).toHaveLength(0);
+  } finally {
+    await fixture.runtime.close();
+  }
+});
+
+test("parent Phase escalates a child interaction via execution.ask and delivers the answer via childRun.respond", async () => {
+  let escalatedAnswer: unknown;
+  const askChild = phase("ask", async (_context, execution) => {
+    const answer = await execution.ask!({ kind: "permission", prompt: "Child needs approval?" });
+    return { message: `approved:${String(answer)}`, route: "stop" };
+  });
+  const fixture = await setup({
+    childPhases: [askChild],
+    script: async (execution) => {
+      const child = await execution.agents.delegate({
+        ephemeral: true,
+        create: () => fixture.childConfiguration("child-escalate"),
+        input: "start",
+      });
+      const childRun = fixture.runtime.getRun(child.runId);
+      const childWaiting = await childRun.wait();
+      if (childWaiting.type !== "input_required") throw new Error(`Expected child input_required, got ${childWaiting.type}`);
+      const answer = await execution.ask!(childWaiting.interactions[0]!);
+      escalatedAnswer = answer;
+      await childRun.respond({ interactionId: childWaiting.interactions[0]!.id, input: answer });
+      const childDone = await childRun.wait();
+      return { childDone };
+    },
+  });
+  try {
+    const parentRun = await fixture.runtime.run(fixture.parentId, "go", { idempotencyKey: "phase-esc" });
+    const parentWaiting = await parentRun.wait();
+    expect(parentWaiting.type).toBe("input_required");
+    if (parentWaiting.type !== "input_required") throw new Error("Expected parent input_required");
+    expect(parentWaiting.interactions[0]!.prompt).toBe("Child needs approval?");
+    await parentRun.respond({ interactionId: parentWaiting.interactions[0]!.id, input: "go-ahead" });
+    const parentDone = await parentRun.wait();
+    expect(parentDone.type).toBe("completed");
+    expect(escalatedAnswer).toBe("go-ahead");
+    await settle();
+    expect(reportsOf(await userMessages(fixture.runtime, fixture.parentId), "rowan.child-outcome")).toHaveLength(0);
+    expect(reportsOf(await userMessages(fixture.runtime, fixture.parentId), "rowan.child-interaction")).toHaveLength(0);
+  } finally {
+    await fixture.runtime.close();
+  }
+});
+
+test("settled child Runs do not trigger implicit child-reports Runs on the parent", async () => {
   let child: Delegated | undefined;
   const work = phase("work", async () => ({ message: "all green", route: "stop", payload: { files: 3 } }));
   const fixture = await setup({
@@ -320,33 +410,18 @@ test("the parent receives exactly one outcome input per settled child Run", asyn
   });
   try {
     await fixture.parentRun("go");
-    const reports = await eventually(async () => {
-      const found = reportsOf(await userMessages(fixture.runtime, fixture.parentId), "rowan.child-outcome");
-      return found.length > 0 ? found : undefined;
+    await expect(fixture.runtime.getRun(child!.runId).wait()).resolves.toMatchObject({
+      type: "completed",
+      outcome: { message: "all green", payload: { files: 3 } },
     });
     await settle();
-    const all = reportsOf(await userMessages(fixture.runtime, fixture.parentId), "rowan.child-outcome");
-    expect(all).toHaveLength(1);
-    expect(reports[0]!.metadata).toEqual({
-      kind: "rowan.child-outcome",
-      childAgentId: child!.agentId,
-      childRunId: child!.runId,
-      state: "completed",
-    });
-    expect(reports[0]!.content).toMatchObject({
-      kind: "rowan.child-outcome",
-      childAgentId: child!.agentId,
-      childRunId: child!.runId,
-      state: "completed",
-      message: "all green",
-      payload: { files: 3 },
-    });
+    expect(reportsOf(await userMessages(fixture.runtime, fixture.parentId), "rowan.child-outcome")).toHaveLength(0);
   } finally {
     await fixture.runtime.close();
   }
 });
 
-test("a failed child Run reports its failure and a cancelled one its reason", async () => {
+test("a failed child Run surfaces its failure and a cancelled one its reason directly on the child handle", async () => {
   let failing: Delegated | undefined;
   const boom = phase("boom", async (context, execution) => {
     if (context.execution.input === "hold") await new Promise((resolve) => execution.interaction.signal.addEventListener("abort", resolve));
@@ -362,27 +437,22 @@ test("a failed child Run reports its failure and a cancelled one its reason", as
   });
   try {
     await fixture.parentRun("go");
-    const [failure] = await eventually(async () => {
-      const found = reportsOf(await userMessages(fixture.runtime, fixture.parentId), "rowan.child-outcome");
-      return found.length > 0 ? found : undefined;
+    await expect(fixture.runtime.getRun(failing!.runId).wait()).resolves.toMatchObject({
+      type: "failed",
+      failure: { message: expect.stringContaining("kaput") },
     });
-    expect(failure!.metadata).toMatchObject({ childAgentId: failing!.agentId, state: "failed" });
-    expect(failure!.content.error).toContain("kaput");
 
     const queued = await fixture.runtime.run(failing!.agentId, "hold", { idempotencyKey: "cancel-me" });
     await eventually(async () => (await queued.snapshot()).state === "running" ? true : undefined);
-    await queued.cancel("not needed");
-    const found = await eventually(async () => {
-      const reports = reportsOf(await userMessages(fixture.runtime, fixture.parentId), "rowan.child-outcome");
-      return reports.find(({ metadata }) => metadata.state === "cancelled");
-    });
-    expect(found.content).toMatchObject({ state: "cancelled", reason: "not needed", childRunId: queued.id });
+    await expect(queued.cancel("not needed")).resolves.toMatchObject({ type: "cancelled", reason: "not needed" });
+    await settle();
+    expect(reportsOf(await userMessages(fixture.runtime, fixture.parentId), "rowan.child-outcome")).toHaveLength(0);
   } finally {
     await fixture.runtime.close();
   }
 });
 
-test("the outcome is delivered once even when the consumer replays the whole log after a restart", async () => {
+test("child parentAgentId persists across restart without creating a child-reports consumer checkpoint", async () => {
   const directory = await mkdtemp(join(tmpdir(), "rowan-child-agents-"));
   const filename = join(directory, "runtime.sqlite");
   try {
@@ -398,26 +468,20 @@ test("the outcome is delivered once even when the consumer replays the whole log
     });
     const parentId = first.parentId;
     await first.parentRun("go");
-    await eventually(async () => {
-      const found = reportsOf(await userMessages(first.runtime, parentId), "rowan.child-outcome");
-      return found.length > 0 ? found : undefined;
-    });
+    await expect(first.runtime.getRun(child!.runId).wait()).resolves.toMatchObject({ type: "completed" });
     await first.runtime.close();
 
-    // Forget how far the consumer got: everything is delivered a second time.
     const database = new Database(filename);
-    database.run("DELETE FROM consumer_checkpoints WHERE consumer_id = 'rowan:child-reports'");
+    const checkpoints = database.query("SELECT consumer_id FROM consumer_checkpoints WHERE consumer_id = 'rowan:child-reports'").all();
     database.close();
+    expect(checkpoints).toEqual([]);
 
     const store = new SqliteStore(filename);
     const runtime = await initTestRuntime({ store, concurrency: 4 });
     try {
-      await settle(400);
-      const reports = reportsOf(await userMessages(runtime, parentId), "rowan.child-outcome");
-      expect(reports).toHaveLength(1);
-      expect(reports[0]!.metadata.childRunId).toBe(child!.runId);
       const page = await runtime.listAgents();
       expect(page.items.find(({ id }) => id === child!.agentId)?.parentAgentId).toBe(parentId);
+      expect(reportsOf(await userMessages(runtime, parentId), "rowan.child-outcome")).toHaveLength(0);
     } finally {
       await runtime.close();
     }
@@ -465,7 +529,7 @@ function writingChild(): StreamFn {
   };
 }
 
-test("the parent receives the child's permission Interaction with the requested tool call", async () => {
+test("a child permission Interaction is visible on the child handle with zero implicit parent report", async () => {
   let child: Delegated | undefined;
   const fixture = await setup({
     childStream: writingChild(),
@@ -477,36 +541,21 @@ test("the parent receives the child's permission Interaction with the requested 
   });
   try {
     await fixture.parentRun("go");
-    const [report] = await eventually(async () => {
-      const found = reportsOf(await userMessages(fixture.runtime, fixture.parentId), "rowan.child-interaction");
-      return found.length > 0 ? found : undefined;
-    });
-    await settle();
-    expect(reportsOf(await userMessages(fixture.runtime, fixture.parentId), "rowan.child-interaction")).toHaveLength(1);
     const boundary = await fixture.runtime.getRun(child!.runId).wait();
     if (boundary.type !== "input_required") throw new Error("Expected the child to wait.");
-    const interaction = boundary.interactions[0]!;
-    expect(report!.metadata).toEqual({
-      kind: "rowan.child-interaction",
-      childAgentId: child!.agentId,
-      childRunId: child!.runId,
-      interactionId: interaction.id,
-      interactionKind: "permission",
-    });
-    expect(report!.content).toMatchObject({
-      childAgentId: child!.agentId,
-      interactionId: interaction.id,
-      interactionKind: "permission",
+    expect(boundary.interactions[0]).toMatchObject({
+      kind: "permission",
       prompt: "Allow writing to secrets.txt?",
       payload: { path: "secrets.txt" },
-      toolCall: { name: "file_writer", args: { path: "secrets.txt" } },
     });
+    await settle();
+    expect(reportsOf(await userMessages(fixture.runtime, fixture.parentId), "rowan.child-interaction")).toHaveLength(0);
   } finally {
     await fixture.runtime.close();
   }
 });
 
-test("owner loss during a held child Tool Call reports the failure to its parent", async () => {
+test("owner loss during a held child Tool Call marks the child Run tool_indeterminate", async () => {
   const fixture = await setup({});
   let recovered: AgentRuntime | undefined;
   try {
@@ -561,17 +610,6 @@ test("owner loss during a held child Tool Call reports the failure to its parent
     } as const;
     await expect(recovered.getRun(childRun.id).wait()).resolves.toEqual({ type: "failed", failure });
     expect(await recovered.getRun(childRun.id).snapshot()).toMatchObject({ state: "failed", failure });
-
-    const report = await eventually(async () => {
-      const reports = reportsOf(await userMessages(recovered!, fixture.parentId), "rowan.child-outcome");
-      return reports.find(({ metadata }) => metadata.childRunId === childRun.id);
-    });
-    expect(report.metadata).toMatchObject({
-      childAgentId: child.id,
-      childRunId: childRun.id,
-      state: "failed",
-    });
-    expect(report.content).toMatchObject({ code: "tool_indeterminate", error: failure.message });
     expect((await recovered.history(child.id)).find((message) =>
       message.role === "interaction" && message.interactionId === "held-child-approval"
     )).toMatchObject({ status: "cancelled" });
@@ -610,7 +648,7 @@ test("a child's parentAgentId persists in both durable stores", async () => {
   }
 });
 
-test("a live Interaction raised while the child's tool runs reaches the parent, and its answer resolves the tool", async () => {
+test("a live Interaction raised while the child's tool runs resolves when respond() is called directly", async () => {
   let child: Delegated | undefined;
   let toolOutcome: unknown;
   const childStream: StreamFn = async function* (_request, ctx) {
@@ -628,28 +666,21 @@ test("a live Interaction raised while the child's tool runs reaches the parent, 
   });
   try {
     await fixture.parentRun("go");
-    const [report] = await eventually(async () => {
-      const found = reportsOf(await userMessages(fixture.runtime, fixture.parentId), "rowan.child-interaction");
-      return found.length > 0 ? found : undefined;
-    });
-    expect(report!.metadata).toEqual({
-      kind: "rowan.child-interaction",
-      childAgentId: child!.agentId,
-      childRunId: child!.runId,
-      interactionId: report!.content.interactionId,
-      interactionKind: "permission",
-    });
-    expect(report!.content).toMatchObject({ prompt: "Allow writing to secrets.txt?", payload: { path: "secrets.txt" } });
-    await expect(fixture.runtime.getRun(child!.runId).snapshot()).resolves.toMatchObject({ state: "input_required", interactions: [{ id: report!.content.interactionId, phase: "work" }] });
-    await fixture.runtime.getRun(child!.runId).respondInteraction({ interactionId: report!.content.interactionId, input: "allow" });
+    const waiting = await fixture.runtime.getRun(child!.runId).wait();
+    if (waiting.type !== "input_required") throw new Error("Expected input_required");
+    const interaction = waiting.interactions[0]!;
+    expect(interaction).toMatchObject({ kind: "permission", phase: "work", prompt: "Allow writing to secrets.txt?", payload: { path: "secrets.txt" } });
+    await fixture.runtime.getRun(child!.runId).respond({ interactionId: interaction.id, input: "allow" });
     await expect(fixture.runtime.getRun(child!.runId).wait()).resolves.toMatchObject({ type: "completed" });
     expect(toolOutcome).toMatchObject({ ok: true });
+    await settle();
+    expect(reportsOf(await userMessages(fixture.runtime, fixture.parentId), "rowan.child-interaction")).toHaveLength(0);
   } finally {
     await fixture.runtime.close();
   }
 });
 
-test("a second held child Interaction reaches the parent, and each durable report is delivered exactly once", async () => {
+test("multiple concurrent live child Interactions resolve independently via respond()", async () => {
   let child: Delegated | undefined;
   const answers: unknown[] = [];
   const childStream: StreamFn = async function* (_request, rawCtx) {
@@ -670,24 +701,13 @@ test("a second held child Interaction reaches the parent, and each durable repor
   });
   try {
     await fixture.parentRun("go");
-    const reports = await eventually(async () => {
-      const found = reportsOf(await userMessages(fixture.runtime, fixture.parentId), "rowan.child-interaction");
-      return found.length >= 2 ? found : undefined;
+    const boundary = await eventually(async () => {
+      const snap = await fixture.runtime.getRun(child!.runId).snapshot();
+      return snap.state === "input_required" && snap.interactions.length === 2 ? snap : undefined;
     });
-    await settle();
-    const settledReports = reportsOf(await userMessages(fixture.runtime, fixture.parentId), "rowan.child-interaction");
-    expect(settledReports).toHaveLength(2);
-    expect(new Set(settledReports.map((report) => report.metadata.interactionId)).size).toBe(2);
-    expect(settledReports.map((report) => report.content.prompt).sort()).toEqual(["Allow first?", "Allow second?"]);
-    expect(reports.map((report) => report.content.interactionId).sort()).toEqual(
-      settledReports.map((report) => report.metadata.interactionId).sort(),
-    );
-
-    const boundary = await fixture.runtime.getRun(child!.runId).wait();
-    if (boundary.type !== "input_required") throw new Error("Expected two held child Interactions.");
-    expect(boundary.interactions).toHaveLength(2);
+    expect(boundary.interactions.map((i) => i.prompt).sort()).toEqual(["Allow first?", "Allow second?"]);
     for (const interaction of boundary.interactions) {
-      await fixture.runtime.getRun(child!.runId).respondInteraction({ interactionId: interaction.id, input: "allow" });
+      await fixture.runtime.getRun(child!.runId).respond({ interactionId: interaction.id, input: "allow" });
     }
     await expect(fixture.runtime.getRun(child!.runId).wait()).resolves.toMatchObject({ type: "completed" });
     expect(answers).toEqual(["allow", "allow"]);

@@ -441,7 +441,7 @@ test("answering a held Interaction returns the Run to running and resolves the w
     const run = await runtime.run(agentId, "go", { idempotencyKey: "held-answer-run" });
     const boundary = await run.wait();
     if (boundary.type !== "input_required") throw new Error("Expected held input.");
-    await run.respondInteraction({ interactionId: boundary.interactions[0]!.id, input: "allow" });
+    await run.respond({ interactionId: boundary.interactions[0]!.id, input: "allow" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(answers).toEqual(["allow"]);
   } finally {

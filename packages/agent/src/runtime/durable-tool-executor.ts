@@ -49,6 +49,7 @@ import {
   RunInteractionCancelledError,
   createRunInteractionDriver,
   type RunInteractionDriver,
+  type RunInteractionRequest,
 } from "../harness/phases/interactions";
 import { renderInteractionText } from "./model-context";
 import {
@@ -103,11 +104,12 @@ export type ExecutionToolConfig = Readonly<{
 }>;
 
 export type DurableToolExecutorHost = Readonly<{
-  owned: import("./contracts").OwnedStore;
+  storeForRun(runId: RunId): import("./contracts").OwnedStore;
+  storeForAgent(agentId: AgentId): import("./contracts").OwnedStore;
   executions: ReadonlyMap<RunId, ActiveExecution>;
   transientEvents: TransientRunEventHub;
   isClosed(): boolean;
-  archiveDirFor(agentId: AgentId): string | undefined;
+  archiveDirFor(agentId: AgentId, runId?: RunId): string | undefined;
 }>;
 
 function createToolInteractionDriver(
@@ -316,8 +318,11 @@ export class DurableToolExecutor {
     model?: ModelRef;
     usage?: LlmTokenUsage;
     phase?: ToolCallPhase;
+    ask?: (request: RunInteractionRequest) => Promise<JsonValue>;
+    getRevision?: () => number;
     onRevision?: (revision: number) => void;
   }): Promise<{ results: readonly ToolResult[]; revision: number }> {
+    const store = this.host.storeForRun(input.run.id);
     const scope = input.run.scope ?? [];
     const cwd = input.run.cwd;
     const turn: JsonObject =
@@ -338,8 +343,13 @@ export class DurableToolExecutor {
     }) : undefined;
 
     let revision = input.expectedRevision;
+    const getRevision = (): number => {
+      const external = input.getRevision?.();
+      if (external !== undefined && external > revision) revision = external;
+      return revision;
+    };
     const setRevision = (newRevision: number) => {
-      revision = newRevision;
+      revision = Math.max(revision, newRevision);
       input.onRevision?.(revision);
     };
 
@@ -352,10 +362,10 @@ export class DurableToolExecutor {
       }>,
       reserved?: ActiveExecution,
     ): Promise<void> => {
-      const result = await this.host.owned.reserveToolCalls({
+      const result = await store.reserveToolCalls({
         runId: input.run.id,
         execution: input.execution,
-        expectedRevision: revision,
+        expectedRevision: getRevision(),
         requestMessageId: createId("msg") as MessageId,
         ...(input.contentBlocks === undefined ? {} : { contentBlocks: input.contentBlocks }),
         ...(input.model ? { model: input.model } : {}),
@@ -398,10 +408,10 @@ export class DurableToolExecutor {
         notify?: boolean;
       }> = {},
     ): Promise<ToolResult> => {
-      const failed = await this.host.owned.commitToolResult({
+      const failed = await store.commitToolResult({
         runId: input.run.id,
         execution: input.execution,
-        expectedRevision: revision,
+        expectedRevision: getRevision(),
         toolCallId,
         state: "failed",
         result: protocolFailure(error),
@@ -460,6 +470,7 @@ export class DurableToolExecutor {
             pendingIndex: i,
             completedResults: [],
           }),
+          ...(input.ask === undefined ? {} : { ask: input.ask }),
           reportProgress: () => {},
         };
         const decision = await evaluateBeforeToolCall({
@@ -522,10 +533,10 @@ export class DurableToolExecutor {
           });
           if (inProgressPres) mergeToolCall(currentToolState, inProgressPres);
 
-          const started = await this.host.owned.startToolCall({
+          const started = await store.startToolCall({
             runId: input.run.id,
             execution: input.execution,
-            expectedRevision: revision,
+            expectedRevision: getRevision(),
             toolCallId,
             title: currentToolState.title ?? durableTool.annotations?.title ?? durableTool.name,
             kind: currentToolState.kind ?? durableTool.kind ?? "other",
@@ -541,7 +552,7 @@ export class DurableToolExecutor {
             agentMetadata: input.agentMetadata,
             runMetadata: input.run.metadata,
             execution: input.execution,
-            revision,
+            getRevision,
             setRevision,
             toolCall,
             durableTool,
@@ -559,6 +570,7 @@ export class DurableToolExecutor {
             afterToolCall: input.toolConfig.afterToolCall,
             currentToolState,
             options: input.options,
+            ...(input.ask === undefined ? {} : { ask: input.ask }),
             ...(input.phase === undefined ? {} : { phase: input.phase }),
           });
           results.push(toolResult);
@@ -610,10 +622,10 @@ export class DurableToolExecutor {
               args: toolCallArgs(toolCall),
             });
             if (inProgressPres) mergeToolCall(currentToolState, inProgressPres);
-            return this.host.owned.startToolCall({
+            return store.startToolCall({
               runId: input.run.id,
               execution: input.execution,
-              expectedRevision: revision,
+              expectedRevision: getRevision(),
               toolCallId,
               title: currentToolState.title ?? durableTool.annotations?.title ?? durableTool.name,
               kind: currentToolState.kind ?? durableTool.kind ?? "other",
@@ -647,6 +659,7 @@ export class DurableToolExecutor {
         turn,
         ...(input.phase === undefined ? {} : { phase: input.phase }),
         interaction: interactionDriver,
+        ...(input.ask === undefined ? {} : { ask: input.ask }),
         reportProgress: () => {},
       } as const;
 
@@ -699,10 +712,10 @@ export class DurableToolExecutor {
         });
         if (inProgressPres) mergeToolCall(currentToolState, inProgressPres);
 
-        const started = await this.host.owned.startToolCall({
+        const started = await store.startToolCall({
           runId: input.run.id,
           execution: input.execution,
-          expectedRevision: revision,
+          expectedRevision: getRevision(),
           toolCallId,
           title: currentToolState.title ?? durableTool.annotations?.title ?? durableTool.name,
           kind: currentToolState.kind ?? durableTool.kind ?? "other",
@@ -720,7 +733,7 @@ export class DurableToolExecutor {
         agentMetadata: input.agentMetadata,
         runMetadata: input.run.metadata,
         execution: input.execution,
-        revision,
+        getRevision,
         setRevision,
         toolCall,
         durableTool,
@@ -739,6 +752,7 @@ export class DurableToolExecutor {
         currentToolState,
         options: input.options,
         providerInitiated: input.providerInitiated,
+        ...(input.ask === undefined ? {} : { ask: input.ask }),
         ...(input.phase === undefined ? {} : { phase: input.phase }),
       });
       results.push(toolResult);
@@ -754,7 +768,7 @@ export class DurableToolExecutor {
     agentMetadata?: JsonObject;
     runMetadata?: JsonObject;
     execution: ExecutionToken;
-    revision: number;
+    getRevision: () => number;
     setRevision: (rev: number) => void;
     toolCall: LlmToolCall;
     durableTool: DurableTool;
@@ -773,8 +787,10 @@ export class DurableToolExecutor {
     currentToolState: ToolCallMergeTarget;
     options?: ToolCallOptions;
     providerInitiated?: boolean;
+    ask?: (request: RunInteractionRequest) => Promise<JsonValue>;
     phase?: ToolCallPhase;
   }): Promise<ToolResult> {
+    const store = this.host.storeForRun(input.runId);
     let progressActive = true;
     let progressQueue: Promise<void> = Promise.resolve();
 
@@ -821,6 +837,7 @@ export class DurableToolExecutor {
       turn: input.turn,
       ...(input.phase === undefined ? {} : { phase: input.phase }),
       interaction: interactionDriver,
+      ...(input.ask === undefined ? {} : { ask: input.ask }),
       reportProgress: (progress: ToolProgress) => {
         const active = this.host.executions.get(input.runId);
         if (
@@ -908,7 +925,7 @@ export class DurableToolExecutor {
       assertToolExecutionResult(result);
       result = await spillLargeToolResult(
         result,
-        this.host.archiveDirFor(input.agentId),
+        this.host.archiveDirFor(input.agentId, input.runId),
         input.toolCall.name,
       );
 
@@ -931,10 +948,10 @@ export class DurableToolExecutor {
         input.currentToolState.rawOutput = rawOutput;
       }
 
-      const committed = await this.host.owned.commitToolResult({
+      const committed = await store.commitToolResult({
         runId: input.runId,
         execution: input.execution,
-        expectedRevision: input.revision,
+        expectedRevision: input.getRevision(),
         toolCallId: input.toolCallId,
         state: finalState,
         result,
@@ -961,10 +978,10 @@ export class DurableToolExecutor {
     } catch (error) {
       if (error instanceof RunInteractionBoundary) {
         if (!input.providerInitiated) {
-          const suspended = await this.host.owned.suspendToolCall({
+          const suspended = await store.suspendToolCall({
             runId: input.runId,
             execution: input.execution,
-            expectedRevision: input.revision,
+            expectedRevision: input.getRevision(),
             toolCallId: input.toolCallId,
           });
           input.setRevision(suspended.run.revision);
@@ -988,10 +1005,10 @@ export class DurableToolExecutor {
       }
 
       const commitState = isPerCallAbort || error instanceof PhaseBindingError ? "failed" : "indeterminate";
-      const committed = await this.host.owned.commitToolResult({
+      const committed = await store.commitToolResult({
         runId: input.runId,
         execution: input.execution,
-        expectedRevision: input.revision,
+        expectedRevision: input.getRevision(),
         toolCallId: input.toolCallId,
         state: commitState,
         ...(commitState === "failed" ? {} : { reason }),
@@ -1030,7 +1047,7 @@ export class DurableToolExecutor {
     toolCallId: ToolCallId,
     agentId: AgentId,
   ): Promise<ToolResult> {
-    const interactionMessages = (await this.host.owned.history(agentId)).filter((message) =>
+    const interactionMessages = (await this.host.storeForAgent(agentId).history(agentId)).filter((message) =>
       message.role === "interaction" && message.toolCallId === toolCallId,
     );
     if (interactionMessages.length === 0) return result;

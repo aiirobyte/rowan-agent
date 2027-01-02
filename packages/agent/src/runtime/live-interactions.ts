@@ -13,7 +13,7 @@ export type LiveInteractionWaiter = {
 };
 
 export type LiveInteractionsHost = Readonly<{
-  owned: OwnedStore;
+  storeForRun(runId: RunId): OwnedStore;
   activeExecutionId(runId: RunId): ExecutionToken["executionId"] | undefined;
 }>;
 
@@ -129,9 +129,10 @@ export class LiveInteractions {
     try {
       let revision = expectedRevision;
       let raised: InteractionRaise | undefined;
+      const store = this.host.storeForRun(runId);
       for (;;) {
         try {
-          raised = await this.host.owned.raiseInteraction({
+          raised = await store.raiseInteraction({
             runId,
             execution,
             expectedRevision: revision,
@@ -140,7 +141,7 @@ export class LiveInteractions {
           break;
         } catch (error) {
           if (!(error instanceof RuntimeError) || error.code !== "run_state_conflict") throw error;
-          revision = (await this.host.owned.snapshotRun(runId)).revision;
+          revision = (await store.snapshotRun(runId)).revision;
         }
       }
       interaction = raised.interaction;

@@ -220,7 +220,7 @@ test("AgentRun.observe keeps the next Execution Attempt's deltas across input_re
     );
     expect(promptCommitted.kind).toBe("message_committed");
 
-    await run.respondInteraction({ interactionId: boundary.interactions[0]!.id, input: "production" });
+    await run.respond({ interactionId: boundary.interactions[0]!.id, input: "production" });
     await earlyDeltaPublished;
     const beforeInputRequired: RunEvent[] = [];
     let inputRequired: IteratorResult<RunEvent>;

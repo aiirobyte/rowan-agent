@@ -337,7 +337,7 @@ export function resolveConfigurationSnapshot(
   const contextSelection = selectResources({
     kind: "Context",
     candidates: config.contexts ?? [],
-    selection: inline ? undefined : base.contexts,
+    selection: base.contexts,
   });
   warnings.push(...contextSelection.warnings);
 

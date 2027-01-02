@@ -65,13 +65,13 @@ test("a Phase can suspend on multiple interactions and resume after each answer"
       ],
     });
 
-    await run.respondInteraction({ interactionId: "second", input: "confirmed" });
+    await run.respond({ interactionId: "second", input: "confirmed" });
     await expect(run.snapshot()).resolves.toMatchObject({
       state: "input_required",
       interactions: [{ id: "first", status: "pending" }],
     });
 
-    await run.respondInteraction({ interactionId: "first", input: "ready" });
+    await run.respond({ interactionId: "first", input: "ready" });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     await expect(run.snapshot()).resolves.toMatchObject({
       state: "completed",
@@ -124,7 +124,7 @@ test("an auto-identified interaction keeps its identity across resume", async ()
     const interactionId = boundary.interactions[0]?.id;
     if (!interactionId) throw new Error("Expected an auto-generated interaction ID.");
 
-    await run.respondInteraction({ interactionId, input: "yes" });
+    await run.respond({ interactionId, input: "yes" });
     await expect(run.wait()).resolves.toMatchObject({
       type: "completed",
       outcome: { payload: "yes" },
@@ -249,7 +249,7 @@ test("one of two interactions answered keeps waiting and cancelling the second r
     });
 
     // Answer first: run keeps waiting
-    await run.respondInteraction({ interactionId: "q1", input: "my answer" });
+    await run.respond({ interactionId: "q1", input: "my answer" });
     const snap = await run.snapshot();
     expect(snap.state).toBe("input_required");
     if (snap.state === "input_required") {
@@ -258,7 +258,7 @@ test("one of two interactions answered keeps waiting and cancelling the second r
     }
 
     // Cancel second: run resumes and completes
-    await run.respondInteraction({ interactionId: "q2", cancel: true });
+    await run.respond({ interactionId: "q2", cancel: true });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
 
     const history = await runtime.history(agentId);

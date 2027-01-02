@@ -60,6 +60,8 @@ export type {
   RunOptions,
   DurableRunOptions,
   ControlPhaseRunOptions,
+  CreateAgentOptions,
+  EphemeralAgentRunOptions,
   EphemeralRunOptions,
 } from "./runtime/contracts";
 export type {

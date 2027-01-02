@@ -1,3 +1,4 @@
+import { rm } from "node:fs/promises";
 import type { ModelRef, ScopeRef, StreamFn } from "@mori-ai/models";
 import type {
   AgentId,
@@ -8,6 +9,7 @@ import type {
   JsonValue,
   Message,
   MessageId,
+  RunFailure,
   RunId,
   UserContent,
 } from "../runtime-events";
@@ -27,9 +29,11 @@ import type {
   AgentSummary,
   ContextStatus,
   ControlPhaseRunOptions,
+  CreateAgentOptions,
   DurableConsumer,
   DurableRunEvent,
   DurableRunOptions,
+  EphemeralAgentRunOptions,
   EphemeralRunOptions,
   EventCursor,
   ExecutionToken,
@@ -56,6 +60,7 @@ import {
   normalizeContextCandidates,
   normalizeModelRef,
   normalizeScopeRef,
+  normalizeUserInput,
 } from "./contracts";
 import {
   canonicalAgentConfigDigest,
@@ -71,7 +76,7 @@ import {
 import { canonicalJson } from "./json";
 import { DelegationCoordinator } from "./delegation";
 import { DurableToolExecutor } from "./durable-tool-executor";
-import { isControlMetadata, isControlRun } from "./durable-store";
+import { InMemoryStore, isControlMetadata, isControlRun } from "./durable-store";
 import { RuntimeError } from "./errors";
 import { projectSnapshotContext } from "./extensions";
 import { RuntimeBootstrapRegistry, RuntimeExtensionLifetime } from "./extension-lifetime";
@@ -81,21 +86,23 @@ import { pageAgents, pageRuns } from "./read-models";
 import type { LoadResult, ResourceLoadInput, ResourceUnloadInput, ResourceView } from "./resource-registry";
 import {
   abortError,
+  assertEphemeralAgentId,
   computeRunUsage,
   controlRunPhase,
-  executeDurableRun,
+  ephemeralArchiveDir,
+  executeRun,
   isCompactControlRun,
   isYieldingControlPhaseRun,
+  MAX_TIMEOUT_MS,
   normalizePhaseRegistry,
   resolveContextWindowForModel,
-  startEphemeralRun,
   type ActiveExecution,
   type DurableRunExecutorHost,
-  type EphemeralRunHost,
   type ResolvedModelStream,
   type TurnPreparationResult,
 } from "./run-executor";
 import { startSessionFilesConsumer } from "./session-files";
+import { isTerminalRunState } from "./state-machine";
 import { TransientRunEventHub } from "./transient-run-events";
 import { configurationView, decideContextConfiguration } from "./turn-configuration";
 
@@ -124,19 +131,50 @@ type DurableRunDelegate = Readonly<{
   messages(runId: RunId): Promise<readonly Message[]>;
   observe(runId: RunId, options?: { after?: EventCursor; signal?: AbortSignal }): AsyncIterable<RunEvent>;
   wait(runId: RunId, options?: { signal?: AbortSignal }): Promise<RunBoundary>;
-  respondInteraction(runId: RunId, input: {
+  respond(runId: RunId, input: {
     interactionId: string;
     input?: JsonValue;
     cancel?: boolean;
     metadata?: JsonObject;
     turnContexts?: readonly ContextCandidate[];
   }): Promise<void>;
+  steer(runId: RunId, input: UserInput, handle: AgentRun): Promise<AgentRun>;
   cancel(runId: RunId, reason?: string): Promise<RunBoundary>;
 }>;
+
+type EphemeralRunMeta = {
+  readonly agentId: AgentId;
+  readonly oneShot: boolean;
+  readonly originalConfig?: AgentConfig;
+  readonly originalOptions?: EphemeralRunOptions;
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+  onCallerAbort?: () => void;
+  timer?: ReturnType<typeof setTimeout>;
+  timedOut?: Error;
+  callerCancelled?: boolean;
+  cancelReason?: string;
+  frozen?: {
+    snapshot: RunSnapshot;
+    messages: readonly Message[];
+    history: readonly Message[];
+    events: readonly DurableRunEvent[];
+    boundary: RunBoundary;
+  };
+  earlyEvents?: RunEvent[];
+  readonly settled: Deferred<void>;
+};
 
 export class AgentRuntime implements AgentRuntimeContract {
   private readonly concurrency: number;
   private readonly owned: OwnedStore;
+  private ephemeralOwned?: OwnedStore;
+  private ephemeralInit?: Promise<OwnedStore>;
+  private readonly ephemeralAgents = new Set<AgentId>();
+  private readonly ephemeralParents = new Map<AgentId, AgentId>();
+  private readonly ephemeralRuns = new Set<RunId>();
+  private readonly ephemeralActiveAgents = new Set<AgentId>();
+  private readonly ephemeralRunMeta = new Map<RunId, EphemeralRunMeta>();
   private readonly storeIncarnation: string;
   private readonly defaultModel?: ModelRef;
   private readonly resolveModelStream?: AgentRuntimeOptions["resolveModelStream"];
@@ -146,6 +184,8 @@ export class AgentRuntime implements AgentRuntimeContract {
   private readonly executionDone = new Map<RunId, Promise<void>>();
   private readonly cancellationRequested = new Set<RunId>();
   private readonly cancellationReasons = new Map<RunId, string>();
+  private readonly steeringQueues = new Map<RunId, UserInput[]>();
+  private readonly settlingRuns = new Set<RunId>();
   private readonly autoCompactionRuns = new Set<RunId>();
   private readonly consumers = new Map<string, ConsumerSubscription>();
   private readonly transientEvents = new TransientRunEventHub();
@@ -155,10 +195,8 @@ export class AgentRuntime implements AgentRuntimeContract {
   private readonly liveInteractions: LiveInteractions;
   private readonly delegation: DelegationCoordinator;
   private readonly tools: DurableToolExecutor;
-  private readonly ephemeralControllers = new Set<AbortController>();
   private readonly ephemeralTasks = new Set<Promise<void>>();
   private readonly preparationControllers = new Map<RunId, AbortController>();
-  private readonly ephemeralHost: EphemeralRunHost;
   private readonly durableExecutorHost: DurableRunExecutorHost;
   private heartbeat?: ReturnType<typeof setInterval>;
   private pumping = false;
@@ -180,42 +218,23 @@ export class AgentRuntime implements AgentRuntimeContract {
     this.resources = resources;
     this.retryDelayMs = options.retryDelayMs;
     this.liveInteractions = new LiveInteractions({
-      owned,
+      storeForRun: (runId) => this.storeForRun(runId),
       activeExecutionId: (runId) => this.executions.get(runId)?.executionId,
     });
     this.delegation = new DelegationCoordinator({
-      owned,
       assertOpen: () => this.assertOpen(),
       requireAgent: (agentId) => this.requireAgent(agentId),
       createAgent: (config, createOptions) => this.createAgentInternal(config, createOptions),
-      start: (agentId, input, startOptions) => this.startDurableRun(agentId, input, startOptions),
-      hasConsumer: (consumerId) => this.consumers.has(consumerId),
-      consume: (input) => this.consume(input),
+      start: (agentId, input, startOptions) => this.startAgentRun(agentId, input, startOptions),
     });
     this.tools = new DurableToolExecutor({
-      owned,
+      storeForRun: (runId) => this.storeForRun(runId),
+      storeForAgent: (agentId) => this.storeForAgent(agentId),
       executions: this.executions,
       transientEvents: this.transientEvents,
       isClosed: () => this.closed,
-      archiveDirFor: (agentId) => this.archiveDirFor(agentId),
+      archiveDirFor: (agentId, runId) => this.archiveDirFor(agentId, runId),
     });
-    this.ephemeralHost = {
-      resources: this.resources,
-      ...(this.defaultModel === undefined ? {} : { defaultModel: this.defaultModel }),
-      ...(this.resolveModelStream === undefined ? {} : { resolveModelStream: this.resolveModelStream }),
-      grantsFor: (input) => this.grantsFor(input),
-      resolveStreamsForSnapshot: (input) => this.resolveStreamsForSnapshot(input),
-      assertOpen: () => this.assertOpen(),
-      isClosed: () => this.closed,
-      registerController: (controller) => {
-        this.ephemeralControllers.add(controller);
-        return () => { this.ephemeralControllers.delete(controller); };
-      },
-      registerTask: (task) => {
-        this.ephemeralTasks.add(task);
-        return () => { this.ephemeralTasks.delete(task); };
-      },
-    };
     this.durableExecutorHost = {
       owned,
       resources: this.resources,
@@ -237,15 +256,20 @@ export class AgentRuntime implements AgentRuntimeContract {
           }
         };
       },
-      archiveDirFor: (agentId) => this.archiveDirFor(agentId),
+      archiveDirFor: (agentId, runId) => this.archiveDirFor(agentId, runId),
       cancelLiveInteractions: (runId, reason) => this.cancelLiveInteractions(runId, reason),
       handleRunEnd: (runId, agentId, outcome) => this.handleRunEnd(runId, agentId, outcome),
       liveInteract: (runId, request, signal, execution, expectedRevision, onRevision) =>
         this.liveInteract(runId, request, signal, execution, expectedRevision, onRevision),
       delegate: (parentAgentId, delegateOptions) => this.delegation.delegate(parentAgentId, delegateOptions),
-      start: (agentId, input, startOptions) => this.startDurableRun(agentId, input, startOptions),
+      drainSteering: (runId) => {
+        const queued = this.steeringQueues.get(runId);
+        if (!queued || queued.length === 0) return [];
+        this.steeringQueues.delete(runId);
+        return queued;
+      },
       pump: () => this.pump(),
-      failQueued: (run, message) => this.failQueued(run, message),
+      failQueued: (run, message, store) => this.failQueued(run, message, store),
       tools: this.tools,
     };
   }
@@ -280,7 +304,6 @@ export class AgentRuntime implements AgentRuntimeContract {
       if (options.sessionFiles) {
         await startSessionFilesConsumer(runtime, options.sessionFiles);
       }
-      if ((await owned.listAgents()).some((agent) => agent.parentAgentId !== undefined)) runtime.delegation.reportChildRuns();
       return runtime;
     } catch (error) {
       await runtime.resources.closeExtensions().catch(() => undefined);
@@ -479,21 +502,23 @@ export class AgentRuntime implements AgentRuntimeContract {
     needsContextConfig: boolean;
     resolveModelStream: boolean;
     allowDeferred: boolean;
+    ephemeral?: boolean;
     signal: AbortSignal;
   }>): Promise<TurnPreparationResult> {
     const { agent, runId, scope } = input;
-    const history = await this.owned.history(agent.id);
+    const store = this.storeForAgent(agent.id);
+    const history = await store.history(agent.id);
     const lastMessage = history.at(-1);
     const expectedHistoryHead = lastMessage
       ? { id: lastMessage.id, revision: lastMessage.messageRevision ?? 0 }
       : null;
-    const messages = input.needsContextConfig ? await this.owned.contextMessages(agent.id) : [];
+    const messages = input.needsContextConfig ? await store.contextMessages(agent.id) : [];
     const expectedConfigDigest = canonicalAgentConfigDigest(agent.currentConfig);
 
     let snapshot: ConfigurationSnapshot;
     let sourceRevisions: PreparedTurn["expectedSourceRevisions"] = { agent: [], tool: [], skill: [], phase: [] };
     if (input.pinnedConfigToken !== undefined) {
-      const stored = await this.owned.getSnapshot(agent.id, input.pinnedConfigToken);
+      const stored = await store.getSnapshot(agent.id, input.pinnedConfigToken);
       if (!stored) {
         return { kind: "unavailable", reason: "Pinned configuration snapshot is not retained." };
       }
@@ -517,7 +542,7 @@ export class AgentRuntime implements AgentRuntimeContract {
         ...(agent.metadata === undefined ? {} : { agentMetadata: agent.metadata }),
         runId,
         scope,
-        ephemeral: false,
+        ephemeral: input.ephemeral === true,
         pinned: input.pinnedConfigToken !== undefined,
         allowDeferred: input.allowDeferred,
         signal: input.signal,
@@ -546,7 +571,7 @@ export class AgentRuntime implements AgentRuntimeContract {
         token: "__pending__" as ConfigToken,
         view,
         resolveView: async (token) => {
-          const prev = await this.owned.getSnapshot(agent.id, token);
+          const prev = await store.getSnapshot(agent.id, token);
           return prev ? configurationView(prev) : undefined;
         },
       });
@@ -602,14 +627,61 @@ export class AgentRuntime implements AgentRuntimeContract {
     return this.resources.unload(input);
   }
 
+  private ensureEphemeralOwned(): Promise<OwnedStore> {
+    if (this.ephemeralOwned) return Promise.resolve(this.ephemeralOwned);
+    if (!this.ephemeralInit) {
+      const store = new InMemoryStore();
+      this.ephemeralInit = store.openOwner({ ownerId: createId("ephemeral-owner"), leaseMs: OWNER_LEASE_MS }).then((owned) => {
+        this.ephemeralOwned = owned;
+        return owned;
+      });
+    }
+    return this.ephemeralInit;
+  }
+
+  private storeForAgent(agentId: AgentId): OwnedStore {
+    return this.ephemeralAgents.has(agentId) && this.ephemeralOwned ? this.ephemeralOwned : this.owned;
+  }
+
+  private storeForRun(runId: RunId): OwnedStore {
+    return this.ephemeralRuns.has(runId) && this.ephemeralOwned ? this.ephemeralOwned : this.owned;
+  }
+
+  private durableExecutionCount(): number {
+    let count = 0;
+    for (const runId of this.executions.keys()) {
+      if (!this.ephemeralRuns.has(runId)) count += 1;
+    }
+    return count;
+  }
+
   private async createAgentInternal(
     config: AgentConfig,
-    options: { idempotencyKey?: string; metadata?: JsonObject; parentAgentId?: AgentId; historySeed?: HistorySeed } = {},
+    options: CreateAgentOptions = {},
   ): Promise<AgentId> {
     this.assertOpen();
+    if (options.agentId !== undefined) assertEphemeralAgentId(options.agentId);
     const parsed = parseAgentConfig(config);
+    if (options.ephemeral) {
+      if (options.parentAgentId !== undefined) await this.requireAgent(options.parentAgentId);
+      const store = await this.ensureEphemeralOwned();
+      const created = await store.createAgentWithConfiguration({
+        configuration: parsed,
+        ...(options.agentId === undefined ? {} : { agentId: options.agentId }),
+        ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
+        ...(options.parentAgentId !== undefined && this.ephemeralAgents.has(options.parentAgentId)
+          ? { parentAgentId: options.parentAgentId }
+          : {}),
+        ...(options.historySeed === undefined ? {} : { historySeed: options.historySeed }),
+        idempotencyKey: options.idempotencyKey ?? crypto.randomUUID(),
+      });
+      this.ephemeralAgents.add(created.id);
+      if (options.parentAgentId !== undefined) this.ephemeralParents.set(created.id, options.parentAgentId);
+      return created.id;
+    }
     const created = await this.owned.createAgentWithConfiguration({
       configuration: parsed,
+      ...(options.agentId === undefined ? {} : { agentId: options.agentId }),
       ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
       ...(options.parentAgentId === undefined ? {} : { parentAgentId: options.parentAgentId }),
       ...(options.historySeed === undefined ? {} : { historySeed: options.historySeed }),
@@ -620,7 +692,7 @@ export class AgentRuntime implements AgentRuntimeContract {
 
   async createAgent(
     config: AgentConfig,
-    options: { idempotencyKey?: string; metadata?: JsonObject; historySeed?: HistorySeed } = {},
+    options: CreateAgentOptions = {},
   ): Promise<AgentId> {
     return this.createAgentInternal(config, options);
   }
@@ -628,7 +700,7 @@ export class AgentRuntime implements AgentRuntimeContract {
   async updateAgentConfig(agentId: AgentId, config: AgentConfig, options: { idempotencyKey: string }): Promise<void> {
     this.assertOpen();
     const parsed = parseAgentConfig(config);
-    await this.owned.updateAgentConfig({
+    await this.storeForAgent(agentId).updateAgentConfig({
       agentId,
       configuration: parsed,
       idempotencyKey: options.idempotencyKey,
@@ -637,13 +709,22 @@ export class AgentRuntime implements AgentRuntimeContract {
 
   async deleteAgent(input: AgentDeletionRequest): Promise<void> {
     this.assertOpen();
-    const runs = await this.owned.listRuns({ agentId: input.agentId });
+    const store = this.storeForAgent(input.agentId);
+    const runs = await store.listRuns({ agentId: input.agentId });
     for (const run of runs) {
       if (["queued", "running", "input_required"].includes(run.state)) {
         await this.cancel(run.id, "Agent deleted.");
       }
     }
-    await this.owned.deleteAgent(input);
+    await store.deleteAgent(input);
+    if (this.ephemeralAgents.delete(input.agentId)) {
+      this.ephemeralParents.delete(input.agentId);
+      for (const run of runs) {
+        this.ephemeralRuns.delete(run.id);
+        this.cleanupEphemeralRunTimer(run.id);
+        this.ephemeralRunMeta.delete(run.id);
+      }
+    }
   }
 
   async revise(agentId: AgentId, input: {
@@ -654,7 +735,9 @@ export class AgentRuntime implements AgentRuntimeContract {
     effectDigestConfirmation?: string;
   }): Promise<MessageRevisionResult> {
     this.assertOpen();
-    const result = await this.owned.reviseMessage({ agentId, ...input });
+    const isEphemeral = this.ephemeralAgents.has(agentId);
+    const result = await this.storeForAgent(agentId).reviseMessage({ agentId, ...input });
+    if (isEphemeral) this.ephemeralRuns.add(result.replacementRun.id);
     for (const runId of result.invalidatedRunIds) {
       const execution = this.executions.get(runId);
       if (execution) {
@@ -662,7 +745,8 @@ export class AgentRuntime implements AgentRuntimeContract {
         this.transientEvents.clear(runId, execution.executionId);
       }
     }
-    void this.pump();
+    if (isEphemeral) this.pumpEphemeralAgent(agentId);
+    else void this.pump();
     return result;
   }
 
@@ -870,7 +954,7 @@ export class AgentRuntime implements AgentRuntimeContract {
     this.assertOpen();
     const agent = await this.requireAgent(agentId);
     const contextWindow = options.contextWindow ?? await this.resolveContextWindow(agent);
-    return this.owned.contextStatus(agentId, contextWindow);
+    return this.storeForAgent(agentId).contextStatus(agentId, contextWindow);
   }
 
   private async startControlPhaseRun(
@@ -884,9 +968,11 @@ export class AgentRuntime implements AgentRuntimeContract {
         throw new TypeError("metadata.rowan is reserved for Rowan Control Run metadata");
       }
     }
+    const isEphemeral = this.ephemeralAgents.has(agentId);
+    const store = this.storeForAgent(agentId);
     const agent = await this.requireAgent(agentId);
     if (!agent.activatedAt) throw new RuntimeError("agent_not_found", { agentId });
-    const active = (await this.owned.listRuns({ agentId }))
+    const active = (await store.listRuns({ agentId }))
       .filter((run) => ["queued", "running", "input_required"].includes(run.state));
     const existing = active.find((run) => controlRunPhase(run) === options.phase);
     if (existing) return this.createRunHandle(existing.id);
@@ -902,7 +988,7 @@ export class AgentRuntime implements AgentRuntimeContract {
         ...(options.yieldToInput ? { yieldToInput: true } : {}),
       },
     };
-    const run = await this.owned.createRun({
+    const run = await store.createRun({
       agentId,
       input: options.input ?? "",
       metadata,
@@ -911,23 +997,171 @@ export class AgentRuntime implements AgentRuntimeContract {
       ...(options.turnContexts === undefined ? {} : { turnContexts: options.turnContexts }),
       idempotencyKey: options.idempotencyKey ?? createId(`phase-${options.phase}`),
     });
-    void this.pump();
+    if (isEphemeral) {
+      this.ephemeralRuns.add(run.id);
+      this.pumpEphemeralAgent(agentId);
+    } else {
+      void this.pump();
+    }
     return this.createRunHandle(run.id);
   }
 
-  private async startDurableRun(
+  private validateEphemeralControlOptions(options: Readonly<{ signal?: AbortSignal; timeoutMs?: number }>): void {
+    if (
+      options.timeoutMs !== undefined
+      && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0 || options.timeoutMs > MAX_TIMEOUT_MS)
+    ) {
+      throw new RangeError(`timeoutMs must be a positive finite number no greater than ${MAX_TIMEOUT_MS}`);
+    }
+    if (options.signal?.aborted) {
+      throw options.signal.reason !== undefined ? options.signal.reason : abortError("Ephemeral run aborted.");
+    }
+    if (options.signal != null && typeof options.signal.addEventListener !== "function") {
+      throw new TypeError("options.signal must be an AbortSignal");
+    }
+  }
+
+  private registerEphemeralRunMeta(
+    runId: RunId,
+    agentId: AgentId,
+    options: Readonly<{
+      oneShot: boolean;
+      originalConfig?: AgentConfig;
+      originalOptions?: EphemeralRunOptions;
+      signal?: AbortSignal;
+      timeoutMs?: number;
+    }>,
+  ): EphemeralRunMeta {
+    const meta: EphemeralRunMeta = {
+      agentId,
+      oneShot: options.oneShot,
+      ...(options.originalConfig === undefined ? {} : { originalConfig: options.originalConfig }),
+      ...(options.originalOptions === undefined ? {} : { originalOptions: options.originalOptions }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+      ...(options.oneShot ? { earlyEvents: [] } : {}),
+      settled: deferred<void>(),
+    };
+    if (options.signal) {
+      meta.onCallerAbort = () => {
+        const reason = options.signal!.reason instanceof Error
+          ? options.signal!.reason.message
+          : String(options.signal!.reason ?? "Ephemeral run aborted.");
+        meta.callerCancelled = true;
+        meta.cancelReason = reason;
+        this.triggerEphemeralTermination(runId, { reason, abortValue: options.signal!.reason ?? abortError(reason) });
+      };
+      options.signal.addEventListener("abort", meta.onCallerAbort, { once: true });
+    }
+    if (options.timeoutMs !== undefined) {
+      meta.timer = setTimeout(() => {
+        if (meta.timedOut || meta.callerCancelled) return;
+        const err = new Error(`Ephemeral run timed out after ${options.timeoutMs}ms.`);
+        err.name = "TimeoutError";
+        meta.timedOut = err;
+        this.triggerEphemeralTermination(runId, {
+          failure: { code: "timeout", message: err.message, timeoutMs: options.timeoutMs! },
+          reason: err.message,
+          abortValue: err,
+        });
+      }, options.timeoutMs);
+    }
+    this.ephemeralRunMeta.set(runId, meta);
+    return meta;
+  }
+
+  private triggerEphemeralTermination(
+    runId: RunId,
+    input: Readonly<{ failure?: RunFailure; reason: string; abortValue: unknown }>,
+  ): void {
+    if (!input.failure) {
+      this.cancellationRequested.add(runId);
+      this.cancellationReasons.set(runId, input.reason);
+    }
+    this.cancelLiveInteractions(runId, input.reason);
+    const hasActiveWork = this.executions.has(runId) || this.executionDone.has(runId) || this.preparationControllers.has(runId);
+    this.preparationControllers.get(runId)?.abort(input.abortValue);
+    this.executions.get(runId)?.controller.abort(input.abortValue);
+    if (!hasActiveWork) {
+      const task = this.settleInactiveEphemeralRun(runId, input.failure, input.reason).finally(() => {
+        this.ephemeralTasks.delete(task);
+      });
+      this.ephemeralTasks.add(task);
+    }
+  }
+
+  private async settleInactiveEphemeralRun(
+    runId: RunId,
+    failure: RunFailure | undefined,
+    reason: string,
+  ): Promise<void> {
+    const store = this.ephemeralOwned;
+    const meta = this.ephemeralRunMeta.get(runId);
+    if (!store || !meta) return;
+    const snapshot = await store.snapshotRun(runId).catch(() => undefined);
+    if (!snapshot || isTerminalRunState(snapshot.state)) {
+      await this.finalizeEphemeralRun(runId, store, meta);
+      return;
+    }
+    // If an executor claimed the run concurrently while awaiting snapshot, let it handle settlement.
+    if (this.executions.has(runId) || this.executionDone.has(runId)) {
+      this.executions.get(runId)?.controller.abort(meta.timedOut ?? abortError(reason));
+      return;
+    }
+    this.settlingRuns.add(runId);
+    try {
+      if (this.startedRuns.has(runId)) {
+        const endOutcome = failure
+          ? { id: createId("out"), status: "failed", message: failure.message, error: failure }
+          : { id: createId("out"), status: "cancelled", message: reason };
+        await this.handleRunEnd(runId, snapshot.agentId, endOutcome);
+      } else {
+        this.resources.extensionRunner.dropRunState(runId);
+      }
+      await rm(ephemeralArchiveDir(runId), { recursive: true, force: true }).catch(() => undefined);
+      await store.cancelRun({
+        runId,
+        expectedRevision: snapshot.revision,
+        ...(failure ? { failure } : { reason }),
+      }).catch(() => undefined);
+      await this.finalizeEphemeralRun(runId, store, meta);
+    } finally {
+      this.settlingRuns.delete(runId);
+    }
+  }
+
+  private cleanupEphemeralRunTimer(runId: RunId): void {
+    const meta = this.ephemeralRunMeta.get(runId);
+    if (!meta) return;
+    if (meta.timer !== undefined) {
+      clearTimeout(meta.timer);
+      meta.timer = undefined;
+    }
+    if (meta.onCallerAbort && meta.signal) {
+      meta.signal.removeEventListener("abort", meta.onCallerAbort);
+      meta.onCallerAbort = undefined;
+    }
+  }
+
+  private async startAgentRun(
     agentId: AgentId,
     input: UserInput,
-    options: DurableRunOptions,
+    options: EphemeralAgentRunOptions,
   ): Promise<AgentRun> {
     this.assertOpen();
     assertStartOptions(options);
+    const isEphemeral = this.ephemeralAgents.has(agentId);
+    if (isEphemeral) {
+      this.validateEphemeralControlOptions(options);
+      if (options.metadata !== undefined) assertMetadata(options.metadata, "metadata");
+    }
+    const store = this.storeForAgent(agentId);
     const normalizedTurnContexts = normalizeContextCandidates(options.turnContexts, "options.turnContexts");
     const agent0 = await this.requireAgent(agentId);
     if (!agent0.activatedAt) throw new RuntimeError("agent_not_found", { agentId });
 
     if (!isControlMetadata(options.metadata)) {
-      const activeRuns = (await this.owned.listRuns({ agentId }))
+      const activeRuns = (await store.listRuns({ agentId }))
         .filter((r) => !["completed", "failed", "cancelled"].includes(r.state));
       for (const run of activeRuns) {
         if (isYieldingControlPhaseRun(run)) {
@@ -936,13 +1170,18 @@ export class AgentRuntime implements AgentRuntimeContract {
       }
     }
 
+    const idempotencyKey = options.idempotencyKey ?? (isEphemeral ? createId("ephemeral-run") : undefined);
+    if (idempotencyKey === undefined) {
+      throw new TypeError("Durable run requires options.idempotencyKey");
+    }
+
     for (let attempt = 0; attempt < MAX_PREPARE_RETRIES; attempt += 1) {
       const agent = await this.requireAgent(agentId);
       const effectiveScope = options.scope !== undefined
         ? normalizeScopeRef(options.scope, "options.scope")
         : (agent.scope ?? []);
       const waitingBoundary = !isControlMetadata(options.metadata)
-        ? (await this.owned.listRuns({ agentId })).find((candidate) =>
+        ? (await store.listRuns({ agentId })).find((candidate) =>
             candidate.state === "input_required"
             && candidate.execution === undefined
             && (candidate.openInteractions ?? []).some((interaction) =>
@@ -962,7 +1201,8 @@ export class AgentRuntime implements AgentRuntimeContract {
           needsContextConfig: Boolean(waitingBoundary),
           resolveModelStream: Boolean(waitingBoundary),
           allowDeferred: false,
-          signal: new AbortController().signal,
+          ...(isEphemeral ? { ephemeral: true } : {}),
+          signal: options.signal ?? new AbortController().signal,
         });
         if (prepared.kind === "stale") continue;
         if (prepared.kind !== "ready") {
@@ -982,7 +1222,7 @@ export class AgentRuntime implements AgentRuntimeContract {
       }
 
       try {
-        const run = await this.owned.createRun({
+        const run = await store.createRun({
           agentId,
           input,
           ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
@@ -992,12 +1232,14 @@ export class AgentRuntime implements AgentRuntimeContract {
           ...(phasePayload === undefined ? {} : { phasePayload }),
           ...(options.entryPhases === undefined ? {} : { entryPhases: options.entryPhases }),
           ...(preparedTurn === undefined ? {} : { turn: preparedTurn }),
-          idempotencyKey: options.idempotencyKey,
+          idempotencyKey,
         });
-        this.executions.get(run.id)?.onRevision(run.revision);
-        this.liveInteractions.resolveReplied(run);
-        void this.pump();
-        return this.createRunHandle(run.id);
+        const meta = this.registerCreatedRun(run, isEphemeral, {
+          oneShot: false,
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+          ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+        });
+        return this.createRunHandle(run.id, meta);
       } catch (error) {
         if (error instanceof RuntimeError && error.code === "run_state_conflict" && preparedTurn !== undefined && attempt + 1 < MAX_PREPARE_RETRIES) {
           continue;
@@ -1012,44 +1254,129 @@ export class AgentRuntime implements AgentRuntimeContract {
     });
   }
 
-  run(agentId: AgentId, input: UserInput, options: DurableRunOptions): Promise<AgentRun>;
+  private async startEphemeralOneShot(
+    config: AgentConfig,
+    input: UserInput,
+    options: EphemeralRunOptions = {},
+    historySeed?: HistorySeed,
+  ): Promise<AgentRun> {
+    this.assertOpen();
+    this.validateEphemeralControlOptions(options);
+    assertStartOptions(options);
+    if (options.agentId !== undefined) assertEphemeralAgentId(options.agentId);
+    if (options.metadata !== undefined) assertMetadata(options.metadata, "metadata");
+
+    const oneShot = options.keepAgent !== true;
+    const agentId = await this.createAgentInternal(config, {
+      ephemeral: true,
+      ...(options.agentId === undefined ? {} : { agentId: options.agentId }),
+      ...(options.parentAgentId === undefined ? {} : { parentAgentId: options.parentAgentId }),
+      ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
+      ...(historySeed === undefined ? {} : { historySeed }),
+      idempotencyKey: createId("ephemeral-agent"),
+    });
+    const store = this.storeForAgent(agentId);
+    const scope = options.scope === undefined ? undefined : normalizeScopeRef(options.scope, "options.scope");
+    const turnContexts = normalizeContextCandidates(options.turnContexts, "options.turnContexts");
+    let run: RunRecord;
+    try {
+      run = await store.createRun({
+        agentId,
+        input,
+        ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
+        ...(scope === undefined ? {} : { scope }),
+        ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+        ...(turnContexts === undefined ? {} : { turnContexts }),
+        ...(options.phasePayload === undefined ? {} : { phasePayload: options.phasePayload }),
+        ...(options.entryPhases === undefined ? {} : { entryPhases: options.entryPhases }),
+        idempotencyKey: createId("ephemeral-run"),
+      });
+    } catch (error) {
+      await store.deleteAgent({ agentId, expectedRunIds: [], confirmation: "agent-delete-v1" }).catch(() => undefined);
+      this.ephemeralAgents.delete(agentId);
+      this.ephemeralParents.delete(agentId);
+      throw error;
+    }
+
+    const meta = this.registerCreatedRun(run, true, {
+      oneShot,
+      ...(oneShot ? { originalConfig: config, originalOptions: options } : {}),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    });
+    return this.createRunHandle(run.id, meta);
+  }
+
+  private registerCreatedRun(
+    run: RunRecord,
+    isEphemeral: boolean,
+    ephemeralOptions: Readonly<{
+      oneShot: boolean;
+      originalConfig?: AgentConfig;
+      originalOptions?: EphemeralRunOptions;
+      signal?: AbortSignal;
+      timeoutMs?: number;
+    }>,
+  ): EphemeralRunMeta | undefined {
+    let meta: EphemeralRunMeta | undefined;
+    if (isEphemeral) {
+      this.ephemeralRuns.add(run.id);
+      meta = this.ephemeralRunMeta.get(run.id) ?? this.registerEphemeralRunMeta(run.id, run.agentId, ephemeralOptions);
+    }
+    this.executions.get(run.id)?.onRevision(run.revision);
+    this.liveInteractions.resolveReplied(run);
+    if (isEphemeral) this.pumpEphemeralAgent(run.agentId);
+    else void this.pump();
+    return meta;
+  }
+
+  run(agentId: AgentId, input: UserInput, options: DurableRunOptions | EphemeralAgentRunOptions): Promise<AgentRun>;
+  run(agentId: AgentId, input: UserInput): Promise<AgentRun>;
   run(agentId: AgentId, options: ControlPhaseRunOptions): Promise<AgentRun>;
   run(config: AgentConfig, input: UserInput, options?: EphemeralRunOptions): Promise<AgentRun>;
   run(
     first: AgentId | AgentConfig,
     second: UserInput | ControlPhaseRunOptions,
-    third?: DurableRunOptions | EphemeralRunOptions,
+    third?: DurableRunOptions | EphemeralAgentRunOptions | EphemeralRunOptions,
   ): Promise<AgentRun> {
     if (typeof first === "string") {
       if (third !== undefined) {
-        return this.startDurableRun(first, second as UserInput, third as DurableRunOptions);
+        return this.startAgentRun(first, second as UserInput, third as EphemeralAgentRunOptions);
       }
-      if (
-        second === null
-        || typeof second !== "object"
-        || Array.isArray(second)
-        || typeof (second as { phase?: unknown }).phase !== "string"
-        || (second as { phase: string }).phase.trim().length === 0
-      ) {
-        throw new TypeError("Control phase run requires an options object with a non-empty string phase");
+      const isControlPhase = second !== null
+        && typeof second === "object"
+        && !Array.isArray(second)
+        && typeof (second as { phase?: unknown }).phase === "string"
+        && (second as { phase: string }).phase.trim().length > 0;
+      if (isControlPhase) {
+        return this.startControlPhaseRun(first, second as ControlPhaseRunOptions);
       }
-      return this.startControlPhaseRun(first, second as ControlPhaseRunOptions);
+      if (this.ephemeralAgents.has(first)) {
+        return this.startAgentRun(first, second as UserInput, {});
+      }
+      throw new TypeError("Control phase run requires an options object with a non-empty string phase");
     }
-    return startEphemeralRun(this.ephemeralHost, first, second as UserInput, third as EphemeralRunOptions | undefined);
+    return this.startEphemeralOneShot(first, second as UserInput, third as EphemeralRunOptions | undefined);
   }
 
   getRun(runId: RunId): AgentRun {
     return this.createRunHandle(runId);
   }
 
-  private createRunHandle(runId: RunId): AgentRun {
+  private createRunHandle(runId: RunId, pinnedMeta?: EphemeralRunMeta): AgentRun {
     const delegate: DurableRunDelegate = {
-      snapshot: (id) => this.snapshot(id),
-      messages: (id) => this.messages(id),
-      observe: (id, options) => this.observe(id, options),
-      wait: (id, options) => this.wait(id, options),
-      respondInteraction: (id, input) => this.respondInteraction(id, input),
-      cancel: (id, reason) => this.cancel(id, reason),
+      snapshot: (id) => pinnedMeta?.frozen ? Promise.resolve(structuredClone(pinnedMeta.frozen.snapshot)) : this.snapshot(id),
+      messages: (id) => pinnedMeta?.frozen ? Promise.resolve(structuredClone(pinnedMeta.frozen.messages)) : this.messages(id),
+      observe: (id, options) => this.observe(id, options, pinnedMeta),
+      wait: (id, options) => this.wait(id, options, pinnedMeta),
+      respond: (id, input) => {
+        if (pinnedMeta?.frozen) {
+          return Promise.reject(new RuntimeError("input_request_conflict", { runId: id, interactionId: input.interactionId, reason: "not_found" }));
+        }
+        return this.respond(id, input);
+      },
+      steer: (id, input, handle) => this.steer(id, input, handle, pinnedMeta),
+      cancel: (id, reason) => pinnedMeta?.frozen ? Promise.resolve(structuredClone(pinnedMeta.frozen.boundary)) : this.cancel(id, reason),
     };
     return new DurableRun(delegate, runId);
   }
@@ -1101,11 +1428,19 @@ export class AgentRuntime implements AgentRuntimeContract {
     if (this.closed) return;
     this.closed = true;
     if (this.heartbeat) clearInterval(this.heartbeat);
-    for (const controller of this.ephemeralControllers) {
-      controller.abort(new RuntimeError("runtime_closed", null));
+    for (const runId of [...this.ephemeralRuns]) {
+      const meta = this.ephemeralRunMeta.get(runId);
+      if (meta && !meta.timedOut) {
+        meta.callerCancelled = true;
+        meta.cancelReason = "Runtime closed.";
+      }
+      this.cleanupEphemeralRunTimer(runId);
+      this.triggerEphemeralTermination(runId, {
+        reason: "Runtime closed.",
+        abortValue: new RuntimeError("runtime_closed", null),
+      });
     }
-    this.ephemeralControllers.clear();
-    if (this.ephemeralTasks.size > 0) {
+    while (this.ephemeralTasks.size > 0) {
       await Promise.allSettled([...this.ephemeralTasks]);
     }
     for (const controller of this.preparationControllers.values()) {
@@ -1120,25 +1455,34 @@ export class AgentRuntime implements AgentRuntimeContract {
     this.transientEvents.close();
     for (const subscription of this.consumers.values()) subscription.controller.abort();
     await this.resources.closeExtensions();
+    await this.ephemeralOwned?.sealAndReleaseOwner().catch(() => undefined);
+    this.ephemeralOwned = undefined;
+    this.ephemeralInit = undefined;
+    this.ephemeralAgents.clear();
+    this.ephemeralParents.clear();
+    this.ephemeralRuns.clear();
+    this.ephemeralRunMeta.clear();
+    this.steeringQueues.clear();
+    this.settlingRuns.clear();
     await this.owned.sealAndReleaseOwner();
   }
 
   private async snapshot(runId: RunId): Promise<RunSnapshot> {
     this.assertOpen();
-    return this.owned.snapshotRun(runId);
+    return this.storeForRun(runId).snapshotRun(runId);
   }
 
   private async messages(runId: RunId): Promise<readonly Message[]> {
     this.assertOpen();
-    return this.owned.runMessages(runId);
+    return this.storeForRun(runId).runMessages(runId);
   }
 
   async history(agentId: AgentId): Promise<readonly Message[]> {
     this.assertOpen();
-    return this.owned.history(agentId);
+    return this.storeForAgent(agentId).history(agentId);
   }
 
-  private async respondInteraction(
+  private async respond(
     runId: RunId,
     input: {
       interactionId: string;
@@ -1151,16 +1495,18 @@ export class AgentRuntime implements AgentRuntimeContract {
     this.assertOpen();
     if (input.metadata !== undefined) assertMetadata(input.metadata, "input.metadata");
     const normalizedTurnContexts = normalizeContextCandidates(input.turnContexts, "input.turnContexts");
+    const isEphemeral = this.ephemeralRuns.has(runId);
+    const store = this.storeForRun(runId);
     const live = this.liveInteractions.get(runId, input.interactionId);
     if (live) await live.ready;
     if (!input.cancel && input.input === undefined) {
-      const error = new TypeError("respondInteraction requires input or cancel: true");
+      const error = new TypeError("respond requires input or cancel: true");
       live?.reject(error);
       throw error;
     }
 
     for (let attempt = 0; attempt < MAX_PREPARE_RETRIES; attempt += 1) {
-      const snapshot = await this.owned.snapshotRun(runId);
+      const snapshot = await store.snapshotRun(runId);
       if (snapshot.state !== "input_required" || !snapshot.interactions.some((interaction) => interaction.id === input.interactionId)) {
         throw new RuntimeError("input_request_conflict", { runId, interactionId: input.interactionId, reason: "not_found" });
       }
@@ -1172,7 +1518,7 @@ export class AgentRuntime implements AgentRuntimeContract {
 
       let preparedTurn: PreparedTurn | undefined;
       if (!input.cancel && isTurnBoundary) {
-        const run = (await this.owned.listRuns({ agentId: snapshot.agentId })).find(({ id }) => id === runId);
+        const run = (await store.listRuns({ agentId: snapshot.agentId })).find(({ id }) => id === runId);
         if (run !== undefined && run.execution === undefined) {
           const agent = await this.requireAgent(snapshot.agentId);
           const prepared = await this.prepareTurnFor({
@@ -1183,6 +1529,7 @@ export class AgentRuntime implements AgentRuntimeContract {
             needsContextConfig: true,
             resolveModelStream: true,
             allowDeferred: false,
+            ...(isEphemeral ? { ephemeral: true } : {}),
             signal: new AbortController().signal,
           });
           if (prepared.kind === "stale") continue;
@@ -1199,7 +1546,7 @@ export class AgentRuntime implements AgentRuntimeContract {
       }
 
       try {
-        const answered = await this.owned.answerInteraction({
+        const answered = await store.answerInteraction({
           runId,
           interactionId: input.interactionId,
           expectedRevision: snapshot.revision,
@@ -1213,7 +1560,10 @@ export class AgentRuntime implements AgentRuntimeContract {
           if (input.cancel) live.reject(new RunInteractionCancelledError("Run interaction cancelled."));
           else live.resolve(input.input!);
         }
-        if (answered.state === "queued") void this.pump();
+        if (answered.state === "queued") {
+          if (isEphemeral) this.pumpEphemeralAgent(answered.agentId);
+          else void this.pump();
+        }
         return;
       } catch (error) {
         if (error instanceof RuntimeError && error.code === "run_state_conflict" && preparedTurn !== undefined && attempt + 1 < MAX_PREPARE_RETRIES) {
@@ -1223,61 +1573,207 @@ export class AgentRuntime implements AgentRuntimeContract {
       }
     }
     throw new RuntimeError("configuration_unavailable", {
-      agentId: (await this.owned.snapshotRun(runId)).agentId,
+      agentId: (await store.snapshotRun(runId)).agentId,
       runId,
       retryable: true,
       reason: "Boundary interaction preparation repeatedly raced with concurrent state changes.",
     });
   }
 
+  private async continueAfterSettled(
+    runId: RunId,
+    snapshot: RunSnapshot | undefined,
+    normalized: UserInput,
+    meta?: EphemeralRunMeta,
+  ): Promise<AgentRun> {
+    if (meta?.oneShot) {
+      if (!meta.frozen) await meta.settled.promise;
+      return this.startEphemeralOneShot(meta.originalConfig!, normalized, meta.originalOptions, meta.frozen!.history);
+    }
+    const agentId = snapshot?.agentId ?? meta?.agentId;
+    if (!agentId) throw new RuntimeError("run_not_found", { runId });
+    return this.startAgentRun(agentId, normalized, { idempotencyKey: createId("steer") });
+  }
+
+  private async steer(runId: RunId, input: UserInput, handle: AgentRun, pinnedMeta?: EphemeralRunMeta): Promise<AgentRun> {
+    this.assertOpen();
+    const normalized = normalizeUserInput(input);
+    const meta = pinnedMeta ?? this.ephemeralRunMeta.get(runId);
+    if (meta?.oneShot && (meta.frozen || !this.ephemeralRuns.has(runId))) {
+      return this.continueAfterSettled(runId, undefined, normalized, meta);
+    }
+    const store = this.storeForRun(runId);
+    const snapshot = await store.snapshotRun(runId).catch((error) => {
+      if (meta?.oneShot) return undefined;
+      throw error;
+    });
+    if (!snapshot || isTerminalRunState(snapshot.state)) {
+      return this.continueAfterSettled(runId, snapshot, normalized, meta);
+    }
+    // Check settlingRuns synchronously immediately before pushing (no await between check and enqueue).
+    if (this.settlingRuns.has(runId)) {
+      const done = this.executionDone.get(runId);
+      if (done) await done;
+      if (meta?.oneShot && !meta.frozen) await meta.settled.promise;
+      return this.continueAfterSettled(runId, snapshot, normalized, meta);
+    }
+    const queue = this.steeringQueues.get(runId) ?? [];
+    queue.push(normalized);
+    this.steeringQueues.set(runId, queue);
+    return handle;
+  }
+
   private async cancel(runId: RunId, reason?: string): Promise<RunBoundary> {
     this.assertOpen();
-    this.cancelLiveInteractions(runId, reason ?? "Agent run stopped.");
+    const effectiveReason = reason ?? "Agent run stopped.";
+    const store = this.storeForRun(runId);
+    const meta = this.ephemeralRunMeta.get(runId);
+    if (meta) {
+      meta.callerCancelled = true;
+      meta.cancelReason = effectiveReason;
+    }
+    this.cancelLiveInteractions(runId, effectiveReason);
     const done = this.executionDone.get(runId);
     if (done) {
       this.cancellationRequested.add(runId);
-      this.cancellationReasons.set(runId, reason ?? "Agent run stopped.");
-      this.executions.get(runId)?.controller.abort();
-      this.preparationControllers.get(runId)?.abort();
+      this.cancellationReasons.set(runId, effectiveReason);
+      this.executions.get(runId)?.controller.abort(abortError(effectiveReason));
+      this.preparationControllers.get(runId)?.abort(abortError(effectiveReason));
       await done;
-      return boundaryFromSnapshot(await this.owned.snapshotRun(runId));
+      if (meta?.frozen) return structuredClone(meta.frozen.boundary);
+      return this.boundaryForSnapshot(await store.snapshotRun(runId));
     }
-    const snapshot = await this.owned.snapshotRun(runId);
-    await this.owned.cancelRun({ runId, expectedRevision: snapshot.revision, ...(reason === undefined ? {} : { reason }) });
+    const snapshot = await store.snapshotRun(runId);
+    await store.cancelRun({ runId, expectedRevision: snapshot.revision, ...(reason === undefined ? {} : { reason }) });
     const active = this.executions.get(runId);
     if (active) this.transientEvents.clear(runId, active.executionId);
     active?.controller.abort();
     if (this.startedRuns.has(runId)) {
-      await this.handleRunEnd(runId, snapshot.agentId, { id: createId("out"), status: "cancelled", message: reason ?? "Agent run stopped." });
+      await this.handleRunEnd(runId, snapshot.agentId, { id: createId("out"), status: "cancelled", message: effectiveReason });
     } else {
       this.resources.extensionRunner.dropRunState(runId);
     }
-    return boundaryFromSnapshot(await this.owned.snapshotRun(runId));
+    if (meta) {
+      await this.finalizeEphemeralRun(runId, store, meta);
+      if (meta.frozen) return structuredClone(meta.frozen.boundary);
+    }
+    return this.boundaryForSnapshot(await store.snapshotRun(runId));
+  }
+
+  private async finalizeEphemeralRun(runId: RunId, store: OwnedStore, meta: EphemeralRunMeta): Promise<void> {
+    const snapshot = await store.snapshotRun(runId).catch(() => undefined);
+    if (!snapshot || !isTerminalRunState(snapshot.state)) return;
+    this.cleanupEphemeralRunTimer(runId);
+    const leftovers = this.steeringQueues.get(runId);
+    this.steeringQueues.delete(runId);
+    if (meta.oneShot && !meta.frozen) {
+      const [messages, history, allEvents] = await Promise.all([
+        store.runMessages(runId),
+        store.history(meta.agentId),
+        store.listEvents(),
+      ]);
+      const boundary = await this.boundaryForSnapshot(snapshot, messages);
+      const events = allEvents.filter((event) => event.runId === runId);
+      meta.frozen = { snapshot, messages, history, events, boundary };
+      this.ephemeralAgents.delete(meta.agentId);
+      this.ephemeralParents.delete(meta.agentId);
+      this.ephemeralRuns.delete(runId);
+      await store.deleteAgent({ agentId: meta.agentId, expectedRunIds: [runId], confirmation: "agent-delete-v1" }).catch(() => undefined);
+    }
+    // Drop runtime-level meta entry once settled; any live one-shot handle retains its closed-over pinnedMeta.
+    this.ephemeralRunMeta.delete(runId);
+    meta.settled.resolve();
+    if (leftovers?.length && !this.closed) {
+      for (const item of leftovers) {
+        void this.continueAfterSettled(runId, snapshot, item, meta).catch(() => undefined);
+      }
+    }
+  }
+
+  private async finishExecution(runId: RunId, store: OwnedStore, meta?: EphemeralRunMeta): Promise<void> {
+    try {
+      const execution = this.executions.get(runId);
+      if (execution) this.transientEvents.clear(runId, execution.executionId, true);
+      this.executions.delete(runId);
+      this.cancellationRequested.delete(runId);
+      this.cancellationReasons.delete(runId);
+      this.settlingRuns.delete(runId);
+      if (meta) {
+        await this.finalizeEphemeralRun(runId, store, meta);
+        return;
+      }
+      const snapshot = await store.snapshotRun(runId).catch(() => undefined);
+      if (!snapshot || isTerminalRunState(snapshot.state)) {
+        const leftovers = this.steeringQueues.get(runId);
+        this.steeringQueues.delete(runId);
+        if (leftovers?.length && snapshot && !this.closed) {
+          for (const item of leftovers) {
+            void this.continueAfterSettled(runId, snapshot, item).catch(() => undefined);
+          }
+        }
+      }
+      if (!snapshot || snapshot.state !== "queued") {
+        this.autoCompactionRuns.delete(runId);
+      }
+    } finally {
+      this.executionDone.delete(runId);
+    }
+  }
+
+  private pumpEphemeralAgent(agentId: AgentId): void {
+    if (this.closed || !this.ephemeralOwned || this.ephemeralActiveAgents.has(agentId)) return;
+    this.ephemeralActiveAgents.add(agentId);
+    const loop = async () => {
+      const store = this.ephemeralOwned;
+      if (!store) return;
+      try {
+        while (this.ephemeralOwned && this.ephemeralAgents.has(agentId)) {
+          const queued = await store.listRuns({ agentId, states: ["queued"] });
+          const next = queued[0];
+          if (!next) return;
+          const meta = this.ephemeralRunMeta.get(next.id);
+          const task = executeRun(this.durableExecutorHost, next, {
+            store,
+            ephemeral: true,
+            ...(meta?.timeoutMs === undefined ? {} : { timeoutMs: meta.timeoutMs }),
+            timedOut: () => meta?.timedOut,
+            cancelReason: () => meta?.cancelReason,
+            markSettling: () => { this.settlingRuns.add(next.id); },
+            ...(meta?.earlyEvents ? { onTransientEvent: (event) => { meta.earlyEvents?.push(event); } } : {}),
+          }).finally(() => this.finishExecution(next.id, store, meta));
+          this.executionDone.set(next.id, task);
+          await task;
+        }
+      } finally {
+        this.ephemeralActiveAgents.delete(agentId);
+        this.ephemeralTasks.delete(taskPromise);
+        if (!this.closed && this.ephemeralOwned && this.ephemeralAgents.has(agentId)) {
+          const pending = await this.ephemeralOwned.listRuns({ agentId, states: ["queued"] }).catch(() => []);
+          if (pending.length > 0) this.pumpEphemeralAgent(agentId);
+        }
+      }
+    };
+    const taskPromise = loop();
+    this.ephemeralTasks.add(taskPromise);
+    void taskPromise;
   }
 
   private async pump(): Promise<void> {
     if (this.pumping || this.closed) return;
     this.pumping = true;
     try {
-      while (!this.closed && this.executions.size < this.concurrency) {
+      while (!this.closed && this.durableExecutionCount() < this.concurrency) {
         const queued = await this.owned.listRuns({ states: ["queued"] });
         const next = queued
           .filter((run) => !this.activeAgents.has(run.agentId))
           .sort((left, right) => Number(isCompactControlRun(right)) - Number(isCompactControlRun(left)))[0];
         if (!next) return;
         this.activeAgents.add(next.agentId);
-        const task = executeDurableRun(this.durableExecutorHost, next).finally(() => {
-          const execution = this.executions.get(next.id);
-          if (execution) this.transientEvents.clear(next.id, execution.executionId, true);
+        const task = executeRun(this.durableExecutorHost, next, {
+          markSettling: () => { this.settlingRuns.add(next.id); },
+        }).finally(() => {
           this.activeAgents.delete(next.agentId);
-          this.executions.delete(next.id);
-          this.cancellationRequested.delete(next.id);
-          this.cancellationReasons.delete(next.id);
-          void this.owned.snapshotRun(next.id).then((snapshot) => {
-            if (snapshot.state !== "queued") this.autoCompactionRuns.delete(next.id);
-          }).catch(() => undefined);
-          this.executionDone.delete(next.id);
-          void this.pump();
+          void this.finishExecution(next.id, this.owned).finally(() => void this.pump());
         });
         this.executionDone.set(next.id, task);
         void task;
@@ -1332,10 +1828,38 @@ export class AgentRuntime implements AgentRuntimeContract {
     if (!caughtUp) subscription.caughtUp.resolve();
   }
 
-  private async *observe(runId: RunId, options: { after?: EventCursor; signal?: AbortSignal } = {}): AsyncIterable<RunEvent> {
+  private async *observe(
+    runId: RunId,
+    options: { after?: EventCursor; signal?: AbortSignal } = {},
+    pinnedMeta?: EphemeralRunMeta,
+  ): AsyncIterable<RunEvent> {
+    const meta = pinnedMeta ?? this.ephemeralRunMeta.get(runId);
+    if (meta && options.after !== undefined) {
+      throw new TypeError("Ephemeral runs do not support durable observe cursors (options.after).");
+    }
     let cursor = options.after;
+    let lastSeq = cursor ? cursorSequence(cursor) : 0;
     const subscription = this.transientEvents.subscribe(runId);
+    if (meta?.earlyEvents) {
+      const early = meta.earlyEvents;
+      meta.earlyEvents = undefined;
+      for (const event of early) yield event;
+    }
     let nextRunStateCheckAtMs = 0;
+    const yieldFrozenAndFinish = async function* (frozen: NonNullable<EphemeralRunMeta["frozen"]>) {
+      while (true) {
+        const transient = subscription.shift();
+        if (!transient) break;
+        yield transient;
+      }
+      for (const event of frozen.events) {
+        const seq = cursorSequence(event.cursor);
+        if (seq > lastSeq) {
+          lastSeq = seq;
+          yield structuredClone(event);
+        }
+      }
+    };
     try {
       while (true) {
         const published = subscription.shift();
@@ -1343,19 +1867,42 @@ export class AgentRuntime implements AgentRuntimeContract {
           yield published;
           continue;
         }
+        if (meta?.frozen) {
+          yield* yieldFrozenAndFinish(meta.frozen);
+          return;
+        }
         const observationVersion = subscription.checkpoint();
         const aborted = options.signal?.aborted === true;
+        const store = this.storeForRun(runId);
         if (aborted || Date.now() >= nextRunStateCheckAtMs) {
           nextRunStateCheckAtMs = Date.now() + RUN_STATE_CHECK_INTERVAL_MS;
-          const snapshot = await this.owned.snapshotRun(runId);
+          let snapshot: RunSnapshot;
+          try {
+            snapshot = await store.snapshotRun(runId);
+          } catch (error) {
+            if (meta?.frozen) {
+              yield* yieldFrozenAndFinish(meta.frozen);
+              return;
+            }
+            throw error;
+          }
           const terminal = ["completed", "failed", "cancelled"].includes(snapshot.state);
           if (aborted && !terminal) throw abortError();
           if (terminal) {
-            const pending = await this.owned.listEvents(cursor ? { after: cursor } : {});
+            const pending = await store.listEvents(cursor ? { after: cursor } : {});
             if (!pending.some((event) => event.runId === runId)) return;
           }
         }
-        const events = await this.owned.listEvents(cursor ? { after: cursor } : {});
+        let events: readonly DurableRunEvent[];
+        try {
+          events = await store.listEvents(cursor ? { after: cursor } : {});
+        } catch (error) {
+          if (meta?.frozen) {
+            yield* yieldFrozenAndFinish(meta.frozen);
+            return;
+          }
+          throw error;
+        }
         const transientBeforeDurable = subscription.shift();
         if (transientBeforeDurable) {
           yield transientBeforeDurable;
@@ -1368,6 +1915,7 @@ export class AgentRuntime implements AgentRuntimeContract {
             continue;
           }
           cursor = event.cursor;
+          lastSeq = Math.max(lastSeq, cursorSequence(event.cursor));
           if (event.runId !== runId) continue;
           if (event.kind === "message_committed") {
             subscription.clearMessage(event.message.id);
@@ -1397,24 +1945,35 @@ export class AgentRuntime implements AgentRuntimeContract {
     }
   }
 
-  private async boundaryForSnapshot(snapshot: RunSnapshot): Promise<RunBoundary> {
-    if (snapshot.state === "completed") {
-      const usage = computeRunUsage(await this.owned.runMessages(snapshot.runId));
-      return {
-        type: "completed",
-        outcome: snapshot.outcome,
-        ...(snapshot.output ? { output: snapshot.output } : {}),
-        ...(usage ? { usage } : {}),
-      };
-    }
-    return boundaryFromSnapshot(snapshot);
+  private async boundaryForSnapshot(snapshot: RunSnapshot, preloadedMessages?: readonly Message[]): Promise<RunBoundary> {
+    const base = boundaryFromSnapshot(snapshot);
+    if (base.type === "input_required") return base;
+    const messages = preloadedMessages ?? await this.storeForRun(snapshot.runId).runMessages(snapshot.runId);
+    const usage = computeRunUsage(messages);
+    return usage ? { ...base, usage } : base;
   }
 
-  private async wait(runId: RunId, options: { signal?: AbortSignal } = {}): Promise<RunBoundary> {
+  private async wait(
+    runId: RunId,
+    options: { signal?: AbortSignal } = {},
+    pinnedMeta?: EphemeralRunMeta,
+  ): Promise<RunBoundary> {
+    const meta = pinnedMeta ?? this.ephemeralRunMeta.get(runId);
     while (true) {
       if (options.signal?.aborted) throw abortError();
-      const snapshot = await this.snapshot(runId);
+      if (meta?.frozen) return structuredClone(meta.frozen.boundary);
+      let snapshot: RunSnapshot;
+      try {
+        snapshot = await this.snapshot(runId);
+      } catch (error) {
+        if (meta?.frozen) return structuredClone(meta.frozen.boundary);
+        throw error;
+      }
       if (["input_required", "completed", "failed", "cancelled"].includes(snapshot.state)) {
+        if (meta?.oneShot && snapshot.state !== "input_required") {
+          await meta.settled.promise;
+          if (meta.frozen) return structuredClone(meta.frozen.boundary);
+        }
         return this.boundaryForSnapshot(snapshot);
       }
       await delay(DEFAULT_POLL_MS);
@@ -1434,18 +1993,24 @@ export class AgentRuntime implements AgentRuntimeContract {
   }
 
   private async requireAgent(agentId: AgentId): Promise<AgentRecord> {
-    const agent = (await this.owned.listAgents()).find((candidate) => candidate.id === agentId);
+    const agent = (await this.storeForAgent(agentId).listAgents()).find((candidate) => candidate.id === agentId);
     if (!agent) throw new RuntimeError("agent_not_found", { agentId });
-    return agent;
+    const parentAgentId = agent.parentAgentId ?? this.ephemeralParents.get(agentId);
+    return parentAgentId !== undefined && agent.parentAgentId === undefined
+      ? { ...agent, parentAgentId }
+      : agent;
   }
 
-  private archiveDirFor(agentId: AgentId): string | undefined {
+  private archiveDirFor(agentId: AgentId, runId?: RunId): string | undefined {
+    if (this.ephemeralAgents.has(agentId)) {
+      return runId ? ephemeralArchiveDir(runId) : ephemeralArchiveDir(agentId as unknown as RunId);
+    }
     const store = this.owned as unknown as { contextArchiveDir?: (id: AgentId) => string };
     return store.contextArchiveDir?.(agentId);
   }
 
-  private async failQueued(run: RunRecord, message: string): Promise<void> {
-    await this.owned.failQueuedRun({ runId: run.id, expectedRevision: run.revision, failure: { code: "configuration_unavailable", message } }).catch((error) => {
+  private async failQueued(run: RunRecord, message: string, store: OwnedStore = this.owned): Promise<void> {
+    await store.failQueuedRun({ runId: run.id, expectedRevision: run.revision, failure: { code: "configuration_unavailable", message } }).catch((error) => {
       if (!(error instanceof RuntimeError) || !["run_state_conflict", "runtime_ownership_lost", "run_not_found"].includes(error.code)) throw error;
     });
   }
@@ -1466,8 +2031,11 @@ class DurableRun implements AgentRun {
   messages(): Promise<readonly Message[]> { return this.runtime.messages(this.id); }
   observe(options?: { after?: EventCursor; signal?: AbortSignal }): AsyncIterable<RunEvent> { return this.runtime.observe(this.id, options); }
   wait(options?: { signal?: AbortSignal }): Promise<RunBoundary> { return this.runtime.wait(this.id, options); }
-  respondInteraction(input: { interactionId: string; input?: JsonValue; cancel?: boolean; metadata?: JsonObject; turnContexts?: readonly ContextCandidate[] }): Promise<void> {
-    return this.runtime.respondInteraction(this.id, input);
+  respond(input: { interactionId: string; input?: JsonValue; cancel?: boolean; metadata?: JsonObject; turnContexts?: readonly ContextCandidate[] }): Promise<void> {
+    return this.runtime.respond(this.id, input);
+  }
+  steer(input: UserInput): Promise<AgentRun> {
+    return this.runtime.steer(this.id, input, this);
   }
   cancel(reason?: string): Promise<RunBoundary> { return this.runtime.cancel(this.id, reason); }
 }

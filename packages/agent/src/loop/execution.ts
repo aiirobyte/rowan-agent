@@ -8,9 +8,10 @@ import type {
 } from "@mori-ai/models";
 import type { AssistantContent, Message, ToolMessageContent, ToolResultRecord } from "../runtime-events";
 import type { PhaseOutput, PhaseContext, PhaseStatus } from "../harness/phases/types";
-import type { RunInteractionDriver } from "../harness/phases/interactions";
+import type { RunInteractionDriver, RunInteractionRequest } from "../harness/phases/interactions";
 import type { AgentConfig, UserInput } from "../runtime/contracts";
-import type { AgentId, JsonObject, RunId } from "../runtime-events";
+import type { AgentId, JsonObject, JsonValue, RunId } from "../runtime-events";
+import type { ScopeRef } from "@mori-ai/models";
 
 export type { PhaseOutput };
 
@@ -41,13 +42,15 @@ export type PhaseExecution = {
     meta?: { model?: ModelRef; usage?: LlmTokenUsage },
   ): Promise<readonly ToolResultRecord[]>;
   interaction: RunInteractionDriver;
+  /** Ask the host/user for input on this Run and wait for the answer without tearing down the Phase. */
+  ask?(request: RunInteractionRequest): Promise<JsonValue>;
   /** Child Agents of the Agent running this Phase. */
   agents: {
     /**
      * Creates a child Agent and starts its Run, or continues a child given by
      * `agentId`: a Run waiting for input resumes with `input` as the answer, a
      * running one queues a new Run behind it, a settled one starts a new Run.
-     * The child runs in the background and reports back to this Agent.
+     * The caller observes outcomes and escalates interactions directly via the Run handle.
      */
     delegate(options: DelegateOptions): Promise<DelegateResult>;
   };
@@ -90,6 +93,16 @@ export type DelegateOptions = Readonly<{
   input: UserInput;
   /** Agent metadata and the first Run's metadata when creating; Run metadata when continuing. */
   metadata?: JsonObject;
+  /** Creates an ephemeral child backed by the runtime's internal in-memory store. */
+  ephemeral?: boolean;
+  /** Optional working directory for the child Run. */
+  cwd?: string;
+  /** Optional scope for the child Run. */
+  scope?: ScopeRef;
+  /** Optional timeout in milliseconds for an ephemeral child Run. */
+  timeoutMs?: number;
+  /** Optional abort signal for an ephemeral child Run. */
+  signal?: AbortSignal;
   /** Defaults to a key derived from this Phase execution, so a re-executed Phase finds its child again. */
   idempotencyKey?: string;
 }>;

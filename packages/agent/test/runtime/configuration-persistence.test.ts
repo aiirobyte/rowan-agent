@@ -232,7 +232,7 @@ test("SqliteStore rehydrates tool.execute across cold restart including input_re
     await secondRuntime.load({ kind: "tool", sourceId: "custom-tools", values: [makeEchoTool()] });
 
     const resumed = secondRuntime.getRun(runId);
-    await resumed.respondInteraction({ interactionId, input: "yes" });
+    await resumed.respond({ interactionId, input: "yes" });
     const completed = await resumed.wait();
     expect(completed.type).toBe("completed");
     expect(executedValues).toEqual(["after-restart"]);

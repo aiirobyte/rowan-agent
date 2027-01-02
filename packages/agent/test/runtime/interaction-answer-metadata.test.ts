@@ -52,8 +52,8 @@ test("an answered Interaction keeps the host metadata and the raiser still gets 
   const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const { agentId, run } = await waiting(runtime, "answered", "a", "b");
-    await run.respondInteraction({ interactionId: "a", input: "yes", metadata: { answeredBy: "alice" } });
-    await run.respondInteraction({ interactionId: "b", cancel: true, metadata: { answeredBy: "bob" } });
+    await run.respond({ interactionId: "a", input: "yes", metadata: { answeredBy: "alice" } });
+    await run.respond({ interactionId: "b", cancel: true, metadata: { answeredBy: "bob" } });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     await expect(run.snapshot()).resolves.toMatchObject({ outcome: { payload: { a: "yes" } } });
     expect(interactionsOf(await runtime.history(agentId))).toMatchObject([
@@ -109,9 +109,9 @@ test("a live Interaction publishes the answer metadata and invalid metadata is r
     const boundary = await run.wait();
     if (boundary.type !== "input_required") throw new Error("Expected held input.");
     const interactionId = boundary.interactions[0]!.id;
-    await expect(run.respondInteraction({ interactionId, input: "allow", metadata: [] as never }))
+    await expect(run.respond({ interactionId, input: "allow", metadata: [] as never }))
       .rejects.toThrow("metadata");
-    await run.respondInteraction({ interactionId, input: "allow", metadata: { answeredBy: "alice" } });
+    await run.respond({ interactionId, input: "allow", metadata: { answeredBy: "alice" } });
     await expect(run.wait()).resolves.toMatchObject({ type: "completed" });
     expect(interactionsOf(await runtime.history(agentId))).toMatchObject([
       { answer: "allow", answerMetadata: { answeredBy: "alice" } },
@@ -130,7 +130,7 @@ test("answer and reply metadata survive reopening both durable stores", async ()
       try {
         const waited = await waiting(first, name, "a", "b");
         agentId = waited.agentId;
-        await waited.run.respondInteraction({ interactionId: "a", input: "yes", metadata: { answeredBy: "alice" } });
+        await waited.run.respond({ interactionId: "a", input: "yes", metadata: { answeredBy: "alice" } });
         await first.run(agentId, { content: "later", metadata: { from: "child" } }, { idempotencyKey: `${name}-reply` });
         await waited.run.wait();
       } finally {
@@ -152,11 +152,11 @@ test("answer and reply metadata survive reopening both durable stores", async ()
   }
 });
 
-test("respondInteraction rejects non-object metadata", async () => {
+test("respond rejects non-object metadata", async () => {
   const runtime = await initTestRuntime({ store: new InMemoryStore(), concurrency: 1 });
   try {
     const { run } = await waiting(runtime, "invalid", "a");
-    await expect(run.respondInteraction({ interactionId: "a", input: "yes", metadata: "alice" as never })).rejects.toThrow("metadata");
+    await expect(run.respond({ interactionId: "a", input: "yes", metadata: "alice" as never })).rejects.toThrow("metadata");
     await expect(run.snapshot()).resolves.toMatchObject({ state: "input_required", interactions: [{ id: "a", status: "pending" }] });
   } finally {
     await runtime.close();
